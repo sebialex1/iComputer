@@ -243,7 +243,9 @@ impl ShellApp {
                                 let ck = match key {
                                     egui::Key::Enter => Some(CalcKey::Equals),
                                     egui::Key::Equals if !modifiers.shift => Some(CalcKey::Equals),
-                                    egui::Key::Escape | egui::Key::Backspace => Some(CalcKey::Clear),
+                                    egui::Key::Escape | egui::Key::Backspace => {
+                                        Some(CalcKey::Clear)
+                                    }
                                     _ => None,
                                 };
                                 if let Some(k) = ck {
@@ -298,9 +300,7 @@ impl ShellApp {
                 // Clip all phone content strictly to the 390x844 logical viewport.
                 let mut child = ui.child_ui(rect, egui::Layout::top_down(egui::Align::Min), None);
                 child.set_clip_rect(rect);
-                child
-                    .painter()
-                    .rect_filled(rect, 0.0, egui::Color32::BLACK);
+                child.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
 
                 let booting = self.is_booting();
                 if booting {
@@ -311,9 +311,12 @@ impl ShellApp {
                         ShellMode::GuestScene {
                             scene, on_action, ..
                         } => {
-                            let updated = self.scene_screen(&mut child, rect, scale, &scene, &on_action);
+                            let updated =
+                                self.scene_screen(&mut child, rect, scale, &scene, &on_action);
                             if let Some(new_scene) = updated {
-                                if let ShellMode::GuestScene { scene: dst, .. } = &mut self.config.mode {
+                                if let ShellMode::GuestScene { scene: dst, .. } =
+                                    &mut self.config.mode
+                                {
                                     *dst = new_scene;
                                 }
                             }
@@ -358,14 +361,15 @@ impl ShellApp {
         // Minimal battery icon on the right (clean geometry, no font dependency).
         let bx = rect.max.x - 48.0 * scale;
         let by = rect.min.y + 20.0 * scale;
-        let body = egui::Rect::from_min_size(
-            egui::pos2(bx, by),
-            egui::vec2(22.0 * scale, 11.0 * scale),
-        );
+        let body =
+            egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(22.0 * scale, 11.0 * scale));
         painter.rect_stroke(
             body,
             egui::Rounding::same(2.5 * scale),
-            egui::Stroke::new(1.2 * scale, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+            egui::Stroke::new(
+                1.2 * scale,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            ),
         );
         let fill = body.shrink(2.0 * scale);
         painter.rect_filled(
@@ -467,10 +471,7 @@ impl ShellApp {
                 egui::Color32::WHITE,
                 rect.width() - 48.0 * scale,
             );
-            let gpos = egui::pos2(
-                cx - galley.size().x * 0.5,
-                cy - galley.size().y * 0.5,
-            );
+            let gpos = egui::pos2(cx - galley.size().x * 0.5, cy - galley.size().y * 0.5);
             cy += galley.size().y * 0.5 + 34.0 * scale;
             painter.galley(gpos, galley, egui::Color32::WHITE);
         }
@@ -793,11 +794,8 @@ impl ShellApp {
             }
             SceneNode::Image { frame, name } => {
                 let r = to_rect(frame);
-                ui.painter().rect_stroke(
-                    r,
-                    0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::GRAY),
-                );
+                ui.painter()
+                    .rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::GRAY));
                 ui.painter().text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,

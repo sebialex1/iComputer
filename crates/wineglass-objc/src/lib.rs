@@ -42,7 +42,11 @@ impl ObjcRuntime {
             ..Default::default()
         };
         for (name, sup, methods) in [
-            ("NSObject", None, vec!["init", "description", "retain", "release"]),
+            (
+                "NSObject",
+                None,
+                vec!["init", "description", "retain", "release"],
+            ),
             (
                 "NSString",
                 Some("NSObject"),
@@ -51,7 +55,12 @@ impl ObjcRuntime {
             (
                 "NSNumber",
                 Some("NSObject"),
-                vec!["numberWithInt:", "numberWithDouble:", "intValue", "doubleValue"],
+                vec![
+                    "numberWithInt:",
+                    "numberWithDouble:",
+                    "intValue",
+                    "doubleValue",
+                ],
             ),
             (
                 "UIColor",
@@ -65,27 +74,97 @@ impl ObjcRuntime {
                     "systemBlueColor",
                     "clearColor",
                     "colorWithRed:green:blue:alpha:",
+                    "colorWithWhite:alpha:",
                 ],
             ),
-            ("UIFont", Some("NSObject"), vec!["systemFontOfSize:"]),
+            (
+                "UIFont",
+                Some("NSObject"),
+                vec!["systemFontOfSize:", "systemFontOfSize:weight:"],
+            ),
             ("CALayer", Some("NSObject"), vec!["setCornerRadius:"]),
+            ("UIResponder", Some("NSObject"), vec![]),
+            ("UIScreen", Some("NSObject"), vec!["mainScreen", "bounds"]),
+            (
+                "UILayoutGuide",
+                Some("NSObject"),
+                vec![
+                    "leadingAnchor",
+                    "trailingAnchor",
+                    "topAnchor",
+                    "bottomAnchor",
+                ],
+            ),
+            (
+                "NSLayoutAnchor",
+                Some("NSObject"),
+                vec![
+                    "constraintEqualToAnchor:",
+                    "constraintEqualToAnchor:constant:",
+                    "constraintEqualToAnchor:multiplier:",
+                    "constraintEqualToConstant:",
+                ],
+            ),
+            (
+                "NSLayoutConstraint",
+                Some("NSObject"),
+                vec!["activateConstraints:", "setActive:"],
+            ),
+            (
+                "UIImageSymbolConfiguration",
+                Some("NSObject"),
+                vec!["configurationWithPointSize:weight:"],
+            ),
+            ("UIImage", Some("NSObject"), vec!["systemImageNamed:"]),
+            (
+                "UIAction",
+                Some("NSObject"),
+                vec!["actionWithTitle:image:identifier:handler:"],
+            ),
+            (
+                "NSDecimalNumber",
+                Some("NSNumber"),
+                vec!["decimalNumberWithString:", "stringValue"],
+            ),
             (
                 "UIApplication",
-                Some("NSObject"),
+                Some("UIResponder"),
                 vec!["sharedApplication", "run", "delegate"],
             ),
             (
                 "UIView",
-                Some("NSObject"),
+                Some("UIResponder"),
                 vec![
                     "initWithFrame:",
                     "setFrame:",
                     "addSubview:",
                     "setBackgroundColor:",
+                    "setTintColor:",
+                    "setClipsToBounds:",
+                    "setTranslatesAutoresizingMaskIntoConstraints:",
+                    "safeAreaLayoutGuide",
+                    "leadingAnchor",
+                    "trailingAnchor",
+                    "topAnchor",
+                    "bottomAnchor",
+                    "widthAnchor",
+                    "heightAnchor",
                     "layer",
                     "setTag:",
                     "tag",
                     "setNeedsDisplay",
+                ],
+            ),
+            (
+                "UIStackView",
+                Some("UIView"),
+                vec![
+                    "setAxis:",
+                    "setSpacing:",
+                    "setDistribution:",
+                    "setAlignment:",
+                    "addArrangedSubview:",
+                    "arrangedSubviews",
                 ],
             ),
             (
@@ -106,6 +185,8 @@ impl ObjcRuntime {
                     "setTextColor:",
                     "setFont:",
                     "setTextAlignment:",
+                    "setAdjustsFontSizeToFitWidth:",
+                    "setMinimumScaleFactor:",
                 ],
             ),
             (
@@ -115,17 +196,22 @@ impl ObjcRuntime {
                     "buttonWithType:",
                     "setTitle:forState:",
                     "setTitleColor:forState:",
+                    "titleLabel",
+                    "setImage:forState:",
+                    "setPreferredSymbolConfiguration:forImageIn:",
+                    "setContentHorizontalAlignment:",
                     "addTarget:action:forControlEvents:",
+                    "addAction:forControlEvents:",
                 ],
             ),
-            ("UIViewController", Some("NSObject"), vec!["viewDidLoad", "view"]),
+            (
+                "UIViewController",
+                Some("UIResponder"),
+                vec!["viewDidLoad", "view"],
+            ),
             ("NSLog", Some("NSObject"), vec![]),
         ] {
-            r.register_class(
-                name,
-                sup,
-                methods.iter().map(|s| s.to_string()).collect(),
-            );
+            r.register_class(name, sup, methods.iter().map(|s| s.to_string()).collect());
         }
         r
     }
@@ -200,10 +286,7 @@ impl ObjcRuntime {
             if name == target {
                 return true;
             }
-            cur = self
-                .classes
-                .get(name)
-                .and_then(|c| c.superclass.as_deref());
+            cur = self.classes.get(name).and_then(|c| c.superclass.as_deref());
         }
         false
     }

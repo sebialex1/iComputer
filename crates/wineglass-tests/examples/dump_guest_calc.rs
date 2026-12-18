@@ -54,7 +54,12 @@ fn main() {
         let act_id = find_btn(&scene, key).unwrap();
         let act = actions[&act_id];
         machine
-            .call_guest(act.imp, &[act.target, act.selector, act.sender], &[], 1_000_000)
+            .call_guest(
+                act.imp,
+                &[act.target, act.selector, act.sender],
+                &[],
+                1_000_000,
+            )
             .unwrap();
     }
 

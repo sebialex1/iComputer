@@ -20,8 +20,35 @@ use wineglass_runtime::stubs::{stub_handler, StubOutcome, StubRegistry};
 pub enum ViewKind {
     Window,
     View,
+    StackView,
     Label,
     Button,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutAnchorAttr {
+    Leading,
+    Trailing,
+    Top,
+    Bottom,
+    Width,
+    Height,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LayoutAnchorInfo {
+    pub owner_id: u64,
+    pub is_safe_area: bool,
+    pub attr: LayoutAnchorAttr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LayoutConstraintInfo {
+    pub first: LayoutAnchorInfo,
+    pub second: Option<LayoutAnchorInfo>,
+    pub constant: f32,
+    pub multiplier: f32,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -30,16 +57,27 @@ pub struct ViewState {
     pub kind: ViewKind,
     pub frame: Rect,
     pub background: ColorRgba,
+    pub tint_color: ColorRgba,
     pub corner_radius: f32,
+    pub clips_to_bounds: bool,
+    pub translates_autoresizing: bool,
     pub text: String,
+    pub image_name: Option<String>,
     pub font_size: f32,
     pub text_color: ColorRgba,
     pub align: TextAlign,
+    pub adjusts_font_size: bool,
+    pub minimum_scale_factor: f32,
     pub tag: i64,
     pub subviews: Vec<u64>,
+    pub arranged_subviews: Vec<u64>,
+    /// UIStackView axis: 0 = horizontal, 1 = vertical.
+    pub stack_axis: u64,
+    pub stack_spacing: f32,
     pub target: u64,
     pub action_sel: u64,
     pub action_imp: u64,
+    pub ui_action: Option<u64>,
 }
 
 impl ViewState {
@@ -66,8 +104,12 @@ impl ViewState {
             } else {
                 ColorRgba(0.0, 0.0, 0.0, 0.0)
             },
+            tint_color: ColorRgba(1.0, 1.0, 1.0, 1.0),
             corner_radius: 0.0,
+            clips_to_bounds: false,
+            translates_autoresizing: true,
             text: String::new(),
+            image_name: None,
             font_size: 17.0,
             text_color: ColorRgba(1.0, 1.0, 1.0, 1.0),
             align: if matches!(kind, ViewKind::Button) {
@@ -75,11 +117,17 @@ impl ViewState {
             } else {
                 TextAlign::Left
             },
+            adjusts_font_size: false,
+            minimum_scale_factor: 1.0,
             tag: 0,
             subviews: Vec::new(),
+            arranged_subviews: Vec::new(),
+            stack_axis: 0,
+            stack_spacing: 0.0,
             target: 0,
             action_sel: 0,
             action_imp: 0,
+            ui_action: None,
         }
     }
 }
@@ -103,8 +151,22 @@ pub struct FrameworkState {
     pub strings: HashMap<u64, String>,
     pub colors: HashMap<u64, ColorRgba>,
     pub fonts: HashMap<u64, f32>,
+    /// `UIImage` object id -> SF Symbol name or fallback glyph string.
+    pub images: HashMap<u64, String>,
     /// `CALayer` object id -> owning `UIView` object id.
     pub layers: HashMap<u64, u64>,
+    /// `UILayoutGuide` (safeAreaLayoutGuide) id -> owning `UIView` id.
+    pub layout_guides: HashMap<u64, u64>,
+    /// `NSLayoutAnchor` id -> descriptor.
+    pub anchors: HashMap<u64, LayoutAnchorInfo>,
+    /// `NSLayoutConstraint` id -> descriptor.
+    pub constraints: HashMap<u64, LayoutConstraintInfo>,
+    /// `UIButton` titleLabel object id -> owning button id.
+    pub title_labels: HashMap<u64, u64>,
+    /// `UIAction` object id -> handler pointer (block/closure).
+    pub ui_actions: HashMap<u64, u64>,
+    /// `NSDecimalNumber` object id -> string representation.
+    pub decimals: HashMap<u64, String>,
     pub views: HashMap<u64, ViewState>,
     pub key_window: Option<u64>,
     pub root_view_controller: Option<u64>,
@@ -131,6 +193,8 @@ impl FrameworkState {
         let cls = self.objc.object_class(id)?.to_string();
         let kind = if self.objc.is_subclass_of(&cls, "UIWindow") {
             ViewKind::Window
+        } else if self.objc.is_subclass_of(&cls, "UIStackView") {
+            ViewKind::StackView
         } else if self.objc.is_subclass_of(&cls, "UILabel") {
             ViewKind::Label
         } else if self.objc.is_subclass_of(&cls, "UIButton") {
@@ -153,6 +217,116 @@ impl FrameworkState {
         Some((root, actions))
     }
 
+    /// Apply active `NSLayoutConstraint` entries (constant and anchor-relative)
+    /// and distribute `UIStackView` arranged subviews so real frames are computed.
+    pub fn solve_layout(&mut self) {
+        const SAFE_TOP: f32 = 47.0;
+        const SAFE_BOTTOM: f32 = 34.0;
+
+        let active: Vec<LayoutConstraintInfo> = self
+            .constraints
+            .values()
+            .copied()
+            .filter(|c| c.active)
+            .collect();
+
+        // Two passes handle simple anchor chains (e.g. expression above display).
+        for _ in 0..2 {
+            for c in &active {
+                let Some(target_v) = self.views.get(&c.first.owner_id).map(|v| v.frame) else {
+                    continue;
+                };
+                let rhs = match c.second {
+                    None => c.constant,
+                    Some(sec) => {
+                        let Some(sv) = self.views.get(&sec.owner_id).map(|v| v.frame) else {
+                            continue;
+                        };
+                        let inset_top = if sec.is_safe_area { SAFE_TOP } else { 0.0 };
+                        let inset_bot = if sec.is_safe_area { SAFE_BOTTOM } else { 0.0 };
+                        let base = match sec.attr {
+                            LayoutAnchorAttr::Leading => sv.x,
+                            LayoutAnchorAttr::Trailing => sv.x + sv.width,
+                            LayoutAnchorAttr::Top => sv.y + inset_top,
+                            LayoutAnchorAttr::Bottom => sv.y + sv.height - inset_bot,
+                            LayoutAnchorAttr::Width => sv.width,
+                            LayoutAnchorAttr::Height => sv.height - inset_top - inset_bot,
+                        };
+                        base * c.multiplier + c.constant
+                    }
+                };
+                let mut f = target_v;
+                match c.first.attr {
+                    LayoutAnchorAttr::Leading => f.x = rhs,
+                    LayoutAnchorAttr::Trailing => {
+                        if rhs > f.x {
+                            f.width = rhs - f.x;
+                        }
+                    }
+                    LayoutAnchorAttr::Top => f.y = rhs,
+                    LayoutAnchorAttr::Bottom => {
+                        if f.height > 0.0 {
+                            f.y = rhs - f.height;
+                        } else if rhs > f.y {
+                            f.height = rhs - f.y;
+                        }
+                    }
+                    LayoutAnchorAttr::Width => f.width = rhs.max(0.0),
+                    LayoutAnchorAttr::Height => f.height = rhs.max(0.0),
+                }
+                if let Some(v) = self.views.get_mut(&c.first.owner_id) {
+                    v.frame = f;
+                }
+            }
+        }
+
+        // Layout UIStackView arranged subviews (equal fill along axis).
+        let stack_ids: Vec<u64> = self
+            .views
+            .values()
+            .filter(|v| v.kind == ViewKind::StackView && !v.arranged_subviews.is_empty())
+            .map(|v| v.id)
+            .collect();
+        for sid in stack_ids {
+            let (frame, axis, spacing, children) = {
+                let sv = &self.views[&sid];
+                (
+                    sv.frame,
+                    sv.stack_axis,
+                    sv.stack_spacing,
+                    sv.arranged_subviews.clone(),
+                )
+            };
+            let n = children.len() as f32;
+            let total_gap = spacing * (n - 1.0).max(0.0);
+            if axis == 0 {
+                let item_w = ((frame.width - total_gap) / n).max(0.0);
+                for (i, cid) in children.into_iter().enumerate() {
+                    if let Some(cv) = self.views.get_mut(&cid) {
+                        cv.frame = Rect {
+                            x: (i as f32) * (item_w + spacing),
+                            y: 0.0,
+                            width: item_w,
+                            height: frame.height,
+                        };
+                    }
+                }
+            } else {
+                let item_h = ((frame.height - total_gap) / n).max(0.0);
+                for (i, cid) in children.into_iter().enumerate() {
+                    if let Some(cv) = self.views.get_mut(&cid) {
+                        cv.frame = Rect {
+                            x: 0.0,
+                            y: (i as f32) * (item_h + spacing),
+                            width: frame.width,
+                            height: item_h,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     fn build_node(
         &self,
         id: u64,
@@ -160,7 +334,7 @@ impl FrameworkState {
     ) -> Option<SceneNode> {
         let v = self.views.get(&id)?;
         match v.kind {
-            ViewKind::Window | ViewKind::View => {
+            ViewKind::Window | ViewKind::View | ViewKind::StackView => {
                 let mut children = Vec::with_capacity(v.subviews.len());
                 for &child_id in &v.subviews {
                     if let Some(node) = self.build_node(child_id, actions) {
@@ -198,9 +372,16 @@ impl FrameworkState {
                 // inside its left circle.
                 let align_left_circle =
                     v.frame.width > v.frame.height * 1.4 && v.align == TextAlign::Left;
+                let title = if !v.text.is_empty() {
+                    v.text.clone()
+                } else if let Some(img) = &v.image_name {
+                    sf_symbol_fallback_glyph(img).to_string()
+                } else {
+                    String::new()
+                };
                 Some(SceneNode::Button {
                     frame: v.frame,
-                    title: v.text.clone(),
+                    title,
                     font_size: v.font_size,
                     corner_radius: v.corner_radius,
                     background: v.background,
@@ -218,7 +399,11 @@ impl FrameworkState {
         id
     }
 
-    fn resolve_string_arg(&self, ptr_or_nsstring: u64, mem: &wineglass_runtime::GuestMemory) -> String {
+    fn resolve_string_arg(
+        &self,
+        ptr_or_nsstring: u64,
+        mem: &wineglass_runtime::GuestMemory,
+    ) -> String {
         if let Some(s) = self.strings.get(&ptr_or_nsstring) {
             return s.clone();
         }
@@ -370,9 +555,15 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         "objc_autoreleaseReturnValue",
         "objc_retainAutoreleasedReturnValue",
     ] {
-        registry.register(sym, stub_handler(|a, _m, _o| StubOutcome::Return(a.args[0])));
+        registry.register(
+            sym,
+            stub_handler(|a, _m, _o| StubOutcome::Return(a.args[0])),
+        );
     }
-    registry.register("objc_release", stub_handler(|_a, _m, _o| StubOutcome::Return(0)));
+    registry.register(
+        "objc_release",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
     registry.register(
         "objc_storeStrong",
         stub_handler(|a, mem, _o| {
@@ -407,7 +598,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
 
                 // Is the receiver a Class handle?
-                if let Some(cls_name) = g.objc.class_name_for_handle(receiver).map(|s| s.to_string())
+                if let Some(cls_name) = g
+                    .objc
+                    .class_name_for_handle(receiver)
+                    .map(|s| s.to_string())
                 {
                     match sel_name.as_str() {
                         "alloc" => {
@@ -435,20 +629,30 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(obj);
                         }
                         "blackColor" => {
-                            return StubOutcome::Return(g.alloc_color(ColorRgba(0.0, 0.0, 0.0, 1.0)));
+                            return StubOutcome::Return(
+                                g.alloc_color(ColorRgba(0.0, 0.0, 0.0, 1.0)),
+                            );
                         }
                         "whiteColor" => {
-                            return StubOutcome::Return(g.alloc_color(ColorRgba(1.0, 1.0, 1.0, 1.0)));
+                            return StubOutcome::Return(
+                                g.alloc_color(ColorRgba(1.0, 1.0, 1.0, 1.0)),
+                            );
                         }
                         "orangeColor" => {
-                            return StubOutcome::Return(
-                                g.alloc_color(ColorRgba(1.0, 159.0 / 255.0, 10.0 / 255.0, 1.0)),
-                            );
+                            return StubOutcome::Return(g.alloc_color(ColorRgba(
+                                1.0,
+                                159.0 / 255.0,
+                                10.0 / 255.0,
+                                1.0,
+                            )));
                         }
                         "darkGrayColor" => {
-                            return StubOutcome::Return(
-                                g.alloc_color(ColorRgba(51.0 / 255.0, 51.0 / 255.0, 51.0 / 255.0, 1.0)),
-                            );
+                            return StubOutcome::Return(g.alloc_color(ColorRgba(
+                                51.0 / 255.0,
+                                51.0 / 255.0,
+                                51.0 / 255.0,
+                                1.0,
+                            )));
                         }
                         "lightGrayColor" => {
                             return StubOutcome::Return(g.alloc_color(ColorRgba(
@@ -467,7 +671,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             )));
                         }
                         "clearColor" => {
-                            return StubOutcome::Return(g.alloc_color(ColorRgba(0.0, 0.0, 0.0, 0.0)));
+                            return StubOutcome::Return(
+                                g.alloc_color(ColorRgba(0.0, 0.0, 0.0, 0.0)),
+                            );
                         }
                         "colorWithRed:green:blue:alpha:" => {
                             let r = f64::from_bits(a.fp[0]) as f32;
@@ -476,10 +682,44 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             let al = f64::from_bits(a.fp[3]) as f32;
                             return StubOutcome::Return(g.alloc_color(ColorRgba(r, gr, b, al)));
                         }
-                        "systemFontOfSize:" => {
+                        "colorWithWhite:alpha:" => {
+                            let w = f64::from_bits(a.fp[0]) as f32;
+                            let al = f64::from_bits(a.fp[1]) as f32;
+                            return StubOutcome::Return(g.alloc_color(ColorRgba(w, w, w, al)));
+                        }
+                        "systemFontOfSize:" | "systemFontOfSize:weight:" => {
                             let sz = f64::from_bits(a.fp[0]) as f32;
                             let obj = g.objc.alloc_object("UIFont");
                             g.fonts.insert(obj, sz.max(6.0));
+                            return StubOutcome::Return(obj);
+                        }
+                        "systemImageNamed:" => {
+                            let name = g.resolve_string_arg(a.args[2], mem);
+                            let obj = g.objc.alloc_object("UIImage");
+                            g.images.insert(obj, name);
+                            return StubOutcome::Return(obj);
+                        }
+                        "configurationWithPointSize:weight:" => {
+                            let obj = g.objc.alloc_object("UIImageSymbolConfiguration");
+                            return StubOutcome::Return(obj);
+                        }
+                        "actionWithTitle:image:identifier:handler:" => {
+                            let obj = g.objc.alloc_object("UIAction");
+                            g.ui_actions.insert(obj, a.args[5]);
+                            return StubOutcome::Return(obj);
+                        }
+                        "mainScreen" => {
+                            let scr = g.objc.alloc_object("UIScreen");
+                            return StubOutcome::Return(scr);
+                        }
+                        "activateConstraints:" => {
+                            g.solve_layout();
+                            return StubOutcome::Return(0);
+                        }
+                        "decimalNumberWithString:" => {
+                            let s = g.resolve_string_arg(a.args[2], mem);
+                            let obj = g.objc.alloc_object("NSDecimalNumber");
+                            g.decimals.insert(obj, s);
                             return StubOutcome::Return(obj);
                         }
                         "buttonWithType:" => {
@@ -567,12 +807,194 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(0)
                     }
                     "setFont:" => {
+                        let target_id = g.title_labels.get(&receiver).copied().unwrap_or(receiver);
                         if let Some(&sz) = g.fonts.get(&a.args[2]) {
-                            if let Some(v) = g.ensure_view(receiver) {
+                            if let Some(v) = g.ensure_view(target_id) {
                                 v.font_size = sz;
                             }
                         }
                         StubOutcome::Return(0)
+                    }
+                    "setAdjustsFontSizeToFitWidth:" => {
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.adjusts_font_size = a.args[2] != 0;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setMinimumScaleFactor:" => {
+                        let f = f64::from_bits(a.fp[0]) as f32;
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.minimum_scale_factor = f;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setTintColor:" => {
+                        if let Some(&c) = g.colors.get(&a.args[2]) {
+                            if let Some(v) = g.ensure_view(receiver) {
+                                v.tint_color = c;
+                            }
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setClipsToBounds:" => {
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.clips_to_bounds = a.args[2] != 0;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setTranslatesAutoresizingMaskIntoConstraints:" => {
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.translates_autoresizing = a.args[2] != 0;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "safeAreaLayoutGuide" => {
+                        let lg = g.objc.alloc_object("UILayoutGuide");
+                        g.layout_guides.insert(lg, receiver);
+                        StubOutcome::Return(lg)
+                    }
+                    "leadingAnchor" | "trailingAnchor" | "topAnchor" | "bottomAnchor"
+                    | "widthAnchor" | "heightAnchor" => {
+                        let attr = match sel_name.as_str() {
+                            "leadingAnchor" => LayoutAnchorAttr::Leading,
+                            "trailingAnchor" => LayoutAnchorAttr::Trailing,
+                            "topAnchor" => LayoutAnchorAttr::Top,
+                            "bottomAnchor" => LayoutAnchorAttr::Bottom,
+                            "widthAnchor" => LayoutAnchorAttr::Width,
+                            _ => LayoutAnchorAttr::Height,
+                        };
+                        let (owner_id, is_safe_area) = match g.layout_guides.get(&receiver) {
+                            Some(&vid) => (vid, true),
+                            None => (receiver, false),
+                        };
+                        let aid = g.objc.alloc_object("NSLayoutAnchor");
+                        g.anchors.insert(
+                            aid,
+                            LayoutAnchorInfo {
+                                owner_id,
+                                is_safe_area,
+                                attr,
+                            },
+                        );
+                        StubOutcome::Return(aid)
+                    }
+                    "constraintEqualToAnchor:"
+                    | "constraintEqualToAnchor:constant:"
+                    | "constraintEqualToAnchor:multiplier:"
+                    | "constraintEqualToConstant:" => {
+                        let Some(&first) = g.anchors.get(&receiver) else {
+                            return StubOutcome::Return(0);
+                        };
+                        let info = match sel_name.as_str() {
+                            "constraintEqualToAnchor:" => LayoutConstraintInfo {
+                                first,
+                                second: g.anchors.get(&a.args[2]).copied(),
+                                constant: 0.0,
+                                multiplier: 1.0,
+                                active: false,
+                            },
+                            "constraintEqualToAnchor:constant:" => LayoutConstraintInfo {
+                                first,
+                                second: g.anchors.get(&a.args[2]).copied(),
+                                constant: f64::from_bits(a.fp[0]) as f32,
+                                multiplier: 1.0,
+                                active: false,
+                            },
+                            "constraintEqualToAnchor:multiplier:" => LayoutConstraintInfo {
+                                first,
+                                second: g.anchors.get(&a.args[2]).copied(),
+                                constant: 0.0,
+                                multiplier: f64::from_bits(a.fp[0]) as f32,
+                                active: false,
+                            },
+                            _ => LayoutConstraintInfo {
+                                first,
+                                second: None,
+                                constant: f64::from_bits(a.fp[0]) as f32,
+                                multiplier: 1.0,
+                                active: false,
+                            },
+                        };
+                        let cid = g.objc.alloc_object("NSLayoutConstraint");
+                        g.constraints.insert(cid, info);
+                        StubOutcome::Return(cid)
+                    }
+                    "setActive:" => {
+                        if let Some(c) = g.constraints.get_mut(&receiver) {
+                            c.active = a.args[2] != 0;
+                        }
+                        if a.args[2] != 0 {
+                            g.solve_layout();
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setAxis:" => {
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.stack_axis = a.args[2];
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setSpacing:" => {
+                        let sp = f64::from_bits(a.fp[0]) as f32;
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.stack_spacing = sp;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setDistribution:" | "setAlignment:" => StubOutcome::Return(0),
+                    "addArrangedSubview:" => {
+                        let child = a.args[2];
+                        let _ = g.ensure_view(child);
+                        if let Some(v) = g.ensure_view(receiver) {
+                            if !v.arranged_subviews.contains(&child) {
+                                v.arranged_subviews.push(child);
+                            }
+                            if !v.subviews.contains(&child) {
+                                v.subviews.push(child);
+                            }
+                        }
+                        g.solve_layout();
+                        StubOutcome::Return(0)
+                    }
+                    "titleLabel" => {
+                        let lid = g.objc.alloc_object("UILabel");
+                        g.title_labels.insert(lid, receiver);
+                        StubOutcome::Return(lid)
+                    }
+                    "setImage:forState:" => {
+                        let name = g.images.get(&a.args[2]).cloned();
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.image_name = name;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setPreferredSymbolConfiguration:forImageIn:" => StubOutcome::Return(0),
+                    "setContentHorizontalAlignment:" => {
+                        let align = match a.args[2] {
+                            1 => TextAlign::Left,
+                            2 => TextAlign::Right,
+                            _ => TextAlign::Center,
+                        };
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.align = align;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "addAction:forControlEvents:" => {
+                        if let Some(v) = g.ensure_view(receiver) {
+                            v.ui_action = Some(a.args[2]);
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "stringValue" => {
+                        let text = g
+                            .decimals
+                            .get(&receiver)
+                            .cloned()
+                            .unwrap_or_else(|| "0".to_string());
+                        let obj = g.objc.alloc_object("NSString");
+                        g.strings.insert(obj, text);
+                        StubOutcome::Return(obj)
                     }
                     "setTextAlignment:" => {
                         let align = match a.args[2] {
@@ -678,6 +1100,46 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    // ---- Targeted Swift runtime / ARC / metadata stubs -------------------
+    // Smallest subset required by Swift UIKit apps like StandardCalculator.
+    for sym in [
+        "swift_retain",
+        "swift_retain_n",
+        "swift_bridgeObjectRetain",
+        "swift_getInitializedObjCClass",
+        "objc_opt_self",
+    ] {
+        registry.register(
+            sym,
+            stub_handler(|a, _m, _o| StubOutcome::Return(a.args[0])),
+        );
+    }
+    for sym in [
+        "swift_release",
+        "swift_release_n",
+        "swift_bridgeObjectRelease",
+        "swift_deallocObject",
+        "swift_beginAccess",
+        "swift_endAccess",
+    ] {
+        registry.register(sym, stub_handler(|_a, _m, _o| StubOutcome::Return(0)));
+    }
+    registry.register(
+        "swift_once",
+        stub_handler(|a, mem, _o| {
+            // Minimal single-threaded dispatch_once semantics: if *token == 0,
+            // mark done (-1) and tail-call the initializer function.
+            let token_addr = a.args[0];
+            let init_fn = a.args[1];
+            let cur = mem.read_u64(token_addr).unwrap_or(0);
+            if cur == 0 && init_fn != 0 {
+                let _ = mem.write_u64(token_addr, u64::MAX);
+                return StubOutcome::CallGuest(init_fn);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+
     // ---- stack canary symbols (clang -fstack-protector) ------------------
     registry.register(
         "___stack_chk_guard",
@@ -707,6 +1169,17 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             StubOutcome::Exit(134)
         }),
     );
+}
+
+/// Fallback glyph for SF Symbols used by StandardCalculator when Apple's
+/// proprietary SF Symbol font assets are not present.
+pub fn sf_symbol_fallback_glyph(name: &str) -> &str {
+    match name {
+        "list.bullet" => "≡",
+        "delete.left" => "⌫",
+        "calculator" => "▦",
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -749,5 +1222,91 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(out, StubOutcome::Return(v) if v != 0));
+    }
+
+    #[test]
+    fn stack_view_and_constraints_compute_frames() {
+        let mut st = FrameworkState::new();
+        let stack = st.objc.alloc_object("UIStackView");
+        {
+            let sv = st.ensure_view(stack).unwrap();
+            sv.frame = Rect {
+                x: 16.0,
+                y: 400.0,
+                width: 358.0,
+                height: 80.0,
+            };
+            sv.stack_axis = 0; // horizontal
+            sv.stack_spacing = 10.0;
+        }
+        let mut btns = Vec::new();
+        for _ in 0..4 {
+            let b = st.objc.alloc_object("UIButton");
+            st.ensure_view(b);
+            st.views.get_mut(&stack).unwrap().arranged_subviews.push(b);
+            st.views.get_mut(&stack).unwrap().subviews.push(b);
+            btns.push(b);
+        }
+        st.solve_layout();
+        // (358 - 3*10) / 4 = 82.0 width each
+        assert!((st.views[&btns[0]].frame.width - 82.0).abs() < 0.01);
+        assert!((st.views[&btns[1]].frame.x - 92.0).abs() < 0.01);
+        assert!((st.views[&btns[3]].frame.x - 276.0).abs() < 0.01);
+        assert_eq!(sf_symbol_fallback_glyph("delete.left"), "⌫");
+        assert_eq!(sf_symbol_fallback_glyph("list.bullet"), "≡");
+    }
+
+    #[test]
+    fn swift_runtime_arc_and_once_stubs() {
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg = StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg, state);
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x2000, 0x1000);
+        assert_eq!(
+            reg.dispatch(
+                "swift_retain",
+                [0xDEAD, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::Return(0xDEAD))
+        );
+        assert_eq!(
+            reg.dispatch(
+                "swift_release",
+                [0xDEAD, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(
+            reg.dispatch(
+                "swift_once",
+                [0x2000, 0x1_0000_4000, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::CallGuest(0x1_0000_4000))
+        );
+        // Second call sees token != 0 and skips initializer.
+        assert_eq!(
+            reg.dispatch(
+                "swift_once",
+                [0x2000, 0x1_0000_4000, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::Return(0))
+        );
     }
 }

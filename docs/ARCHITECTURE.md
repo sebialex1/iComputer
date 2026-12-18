@@ -147,7 +147,13 @@ stubs capture output in memory. Network, file, and entitlement mediation are
 designed as stub registries in later phases; nothing guest-controlled reaches
 host syscalls directly at any layer.
 
-## Non-goals (phase 1)
+- See [`docs/REUSE.md`](REUSE.md) for the `atomsprout/vphone-windows`
+  licensing audit and separation rules (no QEMU, no `reims-vgpu`, no vendored
+  code).
+- See [`docs/targets/standardcalculator-imports.md`](targets/standardcalculator-imports.md)
+  for the pinned `everettjf/copyapp` StandardCalculator API/launch-blocker audit.
+
+## Non-goals (phase 1–4)
 
 No UIKit completion, no Swift runtime, no Metal, no IPA packaging, no
 emulation of iOS itself. Phase 1 proves: parse → plan → map → execute →

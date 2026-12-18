@@ -66,13 +66,30 @@ calculator UI is a native shell preview (not guest code).
   `=`, and divide-by-zero `"Error"`. Verified both via automated end-to-end
   tests and offscreen Vulkan render (`12 + 3 = 15`).
 
-## Phase 4 — Compatibility Target 001: external Swift StandardCalculator (next)
+## Phase 4 — Compatibility Target 001: external Swift StandardCalculator (in progress)
 
-- Execute the independently built **Swift** `StandardCalculator` from
-  `everettjf/copyapp` (real Swift/UIKit binary, not our C/ObjC fixture).
-- Needs: Dynarmic JIT (`wineglass-cpu-dynarmic`), Swift runtime metadata &
-  ARC (`$s…` symbols, protocol conformance, witness tables), Auto Layout /
-  `UIStackView` / constraint engine, and broader Foundation/UIKit coverage.
+- Licensing/reuse audit complete: [`docs/REUSE.md`](REUSE.md) (no code
+  vendored from `vphone-windows`).
+- macOS CI workflow builds unsigned `iphoneos` `arm64` `.app` directly from
+  pinned `everettjf/copyapp` (`a889d3773b7e9b6e0196376e0cc0e871136f5646`,
+  Apache-2.0) and runs `wineglass inspect`:
+  `.github/workflows/build-standard-calculator.yml`.
+- Source-derived import & blocker report:
+  [`docs/targets/standardcalculator-imports.md`](targets/standardcalculator-imports.md).
+- Targeted blockers landed: `UIResponder`, `UIScreen`, `UILayoutGuide`
+  (`safeAreaLayoutGuide`), `NSLayoutAnchor`/`NSLayoutConstraint` solver,
+  `UIStackView` arranged-subview distribution, `UIImage(systemName:)` fallback
+  glyphs (`list.bullet` → `≡`, `delete.left` → `⌫`), `UIColor(white:alpha:)`,
+  `UIFont.systemFont(ofSize:weight:)`, `UIButton` (`titleLabel`, `setImage:`,
+  `addAction:`), `UILabel` scaling flags, `NSDecimalNumber`, and minimal Swift
+  ARC/runtime stubs (`swift_retain`/`release`/`bridgeObject*`/`once`/
+  `beginAccess`/`endAccess`/`getInitializedObjCClass`).
+- Remaining to actually launch the compiled Swift `.app`: download CI
+  artifact, append exact `wineglass inspect` dump, implement `UIApplicationMain`
+  → `AppDelegate.application(_:didFinishLaunchingWithOptions:)`, Swift
+  metadata/witness tables & `Decimal` operators, and `UIAction` closure
+  trampoline. Dynarmic JIT only if profiling shows interpreter speed blocks
+  interaction on i3-8100.
 
 ## Phase 5 — simple third-party IPA research
 

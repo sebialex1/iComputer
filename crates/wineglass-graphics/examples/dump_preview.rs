@@ -4,7 +4,9 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use wineglass_graphics::{render_offscreen_rgba, ShellConfig, ShellMode, PHONE_HEIGHT, PHONE_WIDTH};
+use wineglass_graphics::{
+    render_offscreen_rgba, ShellConfig, ShellMode, PHONE_HEIGHT, PHONE_WIDTH,
+};
 
 fn write_ppm(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) {
     let mut f = File::create(path).expect("create ppm");

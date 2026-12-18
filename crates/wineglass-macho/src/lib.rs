@@ -845,8 +845,8 @@ fn decode_chained_fixups(
         r.need(seg_info + 22, page_count * 2, "page_start[]")?;
 
         let stride: usize = match ptr_fmt {
-            2 | 6 => 4,       // PTR_64, PTR_64_OFFSET
-            1 | 9 | 12 => 8,  // ARM64E variants
+            2 | 6 => 4,      // PTR_64, PTR_64_OFFSET
+            1 | 9 | 12 => 8, // ARM64E variants
             _ => continue,
         };
 
@@ -908,7 +908,7 @@ fn decode_chained_fixups(
                 } else {
                     // Rebase
                     let target = match ptr_fmt {
-                        2 => raw & 0xF_FFFF_FFFF, // PTR_64: raw vmaddr
+                        2 => raw & 0xF_FFFF_FFFF,                          // PTR_64: raw vmaddr
                         6 => image_base.wrapping_add(raw & 0xF_FFFF_FFFF), // PTR_64_OFFSET
                         _ => {
                             // ARM64E variants: low 43 bits = offset/target
@@ -1226,17 +1226,18 @@ mod tests {
         img[16..20].copy_from_slice(&ncmds.to_le_bytes());
         img[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
 
-        let write_seg = |buf: &mut [u8], off: usize, name: &str, vm: u64, vms: u64, fo: u64, fs: u64| {
-            buf[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
-            buf[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
-            let mut nm = [0u8; 16];
-            nm[..name.len()].copy_from_slice(name.as_bytes());
-            buf[off + 8..off + 24].copy_from_slice(&nm);
-            buf[off + 24..off + 32].copy_from_slice(&vm.to_le_bytes());
-            buf[off + 32..off + 40].copy_from_slice(&vms.to_le_bytes());
-            buf[off + 40..off + 48].copy_from_slice(&fo.to_le_bytes());
-            buf[off + 48..off + 56].copy_from_slice(&fs.to_le_bytes());
-        };
+        let write_seg =
+            |buf: &mut [u8], off: usize, name: &str, vm: u64, vms: u64, fo: u64, fs: u64| {
+                buf[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
+                let mut nm = [0u8; 16];
+                nm[..name.len()].copy_from_slice(name.as_bytes());
+                buf[off + 8..off + 24].copy_from_slice(&nm);
+                buf[off + 24..off + 32].copy_from_slice(&vm.to_le_bytes());
+                buf[off + 32..off + 40].copy_from_slice(&vms.to_le_bytes());
+                buf[off + 40..off + 48].copy_from_slice(&fo.to_le_bytes());
+                buf[off + 48..off + 56].copy_from_slice(&fs.to_le_bytes());
+            };
         write_seg(&mut img, 32, "__TEXT", 0x1_0000_0000, 0x4000, 0, 0x100);
         write_seg(&mut img, 104, "__DATA", 0x1_0000_4000, 0x4000, 0x100, 0x100);
         // LC_DYLD_CHAINED_FIXUPS at 176 -> dataoff=0x200, datasize=0x100

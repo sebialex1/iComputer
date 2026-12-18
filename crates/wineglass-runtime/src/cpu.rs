@@ -133,22 +133,22 @@ impl CpuState {
     }
     fn cond(&self, cond: u32) -> bool {
         match cond & 0xF {
-            0x0 => self.z,                       // EQ
-            0x1 => !self.z,                      // NE
-            0x2 => self.c,                       // CS/HS
-            0x3 => !self.c,                      // CC/LO
-            0x4 => self.n,                       // MI
-            0x5 => !self.n,                      // PL
-            0x6 => self.v,                       // VS
-            0x7 => !self.v,                      // VC
-            0x8 => self.c && !self.z,            // HI
-            0x9 => !self.c || self.z,            // LS
-            0xA => self.n == self.v,             // GE
-            0xB => self.n != self.v,             // LT
-            0xC => !self.z && self.n == self.v,  // GT
-            0xD => self.z || self.n != self.v,   // LE
-            0xE => true,                         // AL
-            _ => true,                           // NV
+            0x0 => self.z,                      // EQ
+            0x1 => !self.z,                     // NE
+            0x2 => self.c,                      // CS/HS
+            0x3 => !self.c,                     // CC/LO
+            0x4 => self.n,                      // MI
+            0x5 => !self.n,                     // PL
+            0x6 => self.v,                      // VS
+            0x7 => !self.v,                     // VC
+            0x8 => self.c && !self.z,           // HI
+            0x9 => !self.c || self.z,           // LS
+            0xA => self.n == self.v,            // GE
+            0xB => self.n != self.v,            // LT
+            0xC => !self.z && self.n == self.v, // GT
+            0xD => self.z || self.n != self.v,  // LE
+            0xE => true,                        // AL
+            _ => true,                          // NV
         }
     }
 }
@@ -702,10 +702,46 @@ impl Machine {
                         }
                     }
                 }
-                0b001000 => shift_val(a, 0, if sf == 1 { b as u32 & 63 } else { b as u32 & 31 }, sf),
-                0b001001 => shift_val(a, 1, if sf == 1 { b as u32 & 63 } else { b as u32 & 31 }, sf),
-                0b001010 => shift_val(a, 2, if sf == 1 { b as u32 & 63 } else { b as u32 & 31 }, sf),
-                0b001011 => shift_val(a, 3, if sf == 1 { b as u32 & 63 } else { b as u32 & 31 }, sf),
+                0b001000 => shift_val(
+                    a,
+                    0,
+                    if sf == 1 {
+                        b as u32 & 63
+                    } else {
+                        b as u32 & 31
+                    },
+                    sf,
+                ),
+                0b001001 => shift_val(
+                    a,
+                    1,
+                    if sf == 1 {
+                        b as u32 & 63
+                    } else {
+                        b as u32 & 31
+                    },
+                    sf,
+                ),
+                0b001010 => shift_val(
+                    a,
+                    2,
+                    if sf == 1 {
+                        b as u32 & 63
+                    } else {
+                        b as u32 & 31
+                    },
+                    sf,
+                ),
+                0b001011 => shift_val(
+                    a,
+                    3,
+                    if sf == 1 {
+                        b as u32 & 63
+                    } else {
+                        b as u32 & 31
+                    },
+                    sf,
+                ),
                 _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
             };
             self.cpu
@@ -1356,9 +1392,8 @@ fn decode_fp_imm8(imm8: u8) -> f64 {
     let sign = ((imm8 >> 7) & 1) as u64;
     let b6 = ((imm8 >> 6) & 1) as u64;
     let not_b6 = b6 ^ 1;
-    let exp = (not_b6 << 10)
-        | (if b6 == 1 { 0xFFu64 } else { 0u64 } << 2)
-        | (((imm8 >> 4) & 0x3) as u64);
+    let exp =
+        (not_b6 << 10) | (if b6 == 1 { 0xFFu64 } else { 0u64 } << 2) | (((imm8 >> 4) & 0x3) as u64);
     let frac = ((imm8 & 0xF) as u64) << 48;
     f64::from_bits((sign << 63) | (exp << 52) | frac)
 }

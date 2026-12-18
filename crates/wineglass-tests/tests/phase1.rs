@@ -167,23 +167,28 @@ fn real_guest_calculator_runs_arm64_callbacks_end_to_end() {
         .unwrap()
         .to_scene_and_actions()
         .expect("guest created live UIWindow");
-    assert_eq!(actions0.len(), 19, "expected 19 real UIButtons with guest IMPs");
+    assert_eq!(
+        actions0.len(),
+        19,
+        "expected 19 real UIButtons with guest IMPs"
+    );
     assert_eq!(find_label(&scene0).as_deref(), Some("0"));
 
     // Tap sequence helper: invokes the REAL guest ARM64 `onButton:` IMP!
     let mut tap = |titles: &[&str]| -> String {
         for title in titles {
-            let (scene, actions) = state
-                .lock()
-                .unwrap()
-                .to_scene_and_actions()
-                .expect("scene");
+            let (scene, actions) = state.lock().unwrap().to_scene_and_actions().expect("scene");
             let act_id = find_btn_action(&scene, title)
                 .unwrap_or_else(|| panic!("missing guest button {title:?}"));
             let act = actions[&act_id];
             assert_ne!(act.imp, 0, "button {title:?} must bind a real guest IMP");
             machine
-                .call_guest(act.imp, &[act.target, act.selector, act.sender], &[], 1_000_000)
+                .call_guest(
+                    act.imp,
+                    &[act.target, act.selector, act.sender],
+                    &[],
+                    1_000_000,
+                )
                 .unwrap_or_else(|e| panic!("guest callback for {title:?} failed: {e}"));
         }
         let (scene, _) = state.lock().unwrap().to_scene_and_actions().unwrap();
