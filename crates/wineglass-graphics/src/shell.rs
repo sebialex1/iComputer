@@ -1,16 +1,19 @@
 //! Desktop app shell: native window (winit) + Vulkan surface (wgpu Vulkan
-//! backend) + egui UI. Presents a phone-sized iOS app surface
-//! (390x844 logical points, resizable with aspect handling), maps mouse to
+//! backend) + egui UI. Presents ONLY the phone-sized iOS app surface
+//! (390x844 logical points, resizable with aspect preserved), maps mouse to
 //! logged touch events, routes keyboard input to the app, and supports a
-//! debug overlay (FPS, guest state, missing imports, last stub call).
+//! toggleable debug overlay (`F2`: FPS, guest state, missing imports, last
+//! stub call).
 //!
 //! Linux first; the same code builds for Windows (winit/wgpu/egui are
 //! cross-platform, Vulkan backend is requested explicitly).
 
-use crate::scene::{CalcCore, CalcKey, CALC_BUTTONS};
+use crate::scene::{CalcCore, CalcKey};
 use crate::{PHONE_HEIGHT, PHONE_WIDTH};
 use std::fmt;
 use std::time::Instant;
+
+const BOOT_DURATION_MS: u128 = 600;
 
 #[derive(Debug, Clone)]
 pub enum ShellMode {
@@ -86,6 +89,7 @@ struct ShellApp {
     config: ShellConfig,
     egui_ctx: egui::Context,
     started: Instant,
+    skip_boot: bool,
     taps: u64,
     calc: CalcCore,
     show_debug: bool,
@@ -120,9 +124,10 @@ impl ShellApp {
             config,
             egui_ctx: egui::Context::default(),
             started: Instant::now(),
+            skip_boot: false,
             taps: 0,
             calc: CalcCore::new(),
-            show_debug: true,
+            show_debug: false,
             fps_ema: 0.0,
             last_frame: Instant::now(),
             debug: DebugInfo {
@@ -134,6 +139,10 @@ impl ShellApp {
             phone_rect: None,
             phone_scale: 1.0,
         }
+    }
+
+    fn is_booting(&self) -> bool {
+        !self.skip_boot && self.started.elapsed().as_millis() < BOOT_DURATION_MS
     }
 
     fn handle_pointer_and_keys(&mut self) {
@@ -158,10 +167,22 @@ impl ShellApp {
                         }
                     }
                 }
-                egui::Event::MouseMoved(pos) => {
-                    let _ = pos;
+                egui::Event::Text(text) => {
+                    if matches!(self.config.mode, ShellMode::CalculatorPreview) {
+                        for ch in text.chars() {
+                            if let Some(k) = char_to_calc_key(ch) {
+                                self.calc.press(k);
+                                self.debug.last_key = Some(format!("'{ch}'"));
+                            }
+                        }
+                    }
                 }
-                egui::Event::Key { key, pressed, .. } => {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
                     if *pressed {
                         self.debug.last_key = Some(format!("{key:?}"));
                         eprintln!("[wineglass:input] key {key:?} routed to app shell");
@@ -169,25 +190,10 @@ impl ShellApp {
                             self.show_debug = !self.show_debug;
                         }
                         if matches!(self.config.mode, ShellMode::CalculatorPreview) {
-                            use CalcKey as K;
                             let ck = match key {
-                                egui::Key::Num0 => Some(K::Digit(0)),
-                                egui::Key::Num1 => Some(K::Digit(1)),
-                                egui::Key::Num2 => Some(K::Digit(2)),
-                                egui::Key::Num3 => Some(K::Digit(3)),
-                                egui::Key::Num4 => Some(K::Digit(4)),
-                                egui::Key::Num5 => Some(K::Digit(5)),
-                                egui::Key::Num6 => Some(K::Digit(6)),
-                                egui::Key::Num7 => Some(K::Digit(7)),
-                                egui::Key::Num8 => Some(K::Digit(8)),
-                                egui::Key::Num9 => Some(K::Digit(9)),
-                                egui::Key::Period => Some(K::Decimal),
-                                egui::Key::Plus => Some(K::Add),
-                                egui::Key::Minus => Some(K::Subtract),
-                                egui::Key::X => Some(K::Multiply),
-                                egui::Key::Slash => Some(K::Divide),
-                                egui::Key::Enter | egui::Key::Equals => Some(K::Equals),
-                                egui::Key::Escape | egui::Key::Backspace => Some(K::Clear),
+                                egui::Key::Enter => Some(CalcKey::Equals),
+                                egui::Key::Equals if !modifiers.shift => Some(CalcKey::Equals),
+                                egui::Key::Escape | egui::Key::Backspace => Some(CalcKey::Clear),
                                 _ => None,
                             };
                             if let Some(k) = ck {
@@ -204,61 +210,45 @@ impl ShellApp {
     fn ui(&mut self, ctx: &egui::Context) {
         self.handle_pointer_and_keys();
 
-        egui::TopBottomPanel::top("desktop_chrome").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("iComputer  ·  {}", self.config.title)).strong(),
-                );
-                ui.separator();
-                ui.label(&self.config.subtitle);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_debug, "Debug overlay (F2)");
-                    ui.label(format!("{:.0} fps", self.fps_ema));
-                });
-            });
-        });
-
+        // Full-window pure black canvas — no desktop toolbar, no outer bezel.
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 24, 28)))
+            .frame(egui::Frame::none().fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
-                let avail = ui.available_rect_before_wrap();
-                let scale = ((avail.height() - 24.0) / PHONE_HEIGHT)
-                    .min((avail.width() - 24.0) / PHONE_WIDTH)
-                    .clamp(0.2, 1.4);
+                let avail = ui.max_rect();
+                let scale = (avail.width() / PHONE_WIDTH)
+                    .min(avail.height() / PHONE_HEIGHT)
+                    .max(0.1);
                 self.phone_scale = scale;
                 let pw = PHONE_WIDTH * scale;
                 let ph = PHONE_HEIGHT * scale;
                 let min = egui::pos2(
-                    avail.min.x + (avail.width() - pw) / 2.0,
-                    avail.min.y + (avail.height() - ph) / 2.0,
+                    avail.min.x + (avail.width() - pw) * 0.5,
+                    avail.min.y + (avail.height() - ph) * 0.5,
                 );
                 let rect = egui::Rect::from_min_size(min, egui::vec2(pw, ph));
                 self.phone_rect = Some(rect);
 
-                let booting = self.started.elapsed().as_millis() < 900;
-                egui::Area::new(egui::Id::new("phone"))
-                    .fixed_pos(min)
-                    .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(egui::Color32::BLACK)
-                            .rounding(egui::Rounding::same(36.0 * scale))
-                            .inner_margin(egui::Margin::same(18.0 * scale))
-                            .stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_gray(70)))
-                            .show(ui, |ui| {
-                                ui.set_width(pw - 36.0 * scale);
-                                ui.set_height(ph - 36.0 * scale);
-                                if booting {
-                                    self.boot_screen(ui, scale);
-                                } else {
-                                    match &self.config.mode.clone() {
-                                        ShellMode::Guest { .. } => self.guest_screen(ui, scale),
-                                        ShellMode::CalculatorPreview => {
-                                            self.calculator_screen(ui, scale)
-                                        }
-                                    }
-                                }
-                            });
-                    });
+                // Clip all phone content strictly to the 390x844 logical viewport.
+                let mut child = ui.child_ui(rect, egui::Layout::top_down(egui::Align::Min), None);
+                child.set_clip_rect(rect);
+                child
+                    .painter()
+                    .rect_filled(rect, 0.0, egui::Color32::BLACK);
+
+                let booting = self.is_booting();
+                if booting {
+                    self.boot_screen(&mut child, rect, scale);
+                } else {
+                    match self.config.mode.clone() {
+                        ShellMode::Guest { .. } => self.guest_screen(&mut child, rect, scale),
+                        ShellMode::CalculatorPreview => {
+                            self.calculator_screen(&mut child, rect, scale)
+                        }
+                    }
+                }
+
+                // Subtle iOS-style home indicator bar at the bottom of the screen.
+                self.draw_home_indicator(child.painter(), rect, scale);
 
                 if self.show_debug && !booting {
                     self.debug_overlay(ctx, rect, scale);
@@ -266,169 +256,349 @@ impl ShellApp {
             });
     }
 
-    fn boot_screen(&self, ui: &mut egui::Ui, scale: f32) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(300.0 * scale);
-            ui.label(
-                egui::RichText::new("iComputer")
-                    .size(42.0 * scale)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(10.0 * scale);
-            ui.label(
-                egui::RichText::new("Wineglass translation layer")
-                    .size(17.0 * scale)
-                    .color(egui::Color32::from_gray(170)),
-            );
-            ui.add_space(28.0 * scale);
-            ui.spinner();
-            ui.add_space(10.0 * scale);
-            ui.label(
-                egui::RichText::new(format!("loading {} …", self.config.title))
-                    .size(15.0 * scale)
-                    .color(egui::Color32::from_gray(140)),
-            );
-        });
+    fn draw_home_indicator(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
+        let w = 134.0 * scale;
+        let h = 5.0 * scale;
+        let cx = rect.center().x;
+        let y = rect.max.y - 8.0 * scale - h;
+        let bar = egui::Rect::from_min_size(egui::pos2(cx - w * 0.5, y), egui::vec2(w, h));
+        painter.rect_filled(
+            bar,
+            egui::Rounding::same(h * 0.5),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+        );
     }
 
-    fn guest_screen(&mut self, ui: &mut egui::Ui, scale: f32) {
+    fn draw_status_bar(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
+        let time_pos = egui::pos2(rect.min.x + 28.0 * scale, rect.min.y + 18.0 * scale);
+        painter.text(
+            time_pos,
+            egui::Align2::LEFT_TOP,
+            "9:41",
+            egui::FontId::proportional(15.0 * scale),
+            egui::Color32::WHITE,
+        );
+        // Minimal battery icon on the right (clean geometry, no font dependency).
+        let bx = rect.max.x - 48.0 * scale;
+        let by = rect.min.y + 20.0 * scale;
+        let body = egui::Rect::from_min_size(
+            egui::pos2(bx, by),
+            egui::vec2(22.0 * scale, 11.0 * scale),
+        );
+        painter.rect_stroke(
+            body,
+            egui::Rounding::same(2.5 * scale),
+            egui::Stroke::new(1.2 * scale, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+        );
+        let fill = body.shrink(2.0 * scale);
+        painter.rect_filled(
+            fill,
+            egui::Rounding::same(1.2 * scale),
+            egui::Color32::WHITE,
+        );
+        let cap = egui::Rect::from_min_size(
+            egui::pos2(body.max.x + 1.5 * scale, by + 3.2 * scale),
+            egui::vec2(1.8 * scale, 4.6 * scale),
+        );
+        painter.rect_filled(
+            cap,
+            egui::Rounding::same(0.9 * scale),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+        );
+    }
+
+    fn boot_screen(&self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
+        let painter = ui.painter();
+        let center = rect.center();
+        painter.text(
+            egui::pos2(center.x, center.y - 26.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            "iComputer",
+            egui::FontId::proportional(38.0 * scale),
+            egui::Color32::WHITE,
+        );
+        painter.text(
+            egui::pos2(center.x, center.y + 14.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            &self.config.title,
+            egui::FontId::proportional(15.0 * scale),
+            egui::Color32::from_gray(150),
+        );
+        // Subtle animated loading bar
+        let t = (self.started.elapsed().as_secs_f32() / (BOOT_DURATION_MS as f32 / 1000.0))
+            .clamp(0.0, 1.0);
+        let bw = 120.0 * scale;
+        let bh = 3.0 * scale;
+        let track = egui::Rect::from_center_size(
+            egui::pos2(center.x, center.y + 44.0 * scale),
+            egui::vec2(bw, bh),
+        );
+        painter.rect_filled(
+            track,
+            egui::Rounding::same(bh * 0.5),
+            egui::Color32::from_gray(45),
+        );
+        let fill = egui::Rect::from_min_size(track.min, egui::vec2(bw * t, bh));
+        painter.rect_filled(fill, egui::Rounding::same(bh * 0.5), egui::Color32::WHITE);
+    }
+
+    fn guest_screen(&mut self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
         let (output, error_line) = match &self.config.mode {
             ShellMode::Guest { output, error, .. } => (output.clone(), error.clone()),
             _ => (String::new(), None),
         };
-        ui.vertical_centered(|ui| {
-            ui.add_space(46.0 * scale);
-            ui.label(egui::RichText::new("9:41").size(15.0 * scale).strong().color(egui::Color32::WHITE));
-            ui.add_space(120.0 * scale);
-            if let Some(err) = &error_line {
-                ui.label(egui::RichText::new("⚠ load/execute failed").size(22.0 * scale).color(egui::Color32::from_rgb(255, 110, 90)));
-                ui.add_space(14.0 * scale);
-                ui.label(egui::RichText::new(err).size(16.0 * scale).color(egui::Color32::LIGHT_GRAY));
+        let painter = ui.painter();
+        self.draw_status_bar(painter, rect, scale);
+
+        let cx = rect.center().x;
+        let mut cy = rect.min.y + 340.0 * scale;
+
+        if let Some(err) = &error_line {
+            painter.text(
+                egui::pos2(cx, cy - 28.0 * scale),
+                egui::Align2::CENTER_CENTER,
+                "Launch Failed",
+                egui::FontId::proportional(24.0 * scale),
+                egui::Color32::from_rgb(255, 105, 97),
+            );
+            let galley = painter.layout(
+                err.clone(),
+                egui::FontId::proportional(14.0 * scale),
+                egui::Color32::from_gray(200),
+                rect.width() - 48.0 * scale,
+            );
+            let gpos = egui::pos2(cx - galley.size().x * 0.5, cy);
+            painter.galley(gpos, galley, egui::Color32::from_gray(200));
+            cy += 90.0 * scale;
+        } else {
+            let text = output.trim();
+            let display = if text.is_empty() {
+                "(no guest output)"
             } else {
-                let text = output.trim().to_string();
-                ui.label(
-                    egui::RichText::new(if text.is_empty() { "(no guest output)".to_string() } else { text })
-                        .size(36.0 * scale)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-            }
-            ui.add_space(26.0 * scale);
-            ui.label(
-                egui::RichText::new(format!("taps: {}", self.taps))
-                    .size(17.0 * scale)
-                    .color(egui::Color32::from_gray(180)),
+                text
+            };
+            let font_size = if display.len() > 28 {
+                20.0 * scale
+            } else if display.len() > 16 {
+                26.0 * scale
+            } else {
+                34.0 * scale
+            };
+            let galley = painter.layout(
+                display.to_string(),
+                egui::FontId::proportional(font_size),
+                egui::Color32::WHITE,
+                rect.width() - 48.0 * scale,
             );
-            ui.add_space(16.0 * scale);
-            let btn = egui::Button::new(egui::RichText::new("Tap me").size(18.0 * scale))
-                .min_size(egui::vec2(150.0 * scale, 48.0 * scale));
-            if ui.add(btn).clicked() {
-                self.taps += 1;
-                eprintln!("[wineglass:touch] tap button count={}", self.taps);
-            }
-            ui.add_space(18.0 * scale);
-            ui.label(
-                egui::RichText::new("Mouse clicks inside this surface are sent as touch events.\nTerminal output is debug logging only.")
-                    .size(14.0 * scale)
-                    .color(egui::Color32::from_gray(120)),
+            let gpos = egui::pos2(
+                cx - galley.size().x * 0.5,
+                cy - galley.size().y * 0.5,
             );
-        });
+            cy += galley.size().y * 0.5 + 34.0 * scale;
+            painter.galley(gpos, galley, egui::Color32::WHITE);
+        }
+
+        // Clean interactive pill button (proves mouse-as-touch hit testing)
+        let btn_size = egui::vec2(148.0 * scale, 48.0 * scale);
+        let btn_rect = egui::Rect::from_center_size(egui::pos2(cx, cy + 28.0 * scale), btn_size);
+        let resp = ui.allocate_rect(btn_rect, egui::Sense::click());
+        let bg = if resp.is_pointer_button_down_on() {
+            egui::Color32::from_rgb(70, 140, 255)
+        } else if resp.hovered() {
+            egui::Color32::from_rgb(30, 145, 255)
+        } else {
+            egui::Color32::from_rgb(10, 132, 255)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(btn_rect, egui::Rounding::same(btn_size.y * 0.5), bg);
+        painter.text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Tap me",
+            egui::FontId::proportional(17.0 * scale),
+            egui::Color32::WHITE,
+        );
+        if resp.clicked() {
+            self.taps += 1;
+            eprintln!("[wineglass:touch] tap button count={}", self.taps);
+        }
+
+        painter.text(
+            egui::pos2(cx, btn_rect.max.y + 24.0 * scale),
+            egui::Align2::CENTER_TOP,
+            format!("taps: {}", self.taps),
+            egui::FontId::proportional(15.0 * scale),
+            egui::Color32::from_gray(160),
+        );
     }
 
-    fn calculator_screen(&mut self, ui: &mut egui::Ui, scale: f32) {
-        ui.vertical(|ui| {
-            ui.add_space(10.0 * scale);
-            ui.label(egui::RichText::new("Calculator preview").size(14.0 * scale).color(egui::Color32::from_gray(150)));
-            ui.add_space(60.0 * scale);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(self.calc.display())
-                        .size(76.0 * scale)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-            });
-            ui.add_space(40.0 * scale);
-            let bw = 74.0 * scale;
-            let bh = 74.0 * scale;
-            let gap = 12.0 * scale;
-            for (r, row) in CALC_BUTTONS.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0 * scale);
-                    if r == 4 {
-                        // 0 spans two columns, then "." and "=".
-                        let zero = egui::Button::new(egui::RichText::new("0").size(28.0 * scale))
-                            .min_size(egui::vec2(bw * 2.0 + gap, bh))
-                            .fill(egui::Color32::from_rgb(51, 51, 51))
-                            .rounding(egui::Rounding::same(bh / 2.0));
-                        if ui.add(zero).clicked() {
-                            self.calc.press(CalcKey::Digit(0));
-                        }
-                        ui.add_space(gap);
-                        let dot = egui::Button::new(egui::RichText::new(".").size(28.0 * scale))
-                            .min_size(egui::vec2(bw, bh))
-                            .fill(egui::Color32::from_rgb(51, 51, 51))
-                            .rounding(egui::Rounding::same(bh / 2.0));
-                        if ui.add(dot).clicked() {
-                            self.calc.press(CalcKey::Decimal);
-                        }
-                        ui.add_space(gap);
-                        let eq = egui::Button::new(egui::RichText::new("=").size(28.0 * scale).color(egui::Color32::WHITE))
-                            .min_size(egui::vec2(bw, bh))
-                            .fill(egui::Color32::from_rgb(255, 159, 10))
-                            .rounding(egui::Rounding::same(bh / 2.0));
-                        if ui.add(eq).clicked() {
-                            self.calc.press(CalcKey::Equals);
-                        }
-                    } else {
-                        for (c, (title, key)) in row.iter().enumerate() {
-                            let (fill, tc) = if c == 3 && r > 0 {
-                                (egui::Color32::from_rgb(255, 159, 10), egui::Color32::WHITE)
-                            } else if r == 0 {
-                                (egui::Color32::from_rgb(165, 165, 165), egui::Color32::BLACK)
-                            } else {
-                                (egui::Color32::from_rgb(51, 51, 51), egui::Color32::WHITE)
-                            };
-                            let b = egui::Button::new(egui::RichText::new(*title).size(28.0 * scale).color(tc))
-                                .min_size(egui::vec2(bw, bh))
-                                .fill(fill)
-                                .rounding(egui::Rounding::same(bh / 2.0));
-                            if ui.add(b).clicked() {
-                                self.calc.press(*key);
-                            }
-                            if c < 3 {
-                                ui.add_space(gap);
-                            }
-                        }
-                    }
-                });
-                ui.add_space(gap);
-            }
-            ui.add_space(10.0 * scale);
-            ui.label(
-                egui::RichText::new("Native shell preview of the StandardCalculator target —\nguest app execution arrives with the ObjC/UIKit runtime.")
-                    .size(13.0 * scale)
-                    .color(egui::Color32::from_gray(130)),
+    fn calculator_screen(&mut self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
+        // Exact iOS Calculator layout inside 390x844 logical coordinates.
+        let side_pad = 16.0 * scale;
+        let gap = 12.0 * scale;
+        let btn_d = (rect.width() - side_pad * 2.0 - gap * 3.0) / 4.0;
+        let keypad_h = btn_d * 5.0 + gap * 4.0;
+        let bottom_pad = 40.0 * scale;
+        let keypad_top = rect.max.y - bottom_pad - keypad_h;
+
+        self.draw_status_bar(ui.painter(), rect, scale);
+
+        // Right-aligned display value above the keypad, auto-shrinking to fit.
+        let display = self.calc.display().to_string();
+        let max_text_w = rect.width() - side_pad * 2.0 - 8.0 * scale;
+        let mut font_size = 80.0 * scale;
+        let galley = loop {
+            let g = ui.painter().layout_no_wrap(
+                display.clone(),
+                egui::FontId::proportional(font_size),
+                egui::Color32::WHITE,
             );
-        });
+            if g.size().x <= max_text_w || font_size <= 32.0 * scale {
+                break g;
+            }
+            font_size *= 0.9;
+        };
+        let display_pos = egui::pos2(
+            rect.max.x - side_pad - 6.0 * scale - galley.size().x,
+            keypad_top - 18.0 * scale - galley.size().y,
+        );
+        ui.painter()
+            .galley(display_pos, galley, egui::Color32::WHITE);
+
+        // 5x4 keypad grid with exact circular/pill buttons.
+        let rows: [[Option<(&str, CalcKey)>; 4]; 5] = [
+            [
+                Some(("AC", CalcKey::Clear)),
+                Some(("±", CalcKey::Sign)),
+                Some(("%", CalcKey::Percent)),
+                Some(("÷", CalcKey::Divide)),
+            ],
+            [
+                Some(("7", CalcKey::Digit(7))),
+                Some(("8", CalcKey::Digit(8))),
+                Some(("9", CalcKey::Digit(9))),
+                Some(("×", CalcKey::Multiply)),
+            ],
+            [
+                Some(("4", CalcKey::Digit(4))),
+                Some(("5", CalcKey::Digit(5))),
+                Some(("6", CalcKey::Digit(6))),
+                Some(("−", CalcKey::Subtract)),
+            ],
+            [
+                Some(("1", CalcKey::Digit(1))),
+                Some(("2", CalcKey::Digit(2))),
+                Some(("3", CalcKey::Digit(3))),
+                Some(("+", CalcKey::Add)),
+            ],
+            [
+                Some(("0", CalcKey::Digit(0))),
+                None, // spanned by 0
+                Some((".", CalcKey::Decimal)),
+                Some(("=", CalcKey::Equals)),
+            ],
+        ];
+
+        let active_op = if !self.calc.is_entering() {
+            self.calc.pending_op()
+        } else {
+            None
+        };
+
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                let Some((title, key)) = *cell else {
+                    continue;
+                };
+                let is_zero = r == 4 && c == 0;
+                let w = if is_zero { btn_d * 2.0 + gap } else { btn_d };
+                let x = rect.min.x + side_pad + (c as f32) * (btn_d + gap);
+                let y = keypad_top + (r as f32) * (btn_d + gap);
+                let brect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, btn_d));
+
+                let resp = ui.allocate_rect(brect, egui::Sense::click());
+                let is_op_col = c == 3;
+                let is_top_fn = r == 0 && c < 3;
+                let is_active_op = matches!(
+                    key,
+                    CalcKey::Add | CalcKey::Subtract | CalcKey::Multiply | CalcKey::Divide
+                ) && active_op == Some(key);
+
+                let (fill, text_color) = if is_active_op {
+                    (egui::Color32::WHITE, egui::Color32::from_rgb(255, 159, 10))
+                } else if is_op_col {
+                    let base = if resp.is_pointer_button_down_on() {
+                        egui::Color32::from_rgb(251, 199, 141)
+                    } else if resp.hovered() {
+                        egui::Color32::from_rgb(255, 179, 64)
+                    } else {
+                        egui::Color32::from_rgb(255, 159, 10)
+                    };
+                    (base, egui::Color32::WHITE)
+                } else if is_top_fn {
+                    let base = if resp.is_pointer_button_down_on() {
+                        egui::Color32::from_rgb(217, 217, 217)
+                    } else if resp.hovered() {
+                        egui::Color32::from_rgb(196, 196, 196)
+                    } else {
+                        egui::Color32::from_rgb(165, 165, 165)
+                    };
+                    (base, egui::Color32::BLACK)
+                } else {
+                    let base = if resp.is_pointer_button_down_on() {
+                        egui::Color32::from_rgb(115, 115, 115)
+                    } else if resp.hovered() {
+                        egui::Color32::from_rgb(76, 76, 76)
+                    } else {
+                        egui::Color32::from_rgb(51, 51, 51)
+                    };
+                    (base, egui::Color32::WHITE)
+                };
+
+                let painter = ui.painter();
+                painter.rect_filled(brect, egui::Rounding::same(btn_d * 0.5), fill);
+                let text_size = if is_op_col {
+                    38.0 * scale
+                } else if is_top_fn && title == "AC" {
+                    28.0 * scale
+                } else {
+                    34.0 * scale
+                };
+                let text_pos = if is_zero {
+                    egui::pos2(brect.min.x + btn_d * 0.5, brect.center().y)
+                } else {
+                    brect.center()
+                };
+                painter.text(
+                    text_pos,
+                    egui::Align2::CENTER_CENTER,
+                    title,
+                    egui::FontId::proportional(text_size),
+                    text_color,
+                );
+
+                if resp.clicked() {
+                    self.calc.press(key);
+                }
+            }
+        }
     }
 
     fn debug_overlay(&self, ctx: &egui::Context, phone: egui::Rect, scale: f32) {
         egui::Area::new(egui::Id::new("debug_overlay"))
-            .fixed_pos(phone.min + egui::vec2(10.0 * scale, 10.0 * scale))
+            .fixed_pos(phone.min + egui::vec2(10.0 * scale, 42.0 * scale))
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_unmultiplied(10, 10, 14, 200))
+                    .fill(egui::Color32::from_rgba_unmultiplied(10, 10, 14, 215))
                     .rounding(egui::Rounding::same(10.0))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
                         ui.set_width(240.0 * scale);
                         ui.label(
-                            egui::RichText::new("DEBUG")
+                            egui::RichText::new("DEBUG (F2 to hide)")
                                 .strong()
                                 .color(egui::Color32::YELLOW)
-                                .size(14.0 * scale),
+                                .size(13.0 * scale),
                         );
                         ui.label(format!("fps: {:.0}", self.fps_ema));
                         ui.label(format!("guest: {}", self.debug.guest_state));
@@ -458,6 +628,176 @@ impl ShellApp {
     }
 }
 
+fn char_to_calc_key(ch: char) -> Option<CalcKey> {
+    match ch {
+        '0'..='9' => Some(CalcKey::Digit(ch as u8 - b'0')),
+        '.' => Some(CalcKey::Decimal),
+        '+' => Some(CalcKey::Add),
+        '-' => Some(CalcKey::Subtract),
+        '*' | 'x' | 'X' => Some(CalcKey::Multiply),
+        '/' => Some(CalcKey::Divide),
+        '%' => Some(CalcKey::Percent),
+        '=' => Some(CalcKey::Equals),
+        'c' | 'C' => Some(CalcKey::Clear),
+        _ => None,
+    }
+}
+
+/// Render a single frame of the phone shell headlessly via Vulkan to RGBA bytes
+/// (`width * height * 4`). Used by offscreen preview verification tests/tools.
+pub fn render_offscreen_rgba(
+    config: ShellConfig,
+    width: u32,
+    height: u32,
+    skip_boot: bool,
+) -> Result<Vec<u8>, ShellError> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or_else(|| ShellError::VulkanUnavailable("no Vulkan adapter found".into()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            label: Some("icomputer-offscreen"),
+        },
+        None,
+    ))
+    .map_err(|e| ShellError::VulkanUnavailable(e.to_string()))?;
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+    let mut app = ShellApp::new(config);
+    app.skip_boot = skip_boot;
+    app.fps_ema = 60.0;
+
+    app.egui_ctx.set_pixels_per_point(1.0);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width as f32, height as f32),
+        )),
+        ..Default::default()
+    };
+    // Run 2 frames so egui layout settles, uploading texture deltas on EVERY frame
+    // (frame 0 carries the font atlas containing the white pixel used by solid shapes).
+    let mut final_output = None;
+    for _ in 0..2 {
+        app.egui_ctx.begin_frame(raw_input.clone());
+        app.ui(&app.egui_ctx.clone());
+        let out = app.egui_ctx.end_frame();
+        for (id, delta) in &out.textures_delta.set {
+            renderer.update_texture(&device, &queue, *id, delta);
+        }
+        final_output = Some(out);
+    }
+    let full_output = final_output.unwrap();
+    let clipped = app
+        .egui_ctx
+        .tessellate(full_output.shapes, full_output.pixels_per_point);
+    let screen_descriptor = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [width, height],
+        pixels_per_point: 1.0,
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("icomputer-offscreen"),
+    });
+    renderer.update_buffers(&device, &queue, &mut encoder, &clipped, &screen_descriptor);
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("egui-offscreen"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        renderer.render(&mut pass, &clipped, &screen_descriptor);
+    }
+
+    let bytes_per_pixel = 4u32;
+    let unpadded_bpr = width * bytes_per_pixel;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("offscreen-readback"),
+        size: (padded_bpr * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::ImageCopyTexture {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::ImageCopyBuffer {
+            buffer: &buffer,
+            layout: wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| ShellError::Surface(e.to_string()))?
+        .map_err(|e| ShellError::Surface(e.to_string()))?;
+
+    let mapped = slice.get_mapped_range();
+    let mut out = Vec::with_capacity((unpadded_bpr * height) as usize);
+    for row in 0..height {
+        let start = (row * padded_bpr) as usize;
+        let end = start + unpadded_bpr as usize;
+        out.extend_from_slice(&mapped[start..end]);
+    }
+    drop(mapped);
+    buffer.unmap();
+    Ok(out)
+}
+
 struct InnerGpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -472,10 +812,14 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
     use winit::window::WindowBuilder;
 
     let event_loop = EventLoop::new().map_err(|e| ShellError::Window(e.to_string()))?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let window = WindowBuilder::new()
         .with_title(format!("iComputer — {}", config.title))
-        .with_inner_size(winit::dpi::LogicalSize::new(640.0, 980.0))
+        .with_inner_size(winit::dpi::LogicalSize::new(
+            PHONE_WIDTH as f64,
+            PHONE_HEIGHT as f64,
+        ))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(260.0, 560.0))
         .build(&event_loop)
         .map_err(|e| ShellError::Window(e.to_string()))?;
     // Leak the window so the wgpu surface can be 'static for the event loop.
@@ -486,194 +830,218 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
     let mut egui_state: Option<egui_winit::State> = None;
 
     event_loop
-        .run(move |event, elwt| {
-            match event {
-                Event::Resumed => {
-                    if gpu.is_none() {
-                        let size = window.inner_size();
-                        if size.width == 0 || size.height == 0 {
+        .run(move |event, elwt| match event {
+            Event::Resumed => {
+                if gpu.is_none() {
+                    let size = window.inner_size();
+                    if size.width == 0 || size.height == 0 {
+                        return;
+                    }
+                    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::VULKAN,
+                        ..Default::default()
+                    });
+                    let surface = match instance.create_surface(window) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("[wineglass] failed to create Vulkan surface: {e:?}");
+                            elwt.exit();
                             return;
                         }
-                        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                            backends: wgpu::Backends::VULKAN,
-                            ..Default::default()
-                        });
-                        let surface = match instance.create_surface(window) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                eprintln!("[wineglass] failed to create Vulkan surface: {e:?}");
-                                elwt.exit();
-                                return;
-                            }
-                        };
-                        let adapter = match pollster::block_on(instance.request_adapter(
-                            &wgpu::RequestAdapterOptions {
-                                power_preference: wgpu::PowerPreference::HighPerformance,
-                                compatible_surface: Some(&surface),
-                                force_fallback_adapter: false,
-                            },
-                        )) {
-                            Some(a) => a,
-                            None => {
-                                eprintln!("[wineglass] no Vulkan adapter (install a Vulkan 1.3 driver / loader)");
-                                elwt.exit();
-                                return;
-                            }
-                        };
-                        eprintln!("[wineglass] Vulkan adapter: {:?}", adapter.get_info());
-                        let (device, queue) = match pollster::block_on(adapter.request_device(
-                            &wgpu::DeviceDescriptor {
-                                required_features: wgpu::Features::empty(),
-                                required_limits: wgpu::Limits::default(),
-                                label: Some("icomputer-shell"),
-                            },
-                            None,
-                        )) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                eprintln!("[wineglass] request_device failed: {e:?}");
-                                elwt.exit();
-                                return;
-                            }
-                        };
-                        let caps = surface.get_capabilities(&adapter);
-                        let format = caps
-                            .formats
-                            .iter()
-                            .copied()
-                            .find(|f| f.is_srgb())
-                            .unwrap_or(caps.formats[0]);
-                        let present = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                            wgpu::PresentMode::Mailbox
-                        } else {
-                            wgpu::PresentMode::Fifo
-                        };
-                        let config = wgpu::SurfaceConfiguration {
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                            format,
-                            width: size.width,
-                            height: size.height,
-                            present_mode: present,
-                            alpha_mode: caps.alpha_modes[0],
-                            view_formats: vec![],
-                            desired_maximum_frame_latency: 2,
-                        };
-                        surface.configure(&device, &config);
-                        let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
-                        gpu = Some(InnerGpu { surface, device, queue, config, renderer });
-                        egui_state = Some(egui_winit::State::new(
-                            app.egui_ctx.clone(),
-                            egui::ViewportId::ROOT,
-                            window,
-                            None,
-                            None,
-                        ));
-                    }
-                    window.request_redraw();
-                }
-                Event::WindowEvent { event, .. } => {
-                    let _consumed = if let Some(st) = egui_state.as_mut() {
-                        let out = st.on_window_event(window, &event);
-                        out.consumed
-                    } else {
-                        false
                     };
-                    match event {
-                        WindowEvent::CloseRequested => elwt.exit(),
-                        WindowEvent::Resized(new_size) => {
-                            if new_size.width > 0 && new_size.height > 0 {
-                                if let Some(g) = gpu.as_mut() {
-                                    g.config.width = new_size.width;
-                                    g.config.height = new_size.height;
-                                    g.surface.configure(&g.device, &g.config);
-                                }
-                            }
-                            window.request_redraw();
+                    let adapter = match pollster::block_on(instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::HighPerformance,
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: false,
+                        },
+                    )) {
+                        Some(a) => a,
+                        None => {
+                            eprintln!("[wineglass] no Vulkan adapter (install a Vulkan 1.3 driver / loader)");
+                            elwt.exit();
+                            return;
                         }
-                        WindowEvent::RedrawRequested => {
-                            {
-                                let now = Instant::now();
-                                let dt = now.duration_since(app.last_frame).as_secs_f32();
-                                if dt > 0.0 {
-                                    let inst_fps = 1.0 / dt;
-                                    app.fps_ema = if app.fps_ema == 0.0 { inst_fps } else { app.fps_ema * 0.9 + inst_fps * 0.1 };
-                                }
-                                app.last_frame = now;
-                                app.debug.fps = app.fps_ema;
+                    };
+                    eprintln!("[wineglass] Vulkan adapter: {:?}", adapter.get_info());
+                    let (device, queue) = match pollster::block_on(adapter.request_device(
+                        &wgpu::DeviceDescriptor {
+                            required_features: wgpu::Features::empty(),
+                            required_limits: wgpu::Limits::default(),
+                            label: Some("icomputer-shell"),
+                        },
+                        None,
+                    )) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("[wineglass] request_device failed: {e:?}");
+                            elwt.exit();
+                            return;
+                        }
+                    };
+                    let caps = surface.get_capabilities(&adapter);
+                    let format = caps
+                        .formats
+                        .iter()
+                        .copied()
+                        .find(|f| f.is_srgb())
+                        .unwrap_or(caps.formats[0]);
+                    let present = wgpu::PresentMode::Fifo;
+                    let config = wgpu::SurfaceConfiguration {
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        format,
+                        width: size.width,
+                        height: size.height,
+                        present_mode: present,
+                        alpha_mode: caps.alpha_modes[0],
+                        view_formats: vec![],
+                        desired_maximum_frame_latency: 2,
+                    };
+                    surface.configure(&device, &config);
+                    let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+                    gpu = Some(InnerGpu {
+                        surface,
+                        device,
+                        queue,
+                        config,
+                        renderer,
+                    });
+                    egui_state = Some(egui_winit::State::new(
+                        app.egui_ctx.clone(),
+                        egui::ViewportId::ROOT,
+                        window,
+                        None,
+                        None,
+                    ));
+                }
+                window.request_redraw();
+            }
+            Event::WindowEvent { event, .. } => {
+                let _consumed = if let Some(st) = egui_state.as_mut() {
+                    let out = st.on_window_event(window, &event);
+                    out.consumed
+                } else {
+                    false
+                };
+                match event {
+                    WindowEvent::CloseRequested => elwt.exit(),
+                    WindowEvent::Resized(new_size) => {
+                        if new_size.width > 0 && new_size.height > 0 {
+                            if let Some(g) = gpu.as_mut() {
+                                g.config.width = new_size.width;
+                                g.config.height = new_size.height;
+                                g.surface.configure(&g.device, &g.config);
+                            }
+                        }
+                        window.request_redraw();
+                    }
+                    WindowEvent::RedrawRequested => {
+                        let now = Instant::now();
+                        let dt = now.duration_since(app.last_frame).as_secs_f32();
+                        if dt > 0.0 && dt < 1.0 {
+                            let inst_fps = 1.0 / dt;
+                            app.fps_ema = if app.fps_ema == 0.0 {
+                                inst_fps
+                            } else {
+                                app.fps_ema * 0.9 + inst_fps * 0.1
+                            };
+                        }
+                        app.last_frame = now;
+                        app.debug.fps = app.fps_ema;
 
-                                let (w, h) = {
-                                    let s = window.inner_size();
-                                    (s.width.max(1), s.height.max(1))
-                                };
-                                let ppp = window.scale_factor() as f32;
-                                let raw_input = egui_state
-                                    .as_mut()
-                                    .map(|st| st.take_egui_input(window))
-                                    .unwrap_or_default();
-                                app.egui_ctx.begin_frame(raw_input);
-                                app.ui(&app.egui_ctx.clone());
-                                let full_output = app.egui_ctx.end_frame();
-                                let clipped = app.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-                                if let Some(g) = gpu.as_mut() {
-                                    for (id, image_delta) in &full_output.textures_delta.set {
-                                        g.renderer.update_texture(&g.device, &g.queue, *id, image_delta);
-                                    }
-                                    for id in &full_output.textures_delta.free {
-                                        g.renderer.free_texture(id);
-                                    }
-                                    let screen_descriptor = egui_wgpu::ScreenDescriptor {
-                                        size_in_pixels: [w, h],
-                                        pixels_per_point: ppp,
-                                    };
-                                    let mut encoder = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                        label: Some("icomputer-shell"),
-                                    });
-                                    g.renderer.update_buffers(&g.device, &g.queue, &mut encoder, &clipped, &screen_descriptor);
-                                    let frame = match g.surface.get_current_texture() {
-                                        Ok(f) => f,
-                                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
-                                            g.surface.configure(&g.device, &g.config);
-                                            return;
-                                        }
-                                        Err(e) => {
-                                            eprintln!("[wineglass] surface error: {e:?}");
-                                            return;
-                                        }
-                                    };
-                                    let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-                                    {
-                                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                            label: Some("egui"),
-                                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        let (w, h) = {
+                            let s = window.inner_size();
+                            (s.width.max(1), s.height.max(1))
+                        };
+                        let ppp = window.scale_factor() as f32;
+                        let raw_input = egui_state
+                            .as_mut()
+                            .map(|st| st.take_egui_input(window))
+                            .unwrap_or_default();
+                        app.egui_ctx.begin_frame(raw_input);
+                        app.ui(&app.egui_ctx.clone());
+                        let full_output = app.egui_ctx.end_frame();
+                        let clipped = app
+                            .egui_ctx
+                            .tessellate(full_output.shapes, full_output.pixels_per_point);
+                        if let Some(g) = gpu.as_mut() {
+                            for (id, image_delta) in &full_output.textures_delta.set {
+                                g.renderer
+                                    .update_texture(&g.device, &g.queue, *id, image_delta);
+                            }
+                            for id in &full_output.textures_delta.free {
+                                g.renderer.free_texture(id);
+                            }
+                            let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                                size_in_pixels: [w, h],
+                                pixels_per_point: ppp,
+                            };
+                            let mut encoder = g.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("icomputer-shell"),
+                                },
+                            );
+                            g.renderer.update_buffers(
+                                &g.device,
+                                &g.queue,
+                                &mut encoder,
+                                &clipped,
+                                &screen_descriptor,
+                            );
+                            let frame = match g.surface.get_current_texture() {
+                                Ok(f) => f,
+                                Err(wgpu::SurfaceError::Lost)
+                                | Err(wgpu::SurfaceError::Outdated) => {
+                                    g.surface.configure(&g.device, &g.config);
+                                    return;
+                                }
+                                Err(e) => {
+                                    eprintln!("[wineglass] surface error: {e:?}");
+                                    return;
+                                }
+                            };
+                            let view = frame
+                                .texture
+                                .create_view(&wgpu::TextureViewDescriptor::default());
+                            {
+                                let mut pass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("egui"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
                                                 view: &view,
                                                 resolve_target: None,
                                                 ops: wgpu::Operations {
-                                                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                                                        r: 0.09,
-                                                        g: 0.09,
-                                                        b: 0.11,
-                                                        a: 1.0,
-                                                    }),
+                                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                                     store: wgpu::StoreOp::Store,
                                                 },
-                                            })],
-                                            depth_stencil_attachment: None,
-                                            timestamp_writes: None,
-                                            occlusion_query_set: None,
-                                        });
-                                        g.renderer.render(&mut pass, &clipped, &screen_descriptor);
-                                    }
-                                    g.queue.submit(std::iter::once(encoder.finish()));
-                                    frame.present();
-                                }
-                                window.request_redraw();
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                g.renderer
+                                    .render(&mut pass, &clipped, &screen_descriptor);
                             }
+                            g.queue.submit(std::iter::once(encoder.finish()));
+                            frame.present();
                         }
-                        _ => {}
+                        if app.is_booting() || app.show_debug {
+                            window.request_redraw();
+                        }
+                    }
+                    _ => {
+                        window.request_redraw();
                     }
                 }
-                _ => {}
             }
+            Event::AboutToWait => {
+                if app.is_booting() {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
         })
         .map_err(|e| ShellError::Window(e.to_string()))?;
     Ok(())

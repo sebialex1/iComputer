@@ -150,6 +150,12 @@ impl CalcCore {
     pub fn display(&self) -> &str {
         &self.display
     }
+    pub fn pending_op(&self) -> Option<CalcKey> {
+        self.pending_op
+    }
+    pub fn is_entering(&self) -> bool {
+        self.entering
+    }
 
     pub fn press(&mut self, key: CalcKey) {
         if self.error && !matches!(key, CalcKey::Clear) {
