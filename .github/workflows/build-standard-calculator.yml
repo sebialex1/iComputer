@@ -35,30 +35,39 @@ jobs:
           xcodebuild \
             -project CopyAppStandardCalculator.xcodeproj \
             -scheme CopyAppStandardCalculator \
-            -configuration Debug \
+            -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
+            ENABLE_DEBUG_DYLIB=NO \
+            ENABLE_PREVIEWS=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
-          ls -la build/Build/Products/Debug-iphoneos/CopyAppStandardCalculator.app
-          file build/Build/Products/Debug-iphoneos/CopyAppStandardCalculator.app/CopyAppStandardCalculator
+          ls -la build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app
+          file build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app/CopyAppStandardCalculator
+          echo "--- app bundle contents (debug dylib must be absent) ---"
+          find build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app -maxdepth 2 -print
+          if find build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app -name '*debug*.dylib' | grep -q .; then
+            echo "ERROR: debug dylib present in Release build"
+            exit 1
+          fi
+          echo "OK: no debug dylib in Release .app"
 
       - name: Build wineglass-cli (macOS) and inspect Mach-O
         run: |
           cargo build --release -p wineglass-cli --bin wineglass
-          APP="_upstream/copyapp/examples/rebuild/StandardCalculator/build/Build/Products/Debug-iphoneos/CopyAppStandardCalculator.app"
+          APP="_upstream/copyapp/examples/rebuild/StandardCalculator/build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app"
           ./target/release/wineglass inspect "$APP/CopyAppStandardCalculator" | tee standardcalculator-inspect.txt
 
       - name: Upload unsigned .app artifact
         uses: actions/upload-artifact@v4
         with:
           name: CopyAppStandardCalculator-arm64-unsigned
-          path: _upstream/copyapp/examples/rebuild/StandardCalculator/build/Build/Products/Debug-iphoneos/CopyAppStandardCalculator.app
+          path: _upstream/copyapp/examples/rebuild/StandardCalculator/build/Build/Products/Release-iphoneos/CopyAppStandardCalculator.app
           if-no-files-found: error
 
       - name: Upload wineglass inspect report artifact
