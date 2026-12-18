@@ -127,3 +127,83 @@ fn standard_calculator_core_math() {
     }
     assert_eq!(c.display(), "4");
 }
+
+#[test]
+fn real_guest_calculator_runs_arm64_callbacks_end_to_end() {
+    use wineglass_graphics::SceneNode;
+
+    let data = load_fixture("calc_guest.macho");
+    let macho = parse(&data).expect("calc_guest parses");
+    let state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    let mut stubs = StubRegistry::with_builtins();
+    wineglass_frameworks::install_framework_stubs(&mut stubs, state.clone());
+    let mut machine = load(&macho, &data, stubs).expect("calc_guest loads");
+    let out = machine.run(1_000_000).expect("calc_guest main() runs");
+    assert_eq!(out.exit_code, 0);
+    assert!(out.missing_imports.is_empty(), "{:?}", out.missing_imports);
+    assert!(state.lock().unwrap().app_launched);
+
+    fn find_label(node: &SceneNode) -> Option<String> {
+        match node {
+            SceneNode::Label { text, .. } => Some(text.clone()),
+            SceneNode::View { children, .. } => children.iter().find_map(find_label),
+            _ => None,
+        }
+    }
+    fn find_btn_action(node: &SceneNode, title: &str) -> Option<String> {
+        match node {
+            SceneNode::Button {
+                title: t, action, ..
+            } if t == title => Some(action.clone()),
+            SceneNode::View { children, .. } => {
+                children.iter().find_map(|c| find_btn_action(c, title))
+            }
+            _ => None,
+        }
+    }
+
+    let (scene0, actions0) = state
+        .lock()
+        .unwrap()
+        .to_scene_and_actions()
+        .expect("guest created live UIWindow");
+    assert_eq!(actions0.len(), 19, "expected 19 real UIButtons with guest IMPs");
+    assert_eq!(find_label(&scene0).as_deref(), Some("0"));
+
+    // Tap sequence helper: invokes the REAL guest ARM64 `onButton:` IMP!
+    let mut tap = |titles: &[&str]| -> String {
+        for title in titles {
+            let (scene, actions) = state
+                .lock()
+                .unwrap()
+                .to_scene_and_actions()
+                .expect("scene");
+            let act_id = find_btn_action(&scene, title)
+                .unwrap_or_else(|| panic!("missing guest button {title:?}"));
+            let act = actions[&act_id];
+            assert_ne!(act.imp, 0, "button {title:?} must bind a real guest IMP");
+            machine
+                .call_guest(act.imp, &[act.target, act.selector, act.sender], &[], 1_000_000)
+                .unwrap_or_else(|e| panic!("guest callback for {title:?} failed: {e}"));
+        }
+        let (scene, _) = state.lock().unwrap().to_scene_and_actions().unwrap();
+        find_label(&scene).unwrap()
+    };
+
+    assert_eq!(tap(&["1", "2", "+", "3", "="]), "15");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["8", "÷", "2", "="]), "4");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["6", "×", "7", "="]), "42");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["9", "−", "4", "="]), "5");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["5", "0", "%"]), "0.5");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["5", "±"]), "-5");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["1", ".", "5", "+", "2", ".", "5", "="]), "4");
+    assert_eq!(tap(&["AC"]), "0");
+    assert_eq!(tap(&["5", "÷", "0", "="]), "Error");
+    assert_eq!(tap(&["AC"]), "0");
+}

@@ -2748,6 +2748,7 @@ dependencies = [
 name = "wineglass-frameworks"
 version = "0.1.0"
 dependencies = [
+ "wineglass-graphics",
  "wineglass-objc",
  "wineglass-runtime",
 ]

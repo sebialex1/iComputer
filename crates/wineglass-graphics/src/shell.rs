@@ -8,16 +8,24 @@
 //! Linux first; the same code builds for Windows (winit/wgpu/egui are
 //! cross-platform, Vulkan backend is requested explicitly).
 
-use crate::scene::{CalcCore, CalcKey};
+use crate::scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
 use crate::{PHONE_HEIGHT, PHONE_WIDTH};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const BOOT_DURATION_MS: u128 = 600;
 
-#[derive(Debug, Clone)]
+/// Callback invoked when the user taps a button inside a guest-driven UIKit scene.
+/// Returns the updated `SceneNode` tree produced by the guest after executing its callback.
+pub type SceneActionCb = Arc<Mutex<dyn FnMut(&str) -> Option<SceneNode> + Send>>;
+
+/// Optional callback invoked for text/key input inside a guest-driven UIKit scene.
+pub type SceneTextCb = Arc<Mutex<dyn FnMut(char) -> Option<SceneNode> + Send>>;
+
+#[derive(Clone)]
 pub enum ShellMode {
-    /// A real guest binary was executed; show its captured output / error.
+    /// A real guest binary ran and produced console output (no UIKit window).
     Guest {
         output: String,
         exit_code: Option<i64>,
@@ -25,11 +33,35 @@ pub enum ShellMode {
         missing_imports: Vec<String>,
         last_stub: Option<String>,
     },
+    /// A real guest binary built a live UIKit view hierarchy via `objc_msgSend`
+    /// and `UIApplicationMain`. Every tap invokes the guest ARM64 callback IMP!
+    GuestScene {
+        scene: SceneNode,
+        on_action: SceneActionCb,
+        on_text: Option<SceneTextCb>,
+        missing_imports: Vec<String>,
+        last_stub: Option<String>,
+    },
     /// Native calculator *preview* proving the rendering/input path toward
     /// Compatibility Target 001. This is NOT guest Swift code running —
-    /// see docs/ARCHITECTURE.md. The guest StandardCalculator app drives
-    /// this same button layout once the ObjC/UIKit runtime lands (phase 3-4).
+    /// use `wineglass run fixtures/calc_guest.macho` for the real guest app!
     CalculatorPreview,
+}
+
+impl fmt::Debug for ShellMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Guest {
+                exit_code, error, ..
+            } => f
+                .debug_struct("Guest")
+                .field("exit_code", exit_code)
+                .field("error", error)
+                .finish(),
+            Self::GuestScene { .. } => f.debug_struct("GuestScene").finish(),
+            Self::CalculatorPreview => write!(f, "CalculatorPreview"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,10 +142,16 @@ impl ShellApp {
             } => format!("exited ({c})"),
             ShellMode::Guest { error: Some(_), .. } => "load/execute failed".to_string(),
             ShellMode::Guest { .. } => "loaded".to_string(),
+            ShellMode::GuestScene { .. } => "running (live UIKit guest)".to_string(),
             ShellMode::CalculatorPreview => "calculator preview (native shell)".to_string(),
         };
         let (missing, last_stub) = match &config.mode {
             ShellMode::Guest {
+                missing_imports,
+                last_stub,
+                ..
+            }
+            | ShellMode::GuestScene {
                 missing_imports,
                 last_stub,
                 ..
@@ -167,8 +205,8 @@ impl ShellApp {
                         }
                     }
                 }
-                egui::Event::Text(text) => {
-                    if matches!(self.config.mode, ShellMode::CalculatorPreview) {
+                egui::Event::Text(text) => match &mut self.config.mode {
+                    ShellMode::CalculatorPreview => {
                         for ch in text.chars() {
                             if let Some(k) = char_to_calc_key(ch) {
                                 self.calc.press(k);
@@ -176,7 +214,18 @@ impl ShellApp {
                             }
                         }
                     }
-                }
+                    ShellMode::GuestScene { scene, on_text, .. } => {
+                        if let Some(cb) = on_text.clone() {
+                            for ch in text.chars() {
+                                if let Some(next_scene) = cb.lock().unwrap()(ch) {
+                                    *scene = next_scene;
+                                }
+                                self.debug.last_key = Some(format!("'{ch}'"));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 egui::Event::Key {
                     key,
                     pressed,
@@ -189,16 +238,34 @@ impl ShellApp {
                         if *key == egui::Key::F2 {
                             self.show_debug = !self.show_debug;
                         }
-                        if matches!(self.config.mode, ShellMode::CalculatorPreview) {
-                            let ck = match key {
-                                egui::Key::Enter => Some(CalcKey::Equals),
-                                egui::Key::Equals if !modifiers.shift => Some(CalcKey::Equals),
-                                egui::Key::Escape | egui::Key::Backspace => Some(CalcKey::Clear),
-                                _ => None,
-                            };
-                            if let Some(k) = ck {
-                                self.calc.press(k);
+                        match &mut self.config.mode {
+                            ShellMode::CalculatorPreview => {
+                                let ck = match key {
+                                    egui::Key::Enter => Some(CalcKey::Equals),
+                                    egui::Key::Equals if !modifiers.shift => Some(CalcKey::Equals),
+                                    egui::Key::Escape | egui::Key::Backspace => Some(CalcKey::Clear),
+                                    _ => None,
+                                };
+                                if let Some(k) = ck {
+                                    self.calc.press(k);
+                                }
                             }
+                            ShellMode::GuestScene { scene, on_text, .. } => {
+                                if let Some(cb) = on_text.clone() {
+                                    let ch = match key {
+                                        egui::Key::Enter => Some('='),
+                                        egui::Key::Equals if !modifiers.shift => Some('='),
+                                        egui::Key::Escape | egui::Key::Backspace => Some('c'),
+                                        _ => None,
+                                    };
+                                    if let Some(c) = ch {
+                                        if let Some(next_scene) = cb.lock().unwrap()(c) {
+                                            *scene = next_scene;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -241,6 +308,16 @@ impl ShellApp {
                 } else {
                     match self.config.mode.clone() {
                         ShellMode::Guest { .. } => self.guest_screen(&mut child, rect, scale),
+                        ShellMode::GuestScene {
+                            scene, on_action, ..
+                        } => {
+                            let updated = self.scene_screen(&mut child, rect, scale, &scene, &on_action);
+                            if let Some(new_scene) = updated {
+                                if let ShellMode::GuestScene { scene: dst, .. } = &mut self.config.mode {
+                                    *dst = new_scene;
+                                }
+                            }
+                        }
                         ShellMode::CalculatorPreview => {
                             self.calculator_screen(&mut child, rect, scale)
                         }
@@ -584,6 +661,154 @@ impl ShellApp {
         }
     }
 
+    fn scene_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        origin_rect: egui::Rect,
+        scale: f32,
+        root: &SceneNode,
+        on_action: &SceneActionCb,
+    ) -> Option<SceneNode> {
+        let mut clicked_action: Option<String> = None;
+        self.render_scene_node(ui, origin_rect.min, scale, root, &mut clicked_action);
+        self.draw_status_bar(ui.painter(), origin_rect, scale);
+        if let Some(action_id) = clicked_action {
+            self.taps += 1;
+            self.debug.last_stub = Some(format!("action {action_id}"));
+            return on_action.lock().unwrap()(&action_id);
+        }
+        None
+    }
+
+    fn render_scene_node(
+        &self,
+        ui: &mut egui::Ui,
+        parent_origin: egui::Pos2,
+        scale: f32,
+        node: &SceneNode,
+        clicked_action: &mut Option<String>,
+    ) {
+        let to_color = |c: ColorRgba| -> egui::Color32 {
+            egui::Color32::from_rgba_unmultiplied(
+                (c.0.clamp(0.0, 1.0) * 255.0) as u8,
+                (c.1.clamp(0.0, 1.0) * 255.0) as u8,
+                (c.2.clamp(0.0, 1.0) * 255.0) as u8,
+                (c.3.clamp(0.0, 1.0) * 255.0) as u8,
+            )
+        };
+        let to_rect = |f: &Rect| -> egui::Rect {
+            egui::Rect::from_min_size(
+                egui::pos2(parent_origin.x + f.x * scale, parent_origin.y + f.y * scale),
+                egui::vec2(f.width * scale, f.height * scale),
+            )
+        };
+
+        match node {
+            SceneNode::View {
+                frame,
+                background,
+                corner_radius,
+                children,
+            } => {
+                let r = to_rect(frame);
+                let bg = to_color(*background);
+                if background.3 > 0.0 {
+                    ui.painter()
+                        .rect_filled(r, egui::Rounding::same(*corner_radius * scale), bg);
+                }
+                for child in children {
+                    self.render_scene_node(ui, r.min, scale, child, clicked_action);
+                }
+            }
+            SceneNode::Label {
+                frame,
+                text,
+                font_size,
+                color,
+                align,
+            } => {
+                let r = to_rect(frame);
+                let col = to_color(*color);
+                let mut fs = (*font_size) * scale;
+                let max_w = (r.width() - 4.0 * scale).max(16.0);
+                let galley = loop {
+                    let g = ui.painter().layout_no_wrap(
+                        text.clone(),
+                        egui::FontId::proportional(fs),
+                        col,
+                    );
+                    if g.size().x <= max_w || fs <= 24.0 * scale {
+                        break g;
+                    }
+                    fs *= 0.9;
+                };
+                let gx = match align {
+                    TextAlign::Left => r.min.x,
+                    TextAlign::Center => r.center().x - galley.size().x * 0.5,
+                    TextAlign::Right => r.max.x - galley.size().x,
+                };
+                let gy = r.center().y - galley.size().y * 0.5;
+                ui.painter().galley(egui::pos2(gx, gy), galley, col);
+            }
+            SceneNode::Button {
+                frame,
+                title,
+                font_size,
+                corner_radius,
+                background,
+                text_color,
+                align_left_circle,
+                action,
+            } => {
+                let r = to_rect(frame);
+                let resp = ui.allocate_rect(r, egui::Sense::click());
+                let mut bg = to_color(*background);
+                if resp.is_pointer_button_down_on() {
+                    bg = brighten(bg, 45);
+                } else if resp.hovered() {
+                    bg = brighten(bg, 22);
+                }
+                let rounding = if *corner_radius > 0.0 {
+                    *corner_radius * scale
+                } else {
+                    0.0
+                };
+                let painter = ui.painter();
+                painter.rect_filled(r, egui::Rounding::same(rounding), bg);
+                let text_pos = if *align_left_circle {
+                    egui::pos2(r.min.x + r.height() * 0.5, r.center().y)
+                } else {
+                    r.center()
+                };
+                painter.text(
+                    text_pos,
+                    egui::Align2::CENTER_CENTER,
+                    title,
+                    egui::FontId::proportional((*font_size) * scale),
+                    to_color(*text_color),
+                );
+                if resp.clicked() {
+                    *clicked_action = Some(action.clone());
+                }
+            }
+            SceneNode::Image { frame, name } => {
+                let r = to_rect(frame);
+                ui.painter().rect_stroke(
+                    r,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::GRAY),
+                );
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(12.0 * scale),
+                    egui::Color32::LIGHT_GRAY,
+                );
+            }
+        }
+    }
+
     fn debug_overlay(&self, ctx: &egui::Context, phone: egui::Rect, scale: f32) {
         egui::Area::new(egui::Id::new("debug_overlay"))
             .fixed_pos(phone.min + egui::vec2(10.0 * scale, 42.0 * scale))
@@ -626,6 +851,15 @@ impl ShellApp {
                     });
             });
     }
+}
+
+fn brighten(c: egui::Color32, delta: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        c.r().saturating_add(delta),
+        c.g().saturating_add(delta),
+        c.b().saturating_add(delta),
+        c.a(),
+    )
 }
 
 fn char_to_calc_key(ch: char) -> Option<CalcKey> {

@@ -35,37 +35,44 @@ calculator UI is a native shell preview (not guest code).
   the next JIT step; build toolchain (`cmake`, `ninja`, `g++`) is present on
   the dev host.
 
-## Phase 2 — Foundation console (in progress)
+## Phase 2 — Foundation console & chained fixups ✅
 
+- `LC_DYLD_CHAINED_FIXUPS` decoding (rebases + `IMPORT`, `IMPORT_ADDEND`,
+  `IMPORT_ADDEND64`, `PTR_64`/`PTR_64_OFFSET`/ARM64E pointer formats) in
+  `wineglass-macho`, applied in `wineglass-loader` before stub binding.
 - Freestanding C fixture (`fixtures/cfixture.c` → `fixtures/cfixture.macho`)
   executes end-to-end: guest heap (`malloc`/`free`/`calloc`/`realloc`),
   string/memory stubs (`memcpy`/`memset`/`strlen`/`strcmp`/`puts`), Darwin
   stack-variadic `printf`/`snprintf`, stack canary guards, `mul`/`div`,
-  exits with code `7` (`hello fixture world`, `sum=42 product=49 quotient=21 len=19`, `calc ok`).
-- Remaining in Phase 2:
-  - Dynarmic JIT integration (`wineglass-cpu-dynarmic` FFI crate).
-  - Broader Darwin/BSD stubs (files, time, errno semantics),
-    `NSLog`/`NSString`/`NSNumber`/`NSArray`/`NSDictionary` behaviour.
-  - Guest console programs (our own fixtures) with arguments/environment.
-  - Chained-fixups (`LC_DYLD_CHAINED_FIXUPS`) decoding; larger real-world-style test binaries.
+  exits with code `7`.
+- Scalar FP/SIMD (`d0..d31` / `s0..s31`), `FMADD`/`FMSUB`, NEON scalar
+  `FCVTZS`/`FCVTZU`/`SCVTF`/`MOV`, and `StubOutcome::ReturnFloat` +
+  `CallGuest` + `Machine::call_guest` host-to-guest re-entry.
 
-## Phase 3 — UIKit window/button
+## Phase 3 — Live UIKit window & guest Calculator app ✅
 
-- `UIApplicationMain` actually drives the shell event loop; `UIWindow`,
-  root view controller, `UIView`/`UILabel`/`UIButton` as scene nodes.
-- Touch hit-testing through the view hierarchy; keyboard/focus routing.
-- A minimal *guest* UIKit fixture app (built by us, no Apple binaries):
-  one window, one label, one button that increments a counter.
+- Real Objective-C runtime class-pair registration
+  (`objc_allocateClassPair`, `class_addMethod`, `objc_registerClassPair`)
+  and guest ARM64 `IMP` dispatch through `objc_msgSend`.
+- Real Foundation/UIKit/CoreAnimation object backing for `UIWindow`,
+  `UIView`, `UILabel`, `UIButton`, `UIColor`, `UIFont`, `CALayer`, and
+  `NSString`, compiled to a retained `SceneNode` tree rendered directly by
+  the Vulkan shell (`ShellMode::GuestScene`).
+- Clean-room ARM64 Mach-O guest app (`fixtures/calc_guest.c` →
+  `fixtures/calc_guest.macho`): registers `CalculatorViewController`, builds
+  the `UIWindow`, display `UILabel`, and 19 `UIButton`s via `objc_msgSend`,
+  calls `UIApplicationMain`, and executes real guest ARM64 callbacks for
+  digits, clear (`AC`), sign toggle (`±`), percent (`%`), decimal, `+ − × ÷`,
+  `=`, and divide-by-zero `"Error"`. Verified both via automated end-to-end
+  tests and offscreen Vulkan render (`12 + 3 = 15`).
 
-## Phase 4 — Compatibility Target 001: StandardCalculator ✅ goal state
+## Phase 4 — Compatibility Target 001: external Swift StandardCalculator (next)
 
-- Execute the independently built StandardCalculator from
-  `everettjf/copyapp` (Swift/UIKit, programmatic UI) in the window.
-- Digits, clear (AC), sign toggle (−/+), percent (%), decimal, `+ − × ÷`, `=`
-  all working via mouse-as-touch; arithmetic verified by automated tests
-  where possible (headless scene assertions) and manual verification.
-- Swift runtime essentials for this app class: metadata, `objc_msgSend`
-  interop, protocol conformance, memory management around stubs.
+- Execute the independently built **Swift** `StandardCalculator` from
+  `everettjf/copyapp` (real Swift/UIKit binary, not our C/ObjC fixture).
+- Needs: Dynarmic JIT (`wineglass-cpu-dynarmic`), Swift runtime metadata &
+  ARC (`$s…` symbols, protocol conformance, witness tables), Auto Layout /
+  `UIStackView` / constraint engine, and broader Foundation/UIKit coverage.
 
 ## Phase 5 — simple third-party IPA research
 

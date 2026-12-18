@@ -62,6 +62,9 @@ pub struct RunOutcome {
 #[derive(Debug, Default, Clone)]
 pub struct CpuState {
     pub x: [u64; 31],
+    /// Scalar FP/SIMD registers d0..d31 (raw IEEE-754 bits; single-precision
+    /// ops store the 32-bit value in the low half with upper bits zeroed).
+    pub fp: [u64; 32],
     pub sp: u64,
     pub pc: u64,
     pub n: bool,
@@ -184,7 +187,37 @@ impl Machine {
         self.stub_map.get(&addr)
     }
 
+    /// Invoke a guest ARM64 function (e.g. a UIKit target-action IMP) and
+    /// return when it executes `ret` to `EXIT_SENTINEL`. Saves and restores
+    /// the caller's registers so this can be called repeatedly from the shell.
+    pub fn call_guest(
+        &mut self,
+        fn_addr: u64,
+        args: &[u64],
+        fp_args: &[f64],
+        max_steps: u64,
+    ) -> Result<RunOutcome, ExecError> {
+        let saved = self.cpu.clone();
+        self.cpu.pc = fn_addr;
+        self.cpu.x[30] = EXIT_SENTINEL;
+        for (i, &v) in args.iter().take(8).enumerate() {
+            self.cpu.x[i] = v;
+        }
+        for (i, &d) in fp_args.iter().take(8).enumerate() {
+            self.cpu.fp[i] = d.to_bits();
+        }
+        let start_steps = self.steps;
+        let result = self.run_until_limit(start_steps.saturating_add(max_steps));
+        self.cpu = saved;
+        result
+    }
+
     pub fn run(&mut self, max_steps: u64) -> Result<RunOutcome, ExecError> {
+        let start_steps = self.steps;
+        self.run_until_limit(start_steps.saturating_add(max_steps))
+    }
+
+    fn run_until_limit(&mut self, step_limit: u64) -> Result<RunOutcome, ExecError> {
         loop {
             if let Some(code) = self.step()? {
                 let missing: Vec<String> = self
@@ -201,8 +234,10 @@ impl Machine {
                     missing_imports: missing,
                 });
             }
-            if self.steps >= max_steps {
-                return Err(ExecError::StepLimit { max_steps });
+            if self.steps >= step_limit {
+                return Err(ExecError::StepLimit {
+                    max_steps: step_limit,
+                });
             }
         }
     }
@@ -216,9 +251,11 @@ impl Machine {
         if let Some(res) = self.stub_for_addr(pc).cloned() {
             let call_site = self.cpu.x[30];
             let args: [u64; 8] = self.cpu.x[0..8].try_into().unwrap();
-            match self.stubs.dispatch(
+            let fp_args: [u64; 8] = self.cpu.fp[0..8].try_into().unwrap();
+            match self.stubs.dispatch_fp(
                 &res.name,
                 args,
+                fp_args,
                 call_site,
                 pc,
                 self.cpu.sp,
@@ -227,6 +264,17 @@ impl Machine {
                 Some(StubOutcome::Return(v)) => {
                     self.cpu.x[0] = v;
                     self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                Some(StubOutcome::ReturnFloat(bits)) => {
+                    self.cpu.fp[0] = bits;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                Some(StubOutcome::CallGuest(addr)) => {
+                    // Preserve x0..x7, fp0..fp7, and x30 so the guest IMP
+                    // returns straight back to the caller.
+                    self.cpu.pc = addr;
                     return Ok(None);
                 }
                 Some(StubOutcome::Exit(code)) => return Ok(Some(code)),
@@ -849,6 +897,412 @@ impl Machine {
             self.cpu.write(rt, v);
             return Ok(());
         }
+        // LDR literal FP/SIMD (S/D): opc 011100 imm19 Rt
+        if (w & 0x3F00_0000) == 0x1C00_0000 {
+            let opc = (w >> 30) & 0x3;
+            let imm19 = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
+            let rt = (w & 0x1F) as usize;
+            let addr = pc.wrapping_add(imm19 as u64);
+            self.cpu.fp[rt] = match opc {
+                0b00 => self.memory.read_u32(addr)? as u64,
+                0b01 => self.memory.read_u64(addr)?,
+                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+            };
+            return Ok(());
+        }
+        // LDR/STR FP/SIMD unsigned immediate (B/H/S/D): bits 29..24 = 111101
+        if ((w >> 24) & 0x3F) == 0x3D {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let rn = (w >> 5) & 0x1F;
+            let rt = (w & 0x1F) as usize;
+            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
+                16 // Q-reg not modeled beyond low 64 bits
+            } else {
+                1usize << size_bits
+            };
+            let shift = if width_bytes == 16 { 4 } else { size_bits };
+            let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << shift);
+            let load = (opc & 1) == 1;
+            let read_len = width_bytes.min(8);
+            if load {
+                let bytes = self.memory.read_bytes(addr, read_len)?;
+                let mut v = 0u64;
+                for (i, b) in bytes.iter().enumerate() {
+                    v |= (*b as u64) << (8 * i);
+                }
+                self.cpu.fp[rt] = v;
+            } else {
+                let v = self.cpu.fp[rt];
+                let bytes: Vec<u8> = (0..read_len).map(|i| (v >> (8 * i)) as u8).collect();
+                self.memory.write_bytes(addr, &bytes)?;
+            }
+            return Ok(());
+        }
+        // LDR/STR FP/SIMD reg/unscaled/pre/post: bits 29..24 = 111100
+        if ((w >> 24) & 0x3F) == 0x3C {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let rn = (w >> 5) & 0x1F;
+            let rt = (w & 0x1F) as usize;
+            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
+                16
+            } else {
+                1usize << size_bits
+            };
+            let scale_shift = if width_bytes == 16 { 4 } else { size_bits };
+            let base = self.cpu.read_sp(rn);
+            let addr = if ((w >> 21) & 1) == 1 {
+                let rm = (w >> 16) & 0x1F;
+                let option = (w >> 13) & 0x7;
+                let shift_amt = if ((w >> 12) & 1) == 1 { scale_shift } else { 0 };
+                let idx = extend_reg(self.cpu.read(rm), option, 1) << shift_amt;
+                base.wrapping_add(idx)
+            } else {
+                let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                let mode = (w >> 10) & 0x3;
+                match mode {
+                    0b01 => base,
+                    _ => base.wrapping_add(imm9 as u64),
+                }
+            };
+            let load = (opc & 1) == 1;
+            let read_len = width_bytes.min(8);
+            if load {
+                let bytes = self.memory.read_bytes(addr, read_len)?;
+                let mut v = 0u64;
+                for (i, b) in bytes.iter().enumerate() {
+                    v |= (*b as u64) << (8 * i);
+                }
+                self.cpu.fp[rt] = v;
+            } else {
+                let v = self.cpu.fp[rt];
+                let bytes: Vec<u8> = (0..read_len).map(|i| (v >> (8 * i)) as u8).collect();
+                self.memory.write_bytes(addr, &bytes)?;
+            }
+            if ((w >> 21) & 1) == 0 {
+                let mode = (w >> 10) & 0x3;
+                if mode == 0b01 || mode == 0b11 {
+                    let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                    self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
+                }
+            }
+            return Ok(());
+        }
+        // LDP / STP FP/SIMD (S/D pairs): bits 29..25 = 10110
+        if ((w >> 25) & 0x1F) == 0b10110 {
+            let opc = (w >> 30) & 0x3; // 00=S(4), 01=D(8), 10=Q(16)
+            let mode = (w >> 23) & 0x3;
+            let load = ((w >> 22) & 1) == 1;
+            let imm7 = sign_extend(((w >> 15) & 0x7F) as i64, 7);
+            let rt2 = ((w >> 10) & 0x1F) as usize;
+            let rn = (w >> 5) & 0x1F;
+            let rt = (w & 0x1F) as usize;
+            let scale: i64 = match opc {
+                0b00 => 4,
+                0b01 => 8,
+                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+            };
+            let offset = imm7 * scale;
+            let base = self.cpu.read_sp(rn);
+            let addr = if mode == 0b01 {
+                base
+            } else {
+                base.wrapping_add(offset as u64)
+            };
+            if load {
+                self.cpu.fp[rt] = self.read_pair(addr, scale)?;
+                self.cpu.fp[rt2] = self.read_pair(addr.wrapping_add(scale as u64), scale)?;
+            } else {
+                let v1 = self.cpu.fp[rt];
+                let v2 = self.cpu.fp[rt2];
+                self.write_pair(addr, scale, v1)?;
+                self.write_pair(addr.wrapping_add(scale as u64), scale, v2)?;
+            }
+            if mode == 0b01 {
+                self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
+            } else if mode == 0b11 {
+                self.cpu.write_sp(rn, addr);
+            }
+            return Ok(());
+        }
+        // NEON scalar FCVTZS / FCVTZU / SCVTF (clang emits these for double<->i64;
+        // shares bits 28..24 = 0x1E with scalar FP so match before execute_fp).
+        if (w & 0xFFBF_FC00) == 0x5EA1_B800 {
+            let is_double = ((w >> 22) & 1) == 1;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rd = (w & 0x1F) as usize;
+            self.cpu.fp[rd] = if is_double {
+                f64::from_bits(self.cpu.fp[rn]) as i64 as u64
+            } else {
+                f32::from_bits(self.cpu.fp[rn] as u32) as i32 as u32 as u64
+            };
+            return Ok(());
+        }
+        if (w & 0xFFBF_FC00) == 0x7EA1_B800 {
+            let is_double = ((w >> 22) & 1) == 1;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rd = (w & 0x1F) as usize;
+            self.cpu.fp[rd] = if is_double {
+                f64::from_bits(self.cpu.fp[rn]) as u64
+            } else {
+                f32::from_bits(self.cpu.fp[rn] as u32) as u32 as u64
+            };
+            return Ok(());
+        }
+        if (w & 0xFFBF_FC00) == 0x5E21_D800 {
+            let is_double = ((w >> 22) & 1) == 1;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rd = (w & 0x1F) as usize;
+            self.cpu.fp[rd] = if is_double {
+                (self.cpu.fp[rn] as i64 as f64).to_bits()
+            } else {
+                (self.cpu.fp[rn] as u32 as i32 as f32).to_bits() as u64
+            };
+            return Ok(());
+        }
+        // Scalar floating-point instructions: bits 28..24 = 11110 (0x1E)
+        if ((w >> 24) & 0x1F) == 0x1E {
+            return self.execute_fp(w, pc);
+        }
+        // NEON ORR/MOV vector register (clang emits `mov v0.16b, v11.16b` to copy D regs)
+        if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
+            let rm = ((w >> 16) & 0x1F) as usize;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rd = (w & 0x1F) as usize;
+            self.cpu.fp[rd] = self.cpu.fp[rn] | self.cpu.fp[rm];
+            return Ok(());
+        }
+        // Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB (bits 28..24 = 11111)
+        if ((w >> 24) & 0x1F) == 0x1F {
+            let ftype = (w >> 22) & 0x3;
+            let o1 = ((w >> 21) & 1) == 1;
+            let rm = ((w >> 16) & 0x1F) as usize;
+            let o0 = ((w >> 15) & 1) == 1;
+            let ra = ((w >> 10) & 0x1F) as usize;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rd = (w & 0x1F) as usize;
+            let is_double = ftype == 1;
+            let rd_f = |s: &CpuState, r: usize| -> f64 {
+                if is_double {
+                    f64::from_bits(s.fp[r])
+                } else {
+                    f32::from_bits(s.fp[r] as u32) as f64
+                }
+            };
+            let a = rd_f(&self.cpu, rn);
+            let b = rd_f(&self.cpu, rm);
+            let c = rd_f(&self.cpu, ra);
+            let res = match (o1, o0) {
+                (false, false) => a.mul_add(b, c),    // FMADD
+                (false, true) => (-a).mul_add(b, c),  // FMSUB
+                (true, false) => (-a).mul_add(b, -c), // FNMADD
+                (true, true) => a.mul_add(b, -c),     // FNMSUB
+            };
+            self.cpu.fp[rd] = if is_double {
+                res.to_bits()
+            } else {
+                (res as f32).to_bits() as u64
+            };
+            return Ok(());
+        }
+
+        Err(ExecError::UnsupportedInstruction { pc, word: w })
+    }
+
+    fn execute_fp(&mut self, w: u32, pc: u64) -> Result<(), ExecError> {
+        let sf = (w >> 31) & 1;
+        let ftype = (w >> 22) & 0x3; // 00=S(f32), 01=D(f64)
+        let is_double = ftype == 1;
+        let rn = ((w >> 5) & 0x1F) as usize;
+        let rd = (w & 0x1F) as usize;
+        let rm = ((w >> 16) & 0x1F) as usize;
+
+        let read_fp = |s: &CpuState, r: usize, dbl: bool| -> f64 {
+            if dbl {
+                f64::from_bits(s.fp[r])
+            } else {
+                f32::from_bits(s.fp[r] as u32) as f64
+            }
+        };
+        let write_fp = |s: &mut CpuState, r: usize, dbl: bool, val: f64| {
+            if dbl {
+                s.fp[r] = val.to_bits();
+            } else {
+                s.fp[r] = (val as f32).to_bits() as u64;
+            }
+        };
+
+        // FP <-> integer conversion & FMOV GPR: bit21 = 1, bits 15..10 = 000000
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x3F) == 0 {
+            let rmode = (w >> 19) & 0x3;
+            let opcode = (w >> 16) & 0x7;
+            match (rmode, opcode) {
+                (0b00, 0b010) => {
+                    // SCVTF d/s, w/x
+                    let val = if sf == 1 {
+                        self.cpu.read(rn as u32) as i64 as f64
+                    } else {
+                        self.cpu.read(rn as u32) as u32 as i32 as f64
+                    };
+                    write_fp(&mut self.cpu, rd, is_double, val);
+                    return Ok(());
+                }
+                (0b00, 0b011) => {
+                    // UCVTF d/s, w/x
+                    let val = if sf == 1 {
+                        self.cpu.read(rn as u32) as f64
+                    } else {
+                        self.cpu.read(rn as u32) as u32 as f64
+                    };
+                    write_fp(&mut self.cpu, rd, is_double, val);
+                    return Ok(());
+                }
+                (0b11, 0b000) => {
+                    // FCVTZS w/x, d/s
+                    let val = read_fp(&self.cpu, rn, is_double);
+                    let out = if sf == 1 {
+                        val as i64 as u64
+                    } else {
+                        val as i32 as u32 as u64
+                    };
+                    self.cpu.write(rd as u32, out);
+                    return Ok(());
+                }
+                (0b11, 0b001) => {
+                    // FCVTZU w/x, d/s
+                    let val = read_fp(&self.cpu, rn, is_double);
+                    let out = if sf == 1 {
+                        val as u64
+                    } else {
+                        val as u32 as u64
+                    };
+                    self.cpu.write(rd as u32, out);
+                    return Ok(());
+                }
+                (0b00, 0b110) => {
+                    // FMOV w/x, s/d (FP -> GPR)
+                    let bits = if is_double {
+                        self.cpu.fp[rn]
+                    } else {
+                        self.cpu.fp[rn] as u32 as u64
+                    };
+                    self.cpu.write(rd as u32, bits);
+                    return Ok(());
+                }
+                (0b00, 0b111) => {
+                    // FMOV s/d, w/x (GPR -> FP)
+                    let bits = if is_double {
+                        self.cpu.read(rn as u32)
+                    } else {
+                        self.cpu.read(rn as u32) as u32 as u64
+                    };
+                    self.cpu.fp[rd] = bits;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        // FMOV immediate: bits 21=1, bits 12..10 = 100, bits 9..5 = 0
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x7) == 0b100 && ((w >> 5) & 0x1F) == 0 {
+            let imm8 = ((w >> 13) & 0xFF) as u8;
+            let val = decode_fp_imm8(imm8);
+            write_fp(&mut self.cpu, rd, is_double, val);
+            return Ok(());
+        }
+
+        // FCMP / FCMPE: bit21=1, bits 13..10 = 1000
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0xF) == 0b1000 {
+            let with_zero = ((w >> 3) & 1) == 1;
+            let a = read_fp(&self.cpu, rn, is_double);
+            let b = if with_zero {
+                0.0
+            } else {
+                read_fp(&self.cpu, rm, is_double)
+            };
+            if a.is_nan() || b.is_nan() {
+                self.cpu.n = false;
+                self.cpu.z = false;
+                self.cpu.c = true;
+                self.cpu.v = true;
+            } else if a == b {
+                self.cpu.n = false;
+                self.cpu.z = true;
+                self.cpu.c = true;
+                self.cpu.v = false;
+            } else if a < b {
+                self.cpu.n = true;
+                self.cpu.z = false;
+                self.cpu.c = false;
+                self.cpu.v = false;
+            } else {
+                self.cpu.n = false;
+                self.cpu.z = false;
+                self.cpu.c = true;
+                self.cpu.v = false;
+            }
+            return Ok(());
+        }
+
+        // FCSEL: bit21=1, bits 11..10 = 11
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x3) == 0b11 {
+            let cond = (w >> 12) & 0xF;
+            self.cpu.fp[rd] = if self.cpu.cond(cond) {
+                self.cpu.fp[rn]
+            } else {
+                self.cpu.fp[rm]
+            };
+            return Ok(());
+        }
+
+        // FP 2-source: bit21=1, bits 11..10 = 10 (FMUL/FDIV/FADD/FSUB/FMAX/FMIN/FNMUL)
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x3) == 0b10 {
+            let op = (w >> 12) & 0xF;
+            let a = read_fp(&self.cpu, rn, is_double);
+            let b = read_fp(&self.cpu, rm, is_double);
+            let r = match op {
+                0b0000 => a * b,
+                0b0001 => a / b,
+                0b0010 => a + b,
+                0b0011 => a - b,
+                0b0100 => a.max(b),
+                0b0101 => a.min(b),
+                0b1000 => -(a * b),
+                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+            };
+            write_fp(&mut self.cpu, rd, is_double, r);
+            return Ok(());
+        }
+
+        // FP 1-source: bit21=1, bits 20..15 = 0, bits 14..10 = opcode (FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*)
+        if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x1F) == 0b10000 && ((w >> 15) & 0x3F) <= 0b001111 {
+            let opc = (w >> 15) & 0x3F;
+            let a = read_fp(&self.cpu, rn, is_double);
+            match opc {
+                0b000000 => {
+                    self.cpu.fp[rd] = self.cpu.fp[rn];
+                }
+                0b000001 => write_fp(&mut self.cpu, rd, is_double, a.abs()),
+                0b000010 => write_fp(&mut self.cpu, rd, is_double, -a),
+                0b000011 => write_fp(&mut self.cpu, rd, is_double, a.sqrt()),
+                0b000100 => {
+                    // FCVT s <- d
+                    self.cpu.fp[rd] = (a as f32).to_bits() as u64;
+                }
+                0b000101 => {
+                    // FCVT d <- s
+                    self.cpu.fp[rd] = (f32::from_bits(self.cpu.fp[rn] as u32) as f64).to_bits();
+                }
+                0b001000 => write_fp(&mut self.cpu, rd, is_double, a.round_ties_even()),
+                0b001001 => write_fp(&mut self.cpu, rd, is_double, a.ceil()),
+                0b001010 => write_fp(&mut self.cpu, rd, is_double, a.floor()),
+                0b001011 => write_fp(&mut self.cpu, rd, is_double, a.trunc()),
+                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+            }
+            return Ok(());
+        }
 
         Err(ExecError::UnsupportedInstruction { pc, word: w })
     }
@@ -895,6 +1349,18 @@ impl Machine {
         }
         Ok(())
     }
+}
+
+/// Decode AArch64 8-bit floating-point immediate (`VFPExpandImm`).
+fn decode_fp_imm8(imm8: u8) -> f64 {
+    let sign = ((imm8 >> 7) & 1) as u64;
+    let b6 = ((imm8 >> 6) & 1) as u64;
+    let not_b6 = b6 ^ 1;
+    let exp = (not_b6 << 10)
+        | (if b6 == 1 { 0xFFu64 } else { 0u64 } << 2)
+        | (((imm8 >> 4) & 0x3) as u64);
+    let frac = ((imm8 & 0xF) as u64) << 48;
+    f64::from_bits((sign << 63) | (exp << 52) | frac)
 }
 
 fn shift_val(val: u64, shift_ty: u32, amt: u32, sf: u32) -> u64 {

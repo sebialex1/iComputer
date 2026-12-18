@@ -7,26 +7,29 @@ iComputer thinks it is on iOS, while the layer translates Mach-O loading,
 ARM64 execution, Darwin syscalls, the Objective-C/Swift runtime, and
 Foundation/UIKit APIs to the host OS — the way Wine works for Windows apps.
 
-> **Status: experimental, phase 1.** No real iOS apps run yet and no Apple
-> software is included, required, or redistributed. Phase 1 loads and executes
-> our own controlled ARM64 Mach-O hello-world fixture and renders its output
-> inside a Vulkan desktop window. See `docs/ROADMAP.md` for what is honest
-> and what is not done yet.
+> **Status: experimental, phase 3.** No third-party Swift/iOS IPAs run yet
+> and no Apple software is included, required, or redistributed. Wineglass
+> now executes our own clean-room ARM64 Mach-O UIKit guest app
+> (`fixtures/calc_guest.macho`): it builds a live `UIWindow` + `UILabel` +
+> 19 `UIButton`s through `objc_msgSend` and runs real guest ARM64 callbacks
+> on every click inside the Vulkan window. See `docs/ROADMAP.md` for what
+> is done and what remains for external Swift apps (`everettjf/copyapp`).
 
 ## The product is a window, not a console
 
 Console output is debug logging only. The user-facing experience is a real
-desktop window with a phone-sized app surface (390×844 logical points,
-resizable with aspect handling), mouse-as-touch input, keyboard routing, a
-boot screen, and a debug overlay (FPS, guest state, missing imports, last
-stub call — toggle with the checkbox or `F2`).
+desktop window showing only the phone-sized app surface (390×844 logical
+points, resizable with aspect preserved), mouse-as-touch input, keyboard
+routing, a boot screen, and an off-by-default debug overlay (toggle with `F2`).
 
 ```sh
 cargo run -p wineglass-cli -- doctor
-cargo run -p wineglass-cli -- inspect fixtures/hello.macho
+cargo run -p wineglass-cli -- inspect fixtures/calc_guest.macho
+cargo run -p wineglass-cli -- run fixtures/calc_guest.macho       # REAL guest ARM64 Mach-O UIKit Calculator!
 cargo run -p wineglass-cli -- run fixtures/hello.macho            # opens the app window: "hello from iOS"
 cargo run -p wineglass-cli -- run fixtures/hello.macho --headless # CI/tests: guest stdout only
-cargo run -p wineglass-cli -- run --demo-calculator               # native StandardCalculator shell preview
+cargo run -p wineglass-cli -- run fixtures/cfixture.macho --headless
+cargo run -p wineglass-cli -- run --demo-calculator               # native shell preview (legacy)
 ```
 
 ## Compatibility Goal 001: StandardCalculator

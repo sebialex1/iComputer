@@ -8,3 +8,4 @@ description.workspace = true
 [dependencies]
 wineglass-runtime = { path = "../wineglass-runtime" }
 wineglass-objc = { path = "../wineglass-objc" }
+wineglass-graphics = { path = "../wineglass-graphics" }

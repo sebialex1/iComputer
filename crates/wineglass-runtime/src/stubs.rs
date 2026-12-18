@@ -5,6 +5,8 @@ use std::collections::HashMap;
 pub struct StubArgs {
     pub name: String,
     pub args: [u64; 8],
+    /// Scalar FP/SIMD argument registers d0..d7 (raw 64-bit bits).
+    pub fp: [u64; 8],
     /// Return address (x30) at stub entry — the call site.
     pub call_site: u64,
     pub guest_pc: u64,
@@ -16,19 +18,23 @@ pub struct StubArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubOutcome {
     Return(u64),
+    ReturnFloat(u64),
+    /// Tail-call into a guest function address (e.g. guest-registered ObjC IMP),
+    /// keeping `x0..x7`, `d0..d7`, and `x30` intact so `ret` returns to caller.
+    CallGuest(u64),
     Exit(i64),
 }
 
-pub type StubHandler = std::rc::Rc<
-    std::cell::RefCell<dyn FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome>,
+pub type StubHandler = std::sync::Arc<
+    std::sync::Mutex<dyn FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send>,
 >;
 
 /// Wrap a closure as a shareable stub handler.
 pub fn stub_handler<F>(f: F) -> StubHandler
 where
-    F: FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + 'static,
+    F: FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send + 'static,
 {
-    std::rc::Rc::new(std::cell::RefCell::new(f))
+    std::sync::Arc::new(std::sync::Mutex::new(f))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +122,19 @@ impl StubRegistry {
         sp: u64,
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
+        self.dispatch_fp(name, args, [0; 8], call_site, guest_pc, sp, memory)
+    }
+
+    pub fn dispatch_fp(
+        &mut self,
+        name: &str,
+        args: [u64; 8],
+        fp: [u64; 8],
+        call_site: u64,
+        guest_pc: u64,
+        sp: u64,
+        memory: &mut GuestMemory,
+    ) -> Option<StubOutcome> {
         self.log.push(StubCall {
             name: name.to_string(),
             args,
@@ -125,11 +144,12 @@ impl StubRegistry {
         let stub_args = StubArgs {
             name: name.to_string(),
             args,
+            fp,
             call_site,
             guest_pc,
             sp,
         };
-        let outcome = handler.borrow_mut()(&stub_args, memory, &mut self.stdout);
+        let outcome = handler.lock().unwrap()(&stub_args, memory, &mut self.stdout);
         Some(outcome)
     }
 
@@ -356,6 +376,28 @@ impl StubRegistry {
                     Some(i) => StubOutcome::Return(ptr + i as u64),
                     None => StubOutcome::Return(0),
                 }
+            }),
+        );
+        self.register(
+            "strtod",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let s = mem.read_cstring(a.args[0], 128).unwrap_or_default();
+                let v: f64 = s.trim().parse().unwrap_or(0.0);
+                StubOutcome::ReturnFloat(v.to_bits())
+            }),
+        );
+        self.register(
+            "fabs",
+            stub_handler(|a: &StubArgs, _m, _o| {
+                let v = f64::from_bits(a.fp[0]).abs();
+                StubOutcome::ReturnFloat(v.to_bits())
+            }),
+        );
+        self.register(
+            "trunc",
+            stub_handler(|a: &StubArgs, _m, _o| {
+                let v = f64::from_bits(a.fp[0]).trunc();
+                StubOutcome::ReturnFloat(v.to_bits())
             }),
         );
         // ---- heap stubs (shared bump + free-list allocator) ----

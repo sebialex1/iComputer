@@ -10,8 +10,11 @@
 pub mod scene;
 pub mod shell;
 
-pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode};
-pub use shell::{probe_vulkan, render_offscreen_rgba, run_shell, DebugInfo, ShellConfig, ShellMode};
+pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
+pub use shell::{
+    probe_vulkan, render_offscreen_rgba, run_shell, DebugInfo, SceneActionCb, SceneTextCb,
+    ShellConfig, ShellMode,
+};
 
 /// Default logical phone surface size in points.
 pub const PHONE_WIDTH: f32 = 390.0;

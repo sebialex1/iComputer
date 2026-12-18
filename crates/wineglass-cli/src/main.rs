@@ -7,6 +7,24 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+enum GuestUiEvent {
+    Action(String),
+    Text(char),
+}
+
+fn find_button_by_title(
+    fw_state: &Arc<Mutex<wineglass_frameworks::FrameworkState>>,
+    title: &str,
+) -> Option<String> {
+    let g = fw_state.lock().unwrap();
+    for v in g.views.values() {
+        if v.kind == wineglass_frameworks::ViewKind::Button && v.text == title {
+            return Some(format!("btn:0x{:x}", v.id));
+        }
+    }
+    None
+}
+
 fn print_help() {
     println!(
         "iComputer (Wineglass) — clean-room iOS app translation layer (phase 1)\n\
@@ -243,6 +261,130 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     ExitCode::from(out.exit_code as u8)
                 };
             }
+            let fw_snap = fw_state.lock().unwrap().to_scene_and_actions();
+            if let Some((initial_scene, initial_actions)) = fw_snap {
+                eprintln!(
+                    "[wineglass:uikit] live guest UIWindow ready ({} interactive buttons)",
+                    initial_actions.len()
+                );
+                let last_stub = out
+                    .stub_log
+                    .last()
+                    .map(|c| format!("{} call_site=0x{:x}", c.name, c.call_site));
+                let missing_imports = out.missing_imports.clone();
+
+                // Wrap guest Machine in a single-threaded runner behind Send? Note:
+                // StubHandler uses Rc<RefCell<...>> so we run Machine on a dedicated
+                // worker thread communicating over mpsc channels with the UI shell!
+                let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<GuestUiEvent>();
+                let (scene_tx, scene_rx) =
+                    std::sync::mpsc::channel::<Option<wineglass_graphics::SceneNode>>();
+                let fw_worker = fw_state.clone();
+                std::thread::spawn(move || {
+                    let mut actions = initial_actions;
+                    while let Ok(ev) = cmd_rx.recv() {
+                        match ev {
+                            GuestUiEvent::Action(action_id) => {
+                                if let Some(act) = actions.get(&action_id).copied() {
+                                    eprintln!(
+                                        "[wineglass:uikit] invoking guest ARM64 IMP 0x{:x} for {action_id}",
+                                        act.imp
+                                    );
+                                    if let Err(err) = machine.call_guest(
+                                        act.imp,
+                                        &[act.target, act.selector, act.sender],
+                                        &[],
+                                        1_000_000,
+                                    ) {
+                                        eprintln!("[wineglass:runtime] callback error: {err}");
+                                    }
+                                }
+                                let next = fw_worker.lock().unwrap().to_scene_and_actions();
+                                if let Some((sc, acts)) = next {
+                                    actions = acts;
+                                    let _ = scene_tx.send(Some(sc));
+                                } else {
+                                    let _ = scene_tx.send(None);
+                                }
+                            }
+                            GuestUiEvent::Text(ch) => {
+                                let label = match ch {
+                                    '0'..='9' => Some(ch.to_string()),
+                                    '.' => Some(".".into()),
+                                    '+' => Some("+".into()),
+                                    '-' => Some("−".into()),
+                                    '*' | 'x' | 'X' => Some("×".into()),
+                                    '/' => Some("÷".into()),
+                                    '%' => Some("%".into()),
+                                    '=' => Some("=".into()),
+                                    'c' | 'C' => Some("AC".into()),
+                                    _ => None,
+                                };
+                                let mut triggered = false;
+                                if let Some(lbl) = label {
+                                    if let Some(act_id) = find_button_by_title(&fw_worker, &lbl) {
+                                        if let Some(act) = actions.get(&act_id).copied() {
+                                            let _ = machine.call_guest(
+                                                act.imp,
+                                                &[act.target, act.selector, act.sender],
+                                                &[],
+                                                1_000_000,
+                                            );
+                                            triggered = true;
+                                        }
+                                    }
+                                }
+                                if triggered {
+                                    let next = fw_worker.lock().unwrap().to_scene_and_actions();
+                                    if let Some((sc, acts)) = next {
+                                        actions = acts;
+                                        let _ = scene_tx.send(Some(sc));
+                                    } else {
+                                        let _ = scene_tx.send(None);
+                                    }
+                                } else {
+                                    let _ = scene_tx.send(None);
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let tx_a = cmd_tx.clone();
+                let rx_shared = Arc::new(Mutex::new(scene_rx));
+                let rx_a = rx_shared.clone();
+                let on_action: wineglass_graphics::SceneActionCb =
+                    Arc::new(Mutex::new(move |id: &str| {
+                        let _ = tx_a.send(GuestUiEvent::Action(id.to_string()));
+                        rx_a.lock().unwrap().recv().ok().flatten()
+                    }));
+                let tx_t = cmd_tx;
+                let rx_t = rx_shared;
+                let on_text: wineglass_graphics::SceneTextCb =
+                    Arc::new(Mutex::new(move |ch: char| {
+                        let _ = tx_t.send(GuestUiEvent::Text(ch));
+                        rx_t.lock().unwrap().recv().ok().flatten()
+                    }));
+
+                return match wineglass_graphics::run_shell(wineglass_graphics::ShellConfig {
+                    title,
+                    subtitle: "live UIKit guest".to_string(),
+                    mode: wineglass_graphics::ShellMode::GuestScene {
+                        scene: initial_scene,
+                        on_action,
+                        on_text: Some(on_text),
+                        missing_imports,
+                        last_stub,
+                    },
+                }) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("run: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+
             let last_stub = out
                 .stub_log
                 .last()

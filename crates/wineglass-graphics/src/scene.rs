@@ -18,6 +18,13 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorRgba(pub f32, pub f32, pub f32, pub f32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SceneNode {
     View {
@@ -31,13 +38,16 @@ pub enum SceneNode {
         text: String,
         font_size: f32,
         color: ColorRgba,
-        align_right: bool,
+        align: TextAlign,
     },
     Button {
         frame: Rect,
         title: String,
+        font_size: f32,
+        corner_radius: f32,
         background: ColorRgba,
         text_color: ColorRgba,
+        align_left_circle: bool,
         action: String,
     },
     Image {
@@ -96,7 +106,7 @@ pub fn hello_scene(text: &str) -> SceneNode {
             },
             font_size: 34.0,
             color: ColorRgba(1.0, 1.0, 1.0, 1.0),
-            align_right: false,
+            align: TextAlign::Left,
         }],
     }
 }
@@ -355,8 +365,11 @@ mod tests {
                     height: 40.0,
                 },
                 title: "OK".into(),
+                font_size: 16.0,
+                corner_radius: 8.0,
                 background: ColorRgba(1.0, 0.0, 0.0, 1.0),
                 text_color: ColorRgba(1.0, 1.0, 1.0, 1.0),
+                align_left_circle: false,
                 action: "ok".into(),
             }],
         };

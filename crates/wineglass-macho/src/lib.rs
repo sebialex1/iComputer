@@ -168,6 +168,12 @@ pub struct EncryptionInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebase {
+    pub slot_vmaddr: u64,
+    pub target_vmaddr: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachO {
     pub arch_name: String,
     pub cpu_type: u32,
@@ -179,6 +185,7 @@ pub struct MachO {
     pub sections: Vec<Section>,
     pub libraries: Vec<String>,
     pub imports: Vec<Import>,
+    pub rebases: Vec<Rebase>,
     pub symbols: Vec<Symbol>,
     /// Virtual address of the entry point if known (LC_MAIN / LC_UNIXTHREAD).
     pub entry_point: Option<u64>,
@@ -434,6 +441,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     let mut entry_point: Option<u64> = None;
     let mut encryption: Option<EncryptionInfo> = None;
     let mut has_chained_fixups = false;
+    let mut chained_fixups_range: Option<(usize, usize)> = None;
     let mut dyld: Option<DyldInfoRanges> = None;
     let mut symtab = Symtab::default();
     let mut dysymtab = Dysymtab::default();
@@ -559,7 +567,11 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                 });
             }
             LC_DYLD_CHAINED_FIXUPS => {
+                r.need(cursor, 16, "linkedit_data_command (chained fixups)")?;
                 has_chained_fixups = true;
+                let dataoff = r.u32le(cursor + 8) as usize;
+                let datasize = r.u32le(cursor + 12) as usize;
+                chained_fixups_range = Some((dataoff, datasize));
             }
             LC_DYLD_EXPORTS_TRIE => {}
             _ => {}
@@ -620,6 +632,14 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     };
 
     let mut imports: Vec<Import> = Vec::new();
+    let mut rebases: Vec<Rebase> = Vec::new();
+
+    // Dyld chained fixups (modern iOS / macOS arm64 binaries).
+    if let Some((off, size)) = chained_fixups_range {
+        if size > 0 {
+            decode_chained_fixups(&r, off, size, &segments, &mut imports, &mut rebases)?;
+        }
+    }
 
     // Dyld bind / lazy / weak opcodes.
     if let Some(info) = &dyld {
@@ -719,6 +739,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
         sections,
         libraries,
         imports,
+        rebases,
         symbols,
         entry_point,
         encryption,
@@ -726,6 +747,196 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
         has_dyld_info: dyld.is_some(),
         load_command_count: ncmds,
     })
+}
+
+/// Decode `LC_DYLD_CHAINED_FIXUPS` (public dyld chained-fixups format).
+/// Walks segment pointer chains to collect both external binds (with exact
+/// slot VM address, library ordinal, and addend) and internal rebases.
+fn decode_chained_fixups(
+    r: &Reader<'_>,
+    base_off: usize,
+    size: usize,
+    segments: &[Segment],
+    imports_out: &mut Vec<Import>,
+    rebases_out: &mut Vec<Rebase>,
+) -> Result<()> {
+    if size < 28 {
+        return Ok(());
+    }
+    r.need(base_off, 28, "dyld_chained_fixups_header")?;
+    let starts_offset = r.u32le(base_off + 4) as usize;
+    let imports_offset = r.u32le(base_off + 8) as usize;
+    let symbols_offset = r.u32le(base_off + 12) as usize;
+    let imports_count = r.u32le(base_off + 16) as usize;
+    let imports_format = r.u32le(base_off + 20);
+
+    // Decode import table: (name, lib_ordinal, addend, is_weak).
+    let mut table: Vec<(String, i64, i64, bool)> = Vec::with_capacity(imports_count);
+    for i in 0..imports_count {
+        match imports_format {
+            1 => {
+                // DYLD_CHAINED_IMPORT (4 bytes)
+                let off = base_off + imports_offset + i * 4;
+                r.need(off, 4, "dyld_chained_import")?;
+                let w = r.u32le(off);
+                let lib_ord = (w & 0xFF) as i8 as i64;
+                let weak = ((w >> 8) & 1) != 0;
+                let name_off = (w >> 9) as usize;
+                let name = r.cstr(base_off + symbols_offset + name_off)?;
+                table.push((name, lib_ord, 0, weak));
+            }
+            2 => {
+                // DYLD_CHAINED_IMPORT_ADDEND (8 bytes)
+                let off = base_off + imports_offset + i * 8;
+                r.need(off, 8, "dyld_chained_import_addend")?;
+                let w = r.u32le(off);
+                let addend = r.u32le(off + 4) as i32 as i64;
+                let lib_ord = (w & 0xFF) as i8 as i64;
+                let weak = ((w >> 8) & 1) != 0;
+                let name_off = (w >> 9) as usize;
+                let name = r.cstr(base_off + symbols_offset + name_off)?;
+                table.push((name, lib_ord, addend, weak));
+            }
+            3 => {
+                // DYLD_CHAINED_IMPORT_ADDEND64 (16 bytes)
+                let off = base_off + imports_offset + i * 16;
+                r.need(off, 16, "dyld_chained_import_addend64")?;
+                let w = r.u64le(off);
+                let addend = r.u64le(off + 8) as i64;
+                let lib_ord = (w & 0xFFFF) as i16 as i64;
+                let weak = ((w >> 16) & 1) != 0;
+                let name_off = ((w >> 32) & 0xFFFF_FFFF) as usize;
+                let name = r.cstr(base_off + symbols_offset + name_off)?;
+                table.push((name, lib_ord, addend, weak));
+            }
+            _ => return Ok(()),
+        }
+    }
+
+    if starts_offset == 0 {
+        return Ok(());
+    }
+    let starts_abs = base_off + starts_offset;
+    r.need(starts_abs, 4, "dyld_chained_starts_in_image")?;
+    let seg_count = r.u32le(starts_abs) as usize;
+    r.need(starts_abs + 4, seg_count * 4, "seg_info_offset[]")?;
+
+    let image_base = segments
+        .iter()
+        .find(|s| s.name == "__TEXT")
+        .map(|s| s.vmaddr)
+        .unwrap_or(0);
+
+    for seg_idx in 0..seg_count {
+        let seg_info_rel = r.u32le(starts_abs + 4 + seg_idx * 4) as usize;
+        if seg_info_rel == 0 {
+            continue;
+        }
+        let Some(seg) = segments.get(seg_idx) else {
+            continue;
+        };
+        let seg_info = starts_abs + seg_info_rel;
+        r.need(seg_info, 24, "dyld_chained_starts_in_segment")?;
+        let page_size = u16::from_le_bytes([r.u8_at(seg_info + 4), r.u8_at(seg_info + 5)]) as usize;
+        let ptr_fmt = u16::from_le_bytes([r.u8_at(seg_info + 6), r.u8_at(seg_info + 7)]);
+        let seg_offset = r.u64le(seg_info + 8);
+        let page_count =
+            u16::from_le_bytes([r.u8_at(seg_info + 20), r.u8_at(seg_info + 21)]) as usize;
+        r.need(seg_info + 22, page_count * 2, "page_start[]")?;
+
+        let stride: usize = match ptr_fmt {
+            2 | 6 => 4,       // PTR_64, PTR_64_OFFSET
+            1 | 9 | 12 => 8,  // ARM64E variants
+            _ => continue,
+        };
+
+        for page_idx in 0..page_count {
+            let page_start = u16::from_le_bytes([
+                r.u8_at(seg_info + 22 + page_idx * 2),
+                r.u8_at(seg_info + 23 + page_idx * 2),
+            ]);
+            if page_start == 0xFFFF || (page_start & 0x8000) != 0 {
+                continue;
+            }
+            let mut offset_in_page = page_start as usize;
+            let page_fileoff = seg_offset as usize + page_idx * page_size;
+            let page_vmaddr = seg.vmaddr.wrapping_add((page_idx * page_size) as u64);
+
+            for _ in 0..4096 {
+                let slot_fileoff = page_fileoff + offset_in_page;
+                let slot_vmaddr = page_vmaddr.wrapping_add(offset_in_page as u64);
+                if r.base + slot_fileoff + 8 > r.data.len() {
+                    break;
+                }
+                let raw = r.u64le(slot_fileoff);
+                let is_bind = (raw >> 63) & 1 == 1;
+                let next = ((raw >> 51) & 0xFFF) as usize;
+
+                if is_bind {
+                    let (ord, addend) = match ptr_fmt {
+                        2 | 6 => {
+                            let ord = (raw & 0xFF_FFFF) as usize;
+                            let add = ((raw >> 24) & 0xFF) as i64;
+                            (ord, add)
+                        }
+                        12 => {
+                            // ARM64E_USERLAND24
+                            let ord = (raw & 0xFF_FFFF) as usize;
+                            let add = (((raw >> 32) & 0x7_FFFF) as i64) << 45 >> 45;
+                            (ord, add)
+                        }
+                        _ => {
+                            // ARM64E / USERLAND
+                            let ord = (raw & 0xFFFF) as usize;
+                            let add = (((raw >> 32) & 0x7_FFFF) as i64) << 45 >> 45;
+                            (ord, add)
+                        }
+                    };
+                    if let Some((name, lib_ord, tbl_add, weak)) = table.get(ord) {
+                        imports_out.push(Import {
+                            name: name.clone(),
+                            library_ordinal: *lib_ord,
+                            kind: if *weak {
+                                ImportKind::WeakBind
+                            } else {
+                                ImportKind::Bind
+                            },
+                            slot_vmaddr: Some(slot_vmaddr),
+                            addend: tbl_add.saturating_add(addend),
+                        });
+                    }
+                } else {
+                    // Rebase
+                    let target = match ptr_fmt {
+                        2 => raw & 0xF_FFFF_FFFF, // PTR_64: raw vmaddr
+                        6 => image_base.wrapping_add(raw & 0xF_FFFF_FFFF), // PTR_64_OFFSET
+                        _ => {
+                            // ARM64E variants: low 43 bits = offset/target
+                            let t = raw & 0x7FF_FFFF_FFFF;
+                            if ptr_fmt == 9 || ptr_fmt == 12 {
+                                image_base.wrapping_add(t)
+                            } else {
+                                t
+                            }
+                        }
+                    };
+                    rebases_out.push(Rebase {
+                        slot_vmaddr,
+                        target_vmaddr: target,
+                    });
+                }
+
+                if next == 0 {
+                    break;
+                }
+                offset_in_page += next * stride;
+                if offset_in_page >= page_size {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_bind_stream(
@@ -999,6 +1210,85 @@ mod tests {
             matches!(err, MachoError::Encrypted { cryptid: 1, .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn decodes_chained_fixups_bind_and_rebase() {
+        // Build a minimal image with __TEXT (seg 0) and __DATA (seg 1, vmaddr=0x1_0000_4000, fileoff=0x100)
+        // plus LC_DYLD_CHAINED_FIXUPS pointing to a 1-bind + 1-rebase PTR_64_OFFSET chain.
+        let mut img = vec![0u8; 0x300];
+        // Header + 3 load commands: __TEXT, __DATA, LC_DYLD_CHAINED_FIXUPS
+        let ncmds = 3u32;
+        let sizeofcmds = 72u32 + 72 + 16;
+        img[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        img[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        img[12..16].copy_from_slice(&2u32.to_le_bytes());
+        img[16..20].copy_from_slice(&ncmds.to_le_bytes());
+        img[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+
+        let write_seg = |buf: &mut [u8], off: usize, name: &str, vm: u64, vms: u64, fo: u64, fs: u64| {
+            buf[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
+            let mut nm = [0u8; 16];
+            nm[..name.len()].copy_from_slice(name.as_bytes());
+            buf[off + 8..off + 24].copy_from_slice(&nm);
+            buf[off + 24..off + 32].copy_from_slice(&vm.to_le_bytes());
+            buf[off + 32..off + 40].copy_from_slice(&vms.to_le_bytes());
+            buf[off + 40..off + 48].copy_from_slice(&fo.to_le_bytes());
+            buf[off + 48..off + 56].copy_from_slice(&fs.to_le_bytes());
+        };
+        write_seg(&mut img, 32, "__TEXT", 0x1_0000_0000, 0x4000, 0, 0x100);
+        write_seg(&mut img, 104, "__DATA", 0x1_0000_4000, 0x4000, 0x100, 0x100);
+        // LC_DYLD_CHAINED_FIXUPS at 176 -> dataoff=0x200, datasize=0x100
+        img[176..180].copy_from_slice(&LC_DYLD_CHAINED_FIXUPS.to_le_bytes());
+        img[180..184].copy_from_slice(&16u32.to_le_bytes());
+        img[184..188].copy_from_slice(&0x200u32.to_le_bytes());
+        img[188..192].copy_from_slice(&0x100u32.to_le_bytes());
+
+        // Chain in __DATA at fileoff 0x100:
+        // slot 0 (+0): BIND ordinal=0, next=2 (stride=4 -> +8 bytes)
+        let bind_val: u64 = (1u64 << 63) | (2u64 << 51) | 0;
+        img[0x100..0x108].copy_from_slice(&bind_val.to_le_bytes());
+        // slot 1 (+8): REBASE target_offset=0x40, next=0
+        let rebase_val: u64 = 0x40;
+        img[0x108..0x110].copy_from_slice(&rebase_val.to_le_bytes());
+
+        // dyld_chained_fixups_header at 0x200:
+        // starts_offset=32, imports_offset=80, symbols_offset=96, imports_count=1, imports_format=1
+        img[0x204..0x208].copy_from_slice(&32u32.to_le_bytes());
+        img[0x208..0x20C].copy_from_slice(&80u32.to_le_bytes());
+        img[0x20C..0x210].copy_from_slice(&96u32.to_le_bytes());
+        img[0x210..0x214].copy_from_slice(&1u32.to_le_bytes());
+        img[0x214..0x218].copy_from_slice(&1u32.to_le_bytes());
+
+        // starts_in_image at 0x220: seg_count=2, seg0=0, seg1=12
+        img[0x220..0x224].copy_from_slice(&2u32.to_le_bytes());
+        img[0x224..0x228].copy_from_slice(&0u32.to_le_bytes());
+        img[0x228..0x22C].copy_from_slice(&12u32.to_le_bytes());
+
+        // starts_in_segment for __DATA at 0x22C:
+        img[0x22C..0x230].copy_from_slice(&24u32.to_le_bytes()); // size
+        img[0x230..0x232].copy_from_slice(&0x4000u16.to_le_bytes()); // page_size
+        img[0x232..0x234].copy_from_slice(&6u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+        img[0x234..0x23C].copy_from_slice(&0x100u64.to_le_bytes()); // seg_offset (fileoff)
+        img[0x240..0x242].copy_from_slice(&1u16.to_le_bytes()); // page_count
+        img[0x242..0x244].copy_from_slice(&0u16.to_le_bytes()); // page_start[0] = 0
+
+        // imports[0] at 0x250: lib_ord=1, weak=0, name_offset=1
+        let imp0: u32 = 1 | (1 << 9);
+        img[0x250..0x254].copy_from_slice(&imp0.to_le_bytes());
+        // symbols at 0x260: "\0_objc_msgSend\0"
+        let syms = b"\0_objc_msgSend\0";
+        img[0x260..0x260 + syms.len()].copy_from_slice(syms);
+
+        let m = parse(&img).unwrap();
+        assert!(m.has_chained_fixups);
+        assert_eq!(m.imports.len(), 1);
+        assert_eq!(m.imports[0].name, "_objc_msgSend");
+        assert_eq!(m.imports[0].slot_vmaddr, Some(0x1_0000_4000));
+        assert_eq!(m.rebases.len(), 1);
+        assert_eq!(m.rebases[0].slot_vmaddr, 0x1_0000_4008);
+        assert_eq!(m.rebases[0].target_vmaddr, 0x1_0000_0040);
     }
 
     #[test]

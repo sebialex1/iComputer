@@ -181,6 +181,11 @@ pub fn load(macho: &MachO, file_bytes: &[u8], stubs: StubRegistry) -> Result<Mac
         }
     }
 
+    // Apply internal rebases (e.g. from LC_DYLD_CHAINED_FIXUPS).
+    for reb in &macho.rebases {
+        let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
+    }
+
     // Point every import slot at its stub address.
     let stub_by_name: BTreeMap<&str, u64> = plan
         .resolved_imports
