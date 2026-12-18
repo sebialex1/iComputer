@@ -6,6 +6,7 @@ license.workspace = true
 description.workspace = true
 
 [dependencies]
+wineglass-host = { path = "../wineglass-host" }
 wineglass-runtime = { path = "../wineglass-runtime" }
 wineglass-objc = { path = "../wineglass-objc" }
 wineglass-graphics = { path = "../wineglass-graphics" }

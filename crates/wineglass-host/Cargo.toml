@@ -1,0 +1,9 @@
+[package]
+name = "wineglass-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -167,6 +167,22 @@ pub struct FrameworkState {
     pub ui_actions: HashMap<u64, u64>,
     /// `NSDecimalNumber` object id -> string representation.
     pub decimals: HashMap<u64, String>,
+    /// `NSDate` object id -> Unix timestamp seconds (f64).
+    pub dates: HashMap<u64, f64>,
+    /// `NSURL` object id -> raw URL string.
+    pub urls: HashMap<u64, String>,
+    /// `NSURLRequest`/`NSMutableURLRequest` object id -> HttpRequest.
+    pub requests: HashMap<u64, wineglass_host::HttpRequest>,
+    /// `NSURLSessionDataTask` object id -> (request, response_id, data_id, error_id, cancelled).
+    pub tasks: HashMap<u64, (wineglass_host::HttpRequest, u64, u64, u64, bool)>,
+    /// `NSHTTPURLResponse` object id -> (status_code, headers).
+    pub responses: HashMap<u64, (u16, HashMap<String, String>)>,
+    /// `NSData` object id -> raw bytes.
+    pub data_blobs: HashMap<u64, Vec<u8>>,
+    /// `NSError` object id -> (code, description).
+    pub errors: HashMap<u64, (i64, String)>,
+    pub battery_monitoring_enabled: bool,
+    pub network_policy: wineglass_host::NetworkPolicy,
     pub views: HashMap<u64, ViewState>,
     pub key_window: Option<u64>,
     pub root_view_controller: Option<u64>,
@@ -722,6 +738,41 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             g.decimals.insert(obj, s);
                             return StubOutcome::Return(obj);
                         }
+                        "date" => {
+                            let obj = g.objc.alloc_object("NSDate");
+                            g.dates.insert(obj, wineglass_host::unix_time_f64());
+                            return StubOutcome::Return(obj);
+                        }
+                        "dateWithTimeIntervalSince1970:" => {
+                            let obj = g.objc.alloc_object("NSDate");
+                            g.dates.insert(obj, f64::from_bits(a.fp[0]));
+                            return StubOutcome::Return(obj);
+                        }
+                        "localTimeZone" | "systemTimeZone" => {
+                            let obj = g.objc.alloc_object("NSTimeZone");
+                            return StubOutcome::Return(obj);
+                        }
+                        "currentDevice" => {
+                            let obj = g.objc.alloc_object("UIDevice");
+                            return StubOutcome::Return(obj);
+                        }
+                        "URLWithString:" => {
+                            let raw = g.resolve_string_arg(a.args[2], mem);
+                            let obj = g.objc.alloc_object("NSURL");
+                            g.urls.insert(obj, raw);
+                            return StubOutcome::Return(obj);
+                        }
+                        "requestWithURL:" => {
+                            let url_str = g.urls.get(&a.args[2]).cloned().unwrap_or_default();
+                            let obj = g.objc.alloc_object("NSURLRequest");
+                            g.requests
+                                .insert(obj, wineglass_host::HttpRequest::get(url_str));
+                            return StubOutcome::Return(obj);
+                        }
+                        "sharedSession" => {
+                            let obj = g.objc.alloc_object("NSURLSession");
+                            return StubOutcome::Return(obj);
+                        }
                         "buttonWithType:" => {
                             let obj = g.objc.alloc_object("UIButton");
                             let _ = g.ensure_view(obj);
@@ -996,6 +1047,158 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         g.strings.insert(obj, text);
                         StubOutcome::Return(obj)
                     }
+                    "timeIntervalSince1970" => {
+                        let ts = g
+                            .dates
+                            .get(&receiver)
+                            .copied()
+                            .unwrap_or_else(wineglass_host::unix_time_f64);
+                        StubOutcome::ReturnFloat(ts.to_bits())
+                    }
+                    "secondsFromGMT" => {
+                        let off = wineglass_host::local_time().utc_offset_secs as i64;
+                        StubOutcome::Return(off as u64)
+                    }
+                    "abbreviation" => {
+                        let name = wineglass_host::local_time().tz_name;
+                        let obj = g.objc.alloc_object("NSString");
+                        g.strings.insert(obj, name);
+                        StubOutcome::Return(obj)
+                    }
+                    "setBatteryMonitoringEnabled:" => {
+                        g.battery_monitoring_enabled = a.args[2] != 0;
+                        StubOutcome::Return(0)
+                    }
+                    "batteryMonitoringEnabled" => {
+                        StubOutcome::Return(g.battery_monitoring_enabled as u64)
+                    }
+                    "batteryLevel" => {
+                        let lvl = wineglass_host::read_battery().level;
+                        StubOutcome::ReturnFloat((lvl as f64).to_bits())
+                    }
+                    "batteryState" => {
+                        let st_raw = wineglass_host::read_battery().state as i64;
+                        StubOutcome::Return(st_raw as u64)
+                    }
+                    "scheme" | "host" | "path" | "query" | "absoluteString" => {
+                        let raw = g.urls.get(&receiver).cloned().unwrap_or_default();
+                        let val = if sel_name == "absoluteString" {
+                            raw
+                        } else if let Ok(p) = wineglass_host::net::ParsedUrl::parse(&raw) {
+                            match sel_name.as_str() {
+                                "scheme" => p.scheme,
+                                "host" => p.host,
+                                "path" => p.path,
+                                _ => p.query,
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let obj = g.objc.alloc_object("NSString");
+                        g.strings.insert(obj, val);
+                        StubOutcome::Return(obj)
+                    }
+                    "setHTTPMethod:" => {
+                        let m = g.resolve_string_arg(a.args[2], mem);
+                        if let Some(r) = g.requests.get_mut(&receiver) {
+                            r.method = m;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "setValue:forHTTPHeaderField:" => {
+                        let v = g.resolve_string_arg(a.args[2], mem);
+                        let k = g.resolve_string_arg(a.args[3], mem);
+                        if let Some(r) = g.requests.get_mut(&receiver) {
+                            r.headers.push((k, v));
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "dataTaskWithURL:" | "dataTaskWithRequest:" => {
+                        let req = if sel_name == "dataTaskWithURL:" {
+                            let u = g.urls.get(&a.args[2]).cloned().unwrap_or_default();
+                            wineglass_host::HttpRequest::get(u)
+                        } else {
+                            g.requests
+                                .get(&a.args[2])
+                                .cloned()
+                                .unwrap_or_else(|| wineglass_host::HttpRequest::get(""))
+                        };
+                        let task = g.objc.alloc_object("NSURLSessionDataTask");
+                        g.tasks.insert(task, (req, 0, 0, 0, false));
+                        StubOutcome::Return(task)
+                    }
+                    "cancel" => {
+                        if let Some(entry) = g.tasks.get_mut(&receiver) {
+                            entry.4 = true;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "resume" => {
+                        let policy = g.network_policy;
+                        let maybe_req =
+                            g.tasks.get(&receiver).and_then(|(r, _, _, _, cancelled)| {
+                                if *cancelled {
+                                    None
+                                } else {
+                                    Some(r.clone())
+                                }
+                            });
+                        if let Some(req) = maybe_req {
+                            match wineglass_host::net::execute_http(&req, policy) {
+                                Ok(resp) => {
+                                    let rid = g.objc.alloc_object("NSHTTPURLResponse");
+                                    g.responses.insert(rid, (resp.status_code, resp.headers));
+                                    let did = g.objc.alloc_object("NSData");
+                                    g.data_blobs.insert(did, resp.body);
+                                    if let Some(entry) = g.tasks.get_mut(&receiver) {
+                                        entry.1 = rid;
+                                        entry.2 = did;
+                                        entry.3 = 0;
+                                    }
+                                }
+                                Err(e) => {
+                                    let eid = g.objc.alloc_object("NSError");
+                                    g.errors.insert(eid, (-1, e.to_string()));
+                                    if let Some(entry) = g.tasks.get_mut(&receiver) {
+                                        entry.1 = 0;
+                                        entry.2 = 0;
+                                        entry.3 = eid;
+                                    }
+                                }
+                            }
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "response" => {
+                        let id = g.tasks.get(&receiver).map(|t| t.1).unwrap_or(0);
+                        StubOutcome::Return(id)
+                    }
+                    "data" => {
+                        let id = g.tasks.get(&receiver).map(|t| t.2).unwrap_or(0);
+                        StubOutcome::Return(id)
+                    }
+                    "error" => {
+                        let id = g.tasks.get(&receiver).map(|t| t.3).unwrap_or(0);
+                        StubOutcome::Return(id)
+                    }
+                    "statusCode" => {
+                        let code = g.responses.get(&receiver).map(|r| r.0 as u64).unwrap_or(0);
+                        StubOutcome::Return(code)
+                    }
+                    "code" => {
+                        let c = g.errors.get(&receiver).map(|e| e.0 as u64).unwrap_or(0);
+                        StubOutcome::Return(c)
+                    }
+                    "localizedDescription" => {
+                        let msg = g
+                            .errors
+                            .get(&receiver)
+                            .map(|e| e.1.clone())
+                            .unwrap_or_default();
+                        let obj = g.objc.alloc_object("NSString");
+                        g.strings.insert(obj, msg);
+                        StubOutcome::Return(obj)
+                    }
                     "setTextAlignment:" => {
                         let align = match a.args[2] {
                             1 => TextAlign::Center,
@@ -1088,7 +1291,12 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(0)
                     }
                     "length" => {
-                        let len = g.strings.get(&receiver).map(|s| s.len()).unwrap_or(0);
+                        let len = g
+                            .strings
+                            .get(&receiver)
+                            .map(|s| s.len())
+                            .or_else(|| g.data_blobs.get(&receiver).map(|b| b.len()))
+                            .unwrap_or(0);
                         StubOutcome::Return(len as u64)
                     }
                     _ => {

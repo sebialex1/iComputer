@@ -1,0 +1,15 @@
+//! Host OS services layer for iComputer / Wineglass.
+//!
+//! Exposes real host wall-clock time, monotonic time, local timezone,
+//! battery level/state, and mediated HTTP/HTTPS + BSD socket networking.
+//! No hardcoded epochs or fake battery percentages exist here.
+
+pub mod battery;
+pub mod link;
+pub mod net;
+pub mod time;
+
+pub use battery::{read_battery, BatteryInfo, BatteryState};
+pub use link::{list_links, primary_link, LinkInfo, LinkKind};
+pub use net::{HttpRequest, HttpResponse, NetworkError, NetworkPolicy, SocketTable};
+pub use time::{local_time, monotonic_nanos, unix_time, unix_time_f64, LocalTimeInfo, UnixTime};

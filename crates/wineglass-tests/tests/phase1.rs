@@ -212,3 +212,163 @@ fn real_guest_calculator_runs_arm64_callbacks_end_to_end() {
     assert_eq!(tap(&["5", "÷", "0", "="]), "Error");
     assert_eq!(tap(&["AC"]), "0");
 }
+
+#[test]
+fn host_probe_reports_real_time_and_battery() {
+    let data = load_fixture("host_probe.macho");
+    let macho = parse(&data).expect("host_probe parses");
+    let state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    let mut stubs = StubRegistry::with_builtins();
+    wineglass_frameworks::install_framework_stubs(&mut stubs, state);
+    let mut machine = load(&macho, &data, stubs).expect("host_probe loads");
+    let out = machine.run(1_000_000).expect("host_probe runs");
+    assert_eq!(out.exit_code, 0, "stdout: {}", out.stdout);
+    assert!(out.missing_imports.is_empty(), "{:?}", out.missing_imports);
+
+    let host_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let unix_line = out
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("unix_time="))
+        .expect("unix_time line");
+    let guest_now: i64 = unix_line
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .strip_prefix("unix_time=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (host_now - guest_now).abs() <= 10,
+        "guest time {guest_now} too far from host time {host_now}"
+    );
+    assert!(out.stdout.contains("battery_level="));
+    assert!(out.stdout.contains("battery_state="));
+    assert!(out.stdout.contains("nsdate_ts="));
+}
+
+#[test]
+fn urlsession_mediated_http_respects_local_network_policy() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let body = "wineglass-host-net-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let run_url_session = |allow_local: bool| {
+        let state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+        state.lock().unwrap().network_policy.allow_local_network = allow_local;
+        let mut reg = StubRegistry::with_builtins();
+        wineglass_frameworks::install_framework_stubs(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        let url = format!("http://127.0.0.1:{port}/status\0");
+        mem.write_bytes(0x1000, url.as_bytes()).unwrap();
+
+        let nsurl_cls = state.lock().unwrap().objc.class_handle("NSURL").unwrap();
+        let url_sel = state.lock().unwrap().objc.intern_selector("URLWithString:");
+        let sess_cls = state
+            .lock()
+            .unwrap()
+            .objc
+            .class_handle("NSURLSession")
+            .unwrap();
+        let shared_sel = state.lock().unwrap().objc.intern_selector("sharedSession");
+        let task_sel = state
+            .lock()
+            .unwrap()
+            .objc
+            .intern_selector("dataTaskWithURL:");
+        let resume_sel = state.lock().unwrap().objc.intern_selector("resume");
+
+        let wineglass_runtime::stubs::StubOutcome::Return(url_obj) = reg
+            .dispatch(
+                "objc_msgSend",
+                [nsurl_cls, url_sel, 0x1000, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem,
+            )
+            .unwrap()
+        else {
+            panic!("URLWithString:")
+        };
+        let wineglass_runtime::stubs::StubOutcome::Return(sess_obj) = reg
+            .dispatch(
+                "objc_msgSend",
+                [sess_cls, shared_sel, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem,
+            )
+            .unwrap()
+        else {
+            panic!("sharedSession")
+        };
+        let wineglass_runtime::stubs::StubOutcome::Return(task_obj) = reg
+            .dispatch(
+                "objc_msgSend",
+                [sess_obj, task_sel, url_obj, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem,
+            )
+            .unwrap()
+        else {
+            panic!("dataTaskWithURL:")
+        };
+        reg.dispatch(
+            "objc_msgSend",
+            [task_obj, resume_sel, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut mem,
+        )
+        .unwrap();
+        (state, task_obj)
+    };
+
+    // 1. Default policy blocks localhost and records NSError
+    let (st_blocked, t_blocked) = run_url_session(false);
+    {
+        let g = st_blocked.lock().unwrap();
+        let (_, rid, did, eid, _) = g.tasks[&t_blocked];
+        assert_eq!(rid, 0);
+        assert_eq!(did, 0);
+        assert_ne!(eid, 0, "blocked request must return NSError");
+    }
+
+    // 2. With allow_local_network=true, receives HTTP 200 and exact body
+    let (st_ok, t_ok) = run_url_session(true);
+    {
+        let g = st_ok.lock().unwrap();
+        let (_, rid, did, eid, _) = g.tasks[&t_ok];
+        assert_eq!(eid, 0);
+        assert_eq!(g.responses[&rid].0, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&g.data_blobs[&did]),
+            "wineglass-host-net-ok"
+        );
+    }
+    let _ = server.join();
+}

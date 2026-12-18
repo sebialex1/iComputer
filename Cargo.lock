@@ -2749,6 +2749,7 @@ name = "wineglass-frameworks"
 version = "0.1.0"
 dependencies = [
  "wineglass-graphics",
+ "wineglass-host",
  "wineglass-objc",
  "wineglass-runtime",
 ]
@@ -2762,7 +2763,15 @@ dependencies = [
  "egui-winit",
  "pollster",
  "wgpu",
+ "wineglass-host",
  "winit",
+]
+
+[[package]]
+name = "wineglass-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2784,6 +2793,9 @@ version = "0.1.0"
 [[package]]
 name = "wineglass-runtime"
 version = "0.1.0"
+dependencies = [
+ "wineglass-host",
+]
 
 [[package]]
 name = "wineglass-tests"

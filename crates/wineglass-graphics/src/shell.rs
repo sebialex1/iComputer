@@ -127,6 +127,12 @@ struct ShellApp {
     show_debug: bool,
     fps_ema: f32,
     last_frame: Instant,
+    last_time_poll: Option<Instant>,
+    last_battery_poll: Option<Instant>,
+    last_link_poll: Option<Instant>,
+    cached_time_str: String,
+    cached_battery: wineglass_host::BatteryInfo,
+    cached_link: Option<wineglass_host::LinkInfo>,
     debug: DebugInfo,
     phone_rect: Option<egui::Rect>,
     phone_scale: f32,
@@ -168,6 +174,12 @@ impl ShellApp {
             show_debug: false,
             fps_ema: 0.0,
             last_frame: Instant::now(),
+            last_time_poll: Some(Instant::now()),
+            last_battery_poll: Some(Instant::now()),
+            last_link_poll: Some(Instant::now()),
+            cached_time_str: wineglass_host::local_time().format_status_bar(),
+            cached_battery: wineglass_host::read_battery(),
+            cached_link: wineglass_host::primary_link(),
             debug: DebugInfo {
                 guest_state,
                 missing_imports: missing,
@@ -278,6 +290,7 @@ impl ShellApp {
 
     fn ui(&mut self, ctx: &egui::Context) {
         self.handle_pointer_and_keys();
+        self.refresh_host_status();
 
         // Full-window pure black canvas — no desktop toolbar, no outer bezel.
         egui::CentralPanel::default()
@@ -349,43 +362,171 @@ impl ShellApp {
         );
     }
 
+    fn refresh_host_status(&mut self) {
+        let now = Instant::now();
+        let need_time = self
+            .last_time_poll
+            .map(|t| now.duration_since(t).as_secs() >= 10)
+            .unwrap_or(true);
+        if need_time {
+            self.cached_time_str = wineglass_host::local_time().format_status_bar();
+            self.last_time_poll = Some(now);
+        }
+        let need_bat = self
+            .last_battery_poll
+            .map(|t| now.duration_since(t).as_secs() >= 30)
+            .unwrap_or(true);
+        if need_bat {
+            self.cached_battery = wineglass_host::read_battery();
+            self.last_battery_poll = Some(now);
+        }
+        let need_link = self
+            .last_link_poll
+            .map(|t| now.duration_since(t).as_secs() >= 10)
+            .unwrap_or(true);
+        if need_link {
+            self.cached_link = wineglass_host::primary_link();
+            self.last_link_poll = Some(now);
+        }
+    }
+
+    /// Draw the connectivity glyph (Wi-Fi fan / Ethernet globe) in the
+    /// status bar, reflecting the real primary host link. No link detected
+    /// renders a dimmed wifi-off mark rather than a fake icon.
+    fn draw_link_icon(&self, painter: &egui::Painter, center: egui::Pos2, scale: f32) {
+        let link = self.cached_link.as_ref();
+        let connected = link.map(|l| l.is_connected).unwrap_or(false);
+        let col = if connected {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235)
+        } else if link.map(|l| l.is_up).unwrap_or(false) {
+            egui::Color32::from_rgba_unmultiplied(170, 170, 170, 220)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(120, 120, 120, 200)
+        };
+        let stroke = egui::Stroke::new(1.6 * scale, col);
+        match link.map(|l| l.kind) {
+            Some(wineglass_host::LinkKind::Ethernet) | Some(wineglass_host::LinkKind::Other) => {
+                // Globe: known wired/network link.
+                let r = 7.0 * scale;
+                painter.circle_stroke(center, r, stroke);
+                let mut ellipse = Vec::new();
+                for i in 0..=24 {
+                    let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+                    ellipse.push(egui::pos2(
+                        center.x + (3.0 * scale) * a.cos(),
+                        center.y + r * a.sin(),
+                    ));
+                }
+                painter.add(egui::epaint::PathShape::line(ellipse, stroke));
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - r, center.y),
+                        egui::pos2(center.x + r, center.y),
+                    ],
+                    stroke,
+                );
+            }
+            _ => {
+                // Wi-Fi fan (also the offline mark when no link is known).
+                let dot = egui::pos2(center.x, center.y + 4.5 * scale);
+                painter.circle_filled(dot, 1.7 * scale, col);
+                if connected || link.map(|l| l.is_up).unwrap_or(false) {
+                    for radius in [4.0_f32, 7.5, 11.0] {
+                        let mut pts = Vec::new();
+                        for i in 0..=12 {
+                            let deg = -140.0 + (i as f32) * (100.0 / 12.0);
+                            let a = deg.to_radians();
+                            pts.push(egui::pos2(
+                                dot.x + (radius * scale) * a.cos(),
+                                dot.y + (radius * scale) * a.sin(),
+                            ));
+                        }
+                        painter.add(egui::epaint::PathShape::line(pts, stroke));
+                    }
+                }
+                if !connected {
+                    painter.line_segment(
+                        [
+                            egui::pos2(center.x - 7.0 * scale, center.y + 6.0 * scale),
+                            egui::pos2(center.x + 7.0 * scale, center.y - 6.0 * scale),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        }
+    }
+
     fn draw_status_bar(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
         let time_pos = egui::pos2(rect.min.x + 28.0 * scale, rect.min.y + 18.0 * scale);
         painter.text(
             time_pos,
             egui::Align2::LEFT_TOP,
-            "9:41",
+            &self.cached_time_str,
             egui::FontId::proportional(15.0 * scale),
             egui::Color32::WHITE,
         );
-        // Minimal battery icon on the right (clean geometry, no font dependency).
+        let icon_center = egui::pos2(
+            rect.max.x - 48.0 * scale - 86.0 * scale,
+            rect.min.y + 25.5 * scale,
+        );
+        self.draw_link_icon(painter, icon_center, scale);
+        let bat = self.cached_battery;
         let bx = rect.max.x - 48.0 * scale;
         let by = rect.min.y + 20.0 * scale;
         let body =
             egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(22.0 * scale, 11.0 * scale));
+        let stroke_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210);
         painter.rect_stroke(
             body,
             egui::Rounding::same(2.5 * scale),
-            egui::Stroke::new(
-                1.2 * scale,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-            ),
+            egui::Stroke::new(1.2 * scale, stroke_col),
         );
-        let fill = body.shrink(2.0 * scale);
-        painter.rect_filled(
-            fill,
-            egui::Rounding::same(1.2 * scale),
-            egui::Color32::WHITE,
-        );
+        let inner = body.shrink(2.0 * scale);
+        if bat.has_battery && bat.level >= 0.0 {
+            let frac = bat.level.clamp(0.0, 1.0);
+            let fill_w = (inner.width() * frac).max(1.5 * scale);
+            let fill_rect =
+                egui::Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
+            let fill_color = match bat.state {
+                wineglass_host::BatteryState::Charging => egui::Color32::from_rgb(48, 209, 88),
+                _ if frac <= 0.20 => egui::Color32::from_rgb(255, 69, 58),
+                _ => egui::Color32::WHITE,
+            };
+            painter.rect_filled(fill_rect, egui::Rounding::same(1.2 * scale), fill_color);
+            if let Some(pct) = bat.percent() {
+                let pct_text = match bat.state {
+                    wineglass_host::BatteryState::Charging => format!("⚡ {pct}%"),
+                    _ => format!("{pct}%"),
+                };
+                painter.text(
+                    egui::pos2(bx - 6.0 * scale, rect.min.y + 18.0 * scale),
+                    egui::Align2::RIGHT_TOP,
+                    pct_text,
+                    egui::FontId::proportional(12.0 * scale),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                );
+            }
+        } else {
+            // Desktop / no battery: show plugged-in style with no fake percentage.
+            painter.rect_filled(
+                inner,
+                egui::Rounding::same(1.2 * scale),
+                egui::Color32::from_rgba_unmultiplied(150, 210, 255, 210),
+            );
+            painter.text(
+                egui::pos2(bx - 6.0 * scale, rect.min.y + 18.0 * scale),
+                egui::Align2::RIGHT_TOP,
+                "AC",
+                egui::FontId::proportional(12.0 * scale),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+            );
+        }
         let cap = egui::Rect::from_min_size(
             egui::pos2(body.max.x + 1.5 * scale, by + 3.2 * scale),
             egui::vec2(1.8 * scale, 4.6 * scale),
         );
-        painter.rect_filled(
-            cap,
-            egui::Rounding::same(0.9 * scale),
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-        );
+        painter.rect_filled(cap, egui::Rounding::same(0.9 * scale), stroke_col);
     }
 
     fn boot_screen(&self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
@@ -825,6 +966,14 @@ impl ShellApp {
                         );
                         ui.label(format!("fps: {:.0}", self.fps_ema));
                         ui.label(format!("guest: {}", self.debug.guest_state));
+                        match &self.cached_link {
+                            Some(l) => {
+                                ui.label(format!("host link: {}", l.describe()));
+                            }
+                            None => {
+                                ui.label("host link: none detected");
+                            }
+                        }
                         if self.debug.missing_imports.is_empty() {
                             ui.label("missing imports: none");
                         } else {

@@ -127,6 +127,89 @@ impl ObjcRuntime {
                 vec!["decimalNumberWithString:", "stringValue"],
             ),
             (
+                "NSDate",
+                Some("NSObject"),
+                vec![
+                    "date",
+                    "dateWithTimeIntervalSince1970:",
+                    "timeIntervalSince1970",
+                ],
+            ),
+            (
+                "NSTimeZone",
+                Some("NSObject"),
+                vec![
+                    "localTimeZone",
+                    "systemTimeZone",
+                    "secondsFromGMT",
+                    "abbreviation",
+                ],
+            ),
+            (
+                "UIDevice",
+                Some("NSObject"),
+                vec![
+                    "currentDevice",
+                    "batteryMonitoringEnabled",
+                    "setBatteryMonitoringEnabled:",
+                    "batteryLevel",
+                    "batteryState",
+                ],
+            ),
+            (
+                "NSURL",
+                Some("NSObject"),
+                vec![
+                    "URLWithString:",
+                    "scheme",
+                    "host",
+                    "path",
+                    "query",
+                    "absoluteString",
+                ],
+            ),
+            (
+                "NSURLRequest",
+                Some("NSObject"),
+                vec![
+                    "requestWithURL:",
+                    "URL",
+                    "HTTPMethod",
+                    "allHTTPHeaderFields",
+                    "HTTPBody",
+                ],
+            ),
+            (
+                "NSMutableURLRequest",
+                Some("NSURLRequest"),
+                vec![
+                    "setHTTPMethod:",
+                    "setValue:forHTTPHeaderField:",
+                    "setHTTPBody:",
+                ],
+            ),
+            (
+                "NSURLSession",
+                Some("NSObject"),
+                vec!["sharedSession", "dataTaskWithURL:", "dataTaskWithRequest:"],
+            ),
+            (
+                "NSURLSessionDataTask",
+                Some("NSObject"),
+                vec!["resume", "cancel", "response", "data", "error"],
+            ),
+            (
+                "NSHTTPURLResponse",
+                Some("NSObject"),
+                vec!["statusCode", "allHeaderFields"],
+            ),
+            ("NSData", Some("NSObject"), vec!["length", "bytes"]),
+            (
+                "NSError",
+                Some("NSObject"),
+                vec!["code", "localizedDescription"],
+            ),
+            (
                 "UIApplication",
                 Some("UIResponder"),
                 vec!["sharedApplication", "run", "delegate"],

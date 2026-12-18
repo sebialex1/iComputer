@@ -32,7 +32,7 @@ fn print_help() {
 USAGE:\n\
   wineglass doctor\n\
   wineglass inspect <binary>\n\
-  wineglass run <binary> [--headless]\n\
+  wineglass run <binary> [--headless] [--allow-local-network]\n\
   wineglass run --demo-calculator          native shell calculator preview (not guest code)\n\
 \n\
 COMMANDS:\n\
@@ -41,7 +41,8 @@ COMMANDS:\n\
   run <binary>      execute a controlled arm64 Mach-O test program;\n\
                     opens a graphical app window showing its output\n\
 \n\
-  --headless        run without a window (CI/tests); guest stdout goes to terminal\n"
+  --headless        run without a window (CI/tests); guest stdout goes to terminal\n\
+  --allow-local-network  permit guest apps to access localhost/private/link-local hosts\n"
     );
 }
 
@@ -154,6 +155,7 @@ fn inspect(path: &str) -> ExitCode {
 
 fn run_cmd(args: &[String]) -> ExitCode {
     let headless = args.iter().any(|a| a == "--headless");
+    let allow_local_network = args.iter().any(|a| a == "--allow-local-network");
     if args.iter().any(|a| a == "--demo-calculator") {
         if headless {
             eprintln!("run: --demo-calculator needs a window (drop --headless)");
@@ -214,6 +216,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     };
 
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    fw_state.lock().unwrap().network_policy.allow_local_network = allow_local_network;
     let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
     wineglass_frameworks::install_framework_stubs(&mut stubs, fw_state.clone());
 

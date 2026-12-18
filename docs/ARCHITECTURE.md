@@ -138,6 +138,38 @@ preview, not guest code).
   `docs/PERFORMANCE.md`). If no Vulkan device exists, `doctor` says so and
   `run` fails with a precise message instead of falling back silently.
 
+## Host Services (`wineglass-host`)
+
+- **Time:** Real host wall-clock (`SystemTime`), monotonic clock (`Instant`),
+  and local timezone (`localtime_r` on Unix, `GetLocalTime` /
+  `GetTimeZoneInformation` on Windows). Backs the shell status bar (cached,
+  refreshed every 10s, 12h/24h based on locale), Darwin `time`/`clock`/
+  `gettimeofday`/`clock_gettime`/`mach_absolute_time`/`mach_timebase_info`, and
+  `NSDate`/`NSTimeZone`. No fixed epoch exists in production code.
+- **Battery:** Linux reads `/sys/class/power_supply/*/capacity` and `status`
+  (filtering `type == "Battery"`, averaging across multiple batteries). Windows
+  calls `GetSystemPowerStatus`. On desktops with no battery, `UIDevice` reports
+  `batteryLevel = -1.0` and `batteryState = Unknown`, and the status bar renders
+  a plugged-in `AC` indicator with no fake percentage. Cached every 30s.
+- **Networking:** Mediated HTTP/1.1 (`std::net::TcpStream`), HTTPS via host
+  TLS (`curl --proto =https --tlsv1.2`, certificate verification strictly on),
+  and minimal BSD socket stubs (`socket`, `connect`, `send`, `recv`, `close`,
+  `setsockopt`, `getsockopt`, `getaddrinfo`), backing `NSURL`, `NSURLRequest`,
+  `NSMutableURLRequest`, `NSURLSession`, `NSHTTPURLResponse`, `NSData`, and
+  `NSError`. **Security policy:** `localhost`, loopback, RFC1918 private,
+  link-local, multicast, and unspecified addresses are **blocked by default**
+  (and re-checked on every redirect hop); pass `--allow-local-network` for local
+  dev fixtures.
+- **Link status:** `wineglass-host::link` detects the real primary host
+  interface (Wi-Fi vs Ethernet) — Linux from sysfs (`/sys/class/net/*`
+  `operstate`/`carrier`, wireless via `wireless/`/`/proc/net/wireless`),
+  Windows by parsing `ipconfig` adapter sections. The shell status bar
+  draws a Wi-Fi fan or an Ethernet globe to match (dimmed wifi-off mark
+  when no link is detected), refreshed every 10s; the debug overlay names
+  the interface (`Ethernet (enp2s0, connected)`). No SSID or signal
+  strength is shown — neither is available std-only without shelling to
+  platform tools, so none is faked.
+
 ## Sandbox
 
 Guest memory is isolated (sparse pages, mapped regions only), the interpreter

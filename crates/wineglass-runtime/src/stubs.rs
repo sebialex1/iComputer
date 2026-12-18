@@ -600,17 +600,170 @@ impl StubRegistry {
             eprintln!("[wineglass:stub] getenv({name:?}) -> NULL (phase 2: no guest env mediation yet) call_site=0x{:x}", a.call_site);
             StubOutcome::Return(0)
         }));
+        // ---- Real host time (no fixed epoch!) ----
         self.register(
             "time",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                const FIXED: u64 = 1_700_000_000;
+                let secs = wineglass_host::unix_time().secs as u64;
                 if a.args[0] != 0 {
-                    let _ = mem.write_u64(a.args[0], FIXED);
+                    let _ = mem.write_u64(a.args[0], secs);
                 }
-                StubOutcome::Return(FIXED)
+                StubOutcome::Return(secs)
             }),
         );
-        self.register("clock", stub_handler(|_, _, _| StubOutcome::Return(0)));
+        self.register(
+            "clock",
+            stub_handler(|_, _, _| {
+                // Darwin CLOCKS_PER_SEC = 1_000_000 (microseconds)
+                let us = wineglass_host::monotonic_nanos() / 1_000;
+                StubOutcome::Return(us)
+            }),
+        );
+        self.register(
+            "gettimeofday",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let tv = a.args[0];
+                let t = wineglass_host::unix_time();
+                if tv != 0 {
+                    let _ = mem.write_u64(tv, t.secs as u64);
+                    let _ = mem.write_u64(tv + 8, (t.nanos / 1_000) as u64);
+                }
+                let tz = a.args[1];
+                if tz != 0 {
+                    let lt = wineglass_host::local_time();
+                    let _ = mem.write_u32(tz, (-lt.utc_offset_secs / 60) as u32);
+                    let _ = mem.write_u32(tz + 4, 0);
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "clock_gettime",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let clk_id = a.args[0];
+                let tp = a.args[1];
+                if tp == 0 {
+                    return StubOutcome::Return(u64::MAX);
+                }
+                // Darwin: CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 6
+                let (secs, nanos) = if clk_id == 6 || clk_id == 4 {
+                    let ns = wineglass_host::monotonic_nanos();
+                    (ns / 1_000_000_000, (ns % 1_000_000_000) as u64)
+                } else {
+                    let t = wineglass_host::unix_time();
+                    (t.secs as u64, t.nanos as u64)
+                };
+                let _ = mem.write_u64(tp, secs);
+                let _ = mem.write_u64(tp + 8, nanos);
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "mach_absolute_time",
+            stub_handler(|_, _, _| StubOutcome::Return(wineglass_host::monotonic_nanos())),
+        );
+        self.register(
+            "mach_timebase_info",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                if a.args[0] != 0 {
+                    let _ = mem.write_u32(a.args[0], 1); // numer = 1
+                    let _ = mem.write_u32(a.args[0] + 4, 1); // denom = 1 (nanoseconds)
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+        // ---- Mediated BSD socket stubs (default-deny local/private) ----
+        let sockets = std::sync::Arc::new(std::sync::Mutex::new(wineglass_host::SocketTable::new(
+            wineglass_host::NetworkPolicy::default(),
+        )));
+        {
+            let st = sockets.clone();
+            self.register(
+                "socket",
+                stub_handler(move |_a: &StubArgs, _m, _o| {
+                    let fd = st.lock().unwrap().socket();
+                    StubOutcome::Return(fd as u64)
+                }),
+            );
+        }
+        {
+            let st = sockets.clone();
+            self.register(
+                "connect",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let fd = a.args[0] as i32;
+                    let sa = a.args[1];
+                    let Ok(bytes) = mem.read_bytes(sa, 16) else {
+                        return StubOutcome::Return(u64::MAX);
+                    };
+                    // Darwin sockaddr_in: len(u8), family(u8), port(u16 BE), addr(4 bytes)
+                    if bytes[1] != 2 {
+                        return StubOutcome::Return(u64::MAX);
+                    }
+                    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+                    let host = format!("{}.{}.{}.{}", bytes[4], bytes[5], bytes[6], bytes[7]);
+                    match st.lock().unwrap().connect_host(fd, &host, port) {
+                        Ok(()) => StubOutcome::Return(0),
+                        Err(e) => {
+                            eprintln!("[wineglass:net] connect({host}:{port}) denied/failed: {e}");
+                            StubOutcome::Return(u64::MAX)
+                        }
+                    }
+                }),
+            );
+        }
+        {
+            let st = sockets.clone();
+            self.register(
+                "send",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let (fd, buf, len) = (a.args[0] as i32, a.args[1], a.args[2] as usize);
+                    let Ok(data) = mem.read_bytes(buf, len) else {
+                        return StubOutcome::Return(u64::MAX);
+                    };
+                    match st.lock().unwrap().send(fd, &data) {
+                        Ok(n) => StubOutcome::Return(n as u64),
+                        Err(_) => StubOutcome::Return(u64::MAX),
+                    }
+                }),
+            );
+        }
+        {
+            let st = sockets.clone();
+            self.register(
+                "recv",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let (fd, buf_ptr, len) = (a.args[0] as i32, a.args[1], a.args[2] as usize);
+                    let mut tmp = vec![0u8; len.min(65536)];
+                    match st.lock().unwrap().recv(fd, &mut tmp) {
+                        Ok(n) => {
+                            let _ = mem.write_bytes(buf_ptr, &tmp[..n]);
+                            StubOutcome::Return(n as u64)
+                        }
+                        Err(_) => StubOutcome::Return(u64::MAX),
+                    }
+                }),
+            );
+        }
+        {
+            let st = sockets;
+            self.register(
+                "close",
+                stub_handler(move |a: &StubArgs, _m, _o| {
+                    let fd = a.args[0] as i32;
+                    StubOutcome::Return(st.lock().unwrap().close(fd) as i64 as u64)
+                }),
+            );
+        }
+        self.register("setsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
+        self.register("getsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
+        self.register(
+            "getaddrinfo",
+            stub_handler(|_, _, _| {
+                // EAI_FAIL (-1) placeholder until full addrinfo heap struct emission
+                StubOutcome::Return((-1i64) as u64)
+            }),
+        );
     }
 }
 
