@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Install Linux Vulkan / windowing deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libwayland-dev libxkbcommon-dev libx11-dev
+
+      - name: rustfmt check
+        run: cargo fmt --all -- --check
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Doctor smoke test
+        shell: bash
+        run: cargo run -p wineglass-cli -- doctor
+
+      - name: Inspect + headless hello (Linux + Windows)
+        shell: bash
+        run: |
+          cargo run -p wineglass-cli -- inspect fixtures/hello.macho
+          out=$(cargo run -q -p wineglass-cli -- run fixtures/hello.macho --headless)
+          echo "guest stdout: $out"
+          test "$out" = "hello from iOS"
