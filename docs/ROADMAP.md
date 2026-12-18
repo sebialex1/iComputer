@@ -19,13 +19,35 @@ Honest phases. "Done" means demonstrable in the window, not just in logs.
 Known phase-1 limits: interpreter subset only; no ObjC/Swift execution;
 calculator UI is a native shell preview (not guest code).
 
-## Phase 2 — Foundation console
+## Phase 1.1 — phone-screen shell & interpreter hardening ✅
 
-- Dynarmic JIT integration (`wineglass-cpu-dynarmic` FFI crate).
-- Broader Darwin/BSD stubs (files, time, `printf` family, errno semantics),
-  `NSLog`/`NSString`/`NSNumber`/`NSArray`/`NSDictionary` behaviour.
-- Guest console programs (our own fixtures) with arguments/environment.
-- Chained-fixups decoding; larger real-world-style test binaries.
+- Pure 390×844 phone-screen desktop window (no desktop toolbar chrome, no
+  fake outer bezel, debug overlay off by default and toggled with `F2`).
+- Exact-coordinate Calculator preview layout (fixed spacing/overflow bugs,
+  auto-shrinking display, active-operator inversion, keyboard `Event::Text`
+  support) verified via offscreen Vulkan rendering on RTX 2060.
+- Fixed AArch64 interpreter semantics: `CMP`/`SUBS` with `Rd=31` discards to
+  `XZR` instead of clobbering `SP`, `CSINC` returns `Rn` when condition holds
+  and `Rm+1` otherwise, `cond()` flags (`CS/HI/LS`), `ADD`/`ADDS`/`CCMN`
+  overflow (`V`), 32-bit shift/divide masking, `SDIV` overflow safety,
+  `TBZ`/`TBNZ`, and signed loads (`LDRSB`/`LDRSH`/`LDRSW`).
+- Dynarmic integration (`wineglass-cpu-dynarmic` CMake/C-ABI crate) remains
+  the next JIT step; build toolchain (`cmake`, `ninja`, `g++`) is present on
+  the dev host.
+
+## Phase 2 — Foundation console (in progress)
+
+- Freestanding C fixture (`fixtures/cfixture.c` → `fixtures/cfixture.macho`)
+  executes end-to-end: guest heap (`malloc`/`free`/`calloc`/`realloc`),
+  string/memory stubs (`memcpy`/`memset`/`strlen`/`strcmp`/`puts`), Darwin
+  stack-variadic `printf`/`snprintf`, stack canary guards, `mul`/`div`,
+  exits with code `7` (`hello fixture world`, `sum=42 product=49 quotient=21 len=19`, `calc ok`).
+- Remaining in Phase 2:
+  - Dynarmic JIT integration (`wineglass-cpu-dynarmic` FFI crate).
+  - Broader Darwin/BSD stubs (files, time, errno semantics),
+    `NSLog`/`NSString`/`NSNumber`/`NSArray`/`NSDictionary` behaviour.
+  - Guest console programs (our own fixtures) with arguments/environment.
+  - Chained-fixups (`LC_DYLD_CHAINED_FIXUPS`) decoding; larger real-world-style test binaries.
 
 ## Phase 3 — UIKit window/button
 

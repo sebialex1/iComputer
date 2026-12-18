@@ -126,10 +126,13 @@ preview, not guest code).
 
 - winit window + wgpu with the **Vulkan backend requested explicitly**
   (Linux and Windows). No Electron, no webview.
-- Phone surface: 390×844 logical points, scaled to fit the window with
-  aspect preserved; rounded frame; boot/loading screen inside the surface;
-  window title from the app/test name.
-- Debug overlay (default on, checkbox/`F2` toggles): FPS, guest state,
+- Pure phone surface: default window inner size is 390×844 logical points
+  with no desktop toolbar chrome and no fake outer bezel. On resize, the
+  390×844 viewport scales with aspect preserved and black letterbox bars.
+- Exact logical-coordinate layout for the hello screen, boot screen, and
+  StandardCalculator preview (plus `render_offscreen_rgba` for headless
+  Vulkan verification).
+- Debug overlay (off by default, toggle with `F2`): FPS, guest state,
   missing imports, last stub call, last touch/key.
 - Graphics baseline is Vulkan 1.3 common features only (see
   `docs/PERFORMANCE.md`). If no Vulkan device exists, `doctor` says so and
