@@ -12,7 +12,8 @@ pub mod shell;
 
 pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
 pub use shell::{
-    probe_vulkan, render_offscreen_rgba, run_shell, DebugInfo, SceneActionCb, SceneTextCb,
+    probe_vulkan, render_offscreen_rgba, render_offscreen_rgba_with_mock_status,
+    run_shell, DebugInfo, MockHostStatus, SceneActionCb, SceneTextCb,
     ShellConfig, ShellMode,
 };
 

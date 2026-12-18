@@ -390,143 +390,223 @@ impl ShellApp {
         }
     }
 
-    /// Draw the connectivity glyph (Wi-Fi fan / Ethernet globe) in the
-    /// status bar, reflecting the real primary host link. No link detected
-    /// renders a dimmed wifi-off mark rather than a fake icon.
-    fn draw_link_icon(&self, painter: &egui::Painter, center: egui::Pos2, scale: f32) {
+    /// Wi-Fi fan glyph (clean-room vector drawing, iOS proportions):
+    /// dot plus three arcs spanning ~96 degrees above it.
+    fn draw_wifi_fan(
+        painter: &egui::Painter,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        col: egui::Color32,
+        slash: bool,
+    ) {
+        let dot = egui::pos2(cx, cy + 4.2 * scale);
+        let stroke = egui::Stroke::new(1.7 * scale, col);
+        for radius in [4.3_f32, 7.6, 10.9] {
+            let mut pts = Vec::new();
+            for i in 0..=16 {
+                let deg = -138.0 + (i as f32) * (96.0 / 16.0);
+                let a = deg.to_radians();
+                pts.push(egui::pos2(
+                    dot.x + (radius * scale) * a.cos(),
+                    dot.y + (radius * scale) * a.sin(),
+                ));
+            }
+            painter.add(egui::epaint::PathShape::line(pts, stroke));
+        }
+        painter.circle_filled(dot, 1.6 * scale, col);
+        if slash {
+            let slash_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+            painter.line_segment(
+                [
+                    egui::pos2(cx - 8.0 * scale, cy + 7.0 * scale),
+                    egui::pos2(cx + 8.0 * scale, cy - 7.0 * scale),
+                ],
+                egui::Stroke::new(1.6 * scale, slash_col),
+            );
+        }
+    }
+
+    /// Subtle wired-link glyph (front-view plug: body, two prongs, cable
+    /// stub). Used when Ethernet is the primary link — iOS itself shows no
+    /// ethernet icon, so this is kept small and quiet. No globe.
+    fn draw_ethernet_plug(
+        painter: &egui::Painter,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        col: egui::Color32,
+    ) {
+        let stroke = egui::Stroke::new(1.5 * scale, col);
+        // prongs
+        for dx in [-3.5_f32, 3.5] {
+            painter.line_segment(
+                [
+                    egui::pos2(cx + dx * scale, cy - 4.2 * scale),
+                    egui::pos2(cx + dx * scale, cy + 0.6 * scale),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                egui::pos2(cx + dx * scale, cy + 3.2 * scale),
+                1.0 * scale,
+                col,
+            );
+        }
+        // body
+        let body = egui::Rect::from_min_size(
+            egui::pos2(cx - 6.0 * scale, cy + 0.6 * scale),
+            egui::vec2(12.0 * scale, 5.4 * scale),
+        );
+        painter.rect_stroke(body, egui::Rounding::same(1.6 * scale), stroke);
+        // cable stub
+        painter.line_segment(
+            [
+                egui::pos2(cx, cy + 6.0 * scale),
+                egui::pos2(cx, cy + 8.6 * scale),
+            ],
+            stroke,
+        );
+    }
+
+    /// Draw the connectivity glyph reflecting the real primary host link.
+    /// Ethernet-primary shows the subtle plug glyph; no/loopback/down
+    /// shows a dimmed slashed fan in the same position. Never a globe,
+    /// never a fake cellular signal.
+    fn draw_link_icon(&self, painter: &egui::Painter, cx: f32, cy: f32, scale: f32) {
         let link = self.cached_link.as_ref();
         let connected = link.map(|l| l.is_connected).unwrap_or(false);
-        let col = if connected {
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235)
-        } else if link.map(|l| l.is_up).unwrap_or(false) {
-            egui::Color32::from_rgba_unmultiplied(170, 170, 170, 220)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(120, 120, 120, 200)
-        };
-        let stroke = egui::Stroke::new(1.6 * scale, col);
-        match link.map(|l| l.kind) {
-            Some(wineglass_host::LinkKind::Ethernet) | Some(wineglass_host::LinkKind::Other) => {
-                // Globe: known wired/network link.
-                let r = 7.0 * scale;
-                painter.circle_stroke(center, r, stroke);
-                let mut ellipse = Vec::new();
-                for i in 0..=24 {
-                    let a = (i as f32 / 24.0) * std::f32::consts::TAU;
-                    ellipse.push(egui::pos2(
-                        center.x + (3.0 * scale) * a.cos(),
-                        center.y + r * a.sin(),
-                    ));
-                }
-                painter.add(egui::epaint::PathShape::line(ellipse, stroke));
-                painter.line_segment(
-                    [
-                        egui::pos2(center.x - r, center.y),
-                        egui::pos2(center.x + r, center.y),
-                    ],
-                    stroke,
-                );
+        let up = link.map(|l| l.is_up).unwrap_or(false);
+        let white = |a: u8| egui::Color32::from_rgba_unmultiplied(255, 255, 255, a);
+        match link.map(|l| (l.kind, l.is_connected, l.is_up)) {
+            Some((wineglass_host::LinkKind::Wifi, true, _)) => {
+                Self::draw_wifi_fan(painter, cx, cy, scale, white(240), false);
+            }
+            Some((wineglass_host::LinkKind::Wifi, false, true)) => {
+                Self::draw_wifi_fan(painter, cx, cy, scale, white(165), false);
+            }
+            Some((wineglass_host::LinkKind::Ethernet, true, _))
+            | Some((wineglass_host::LinkKind::Other, true, _)) => {
+                Self::draw_ethernet_plug(painter, cx, cy, scale, white(210));
+            }
+            Some((wineglass_host::LinkKind::Ethernet, false, true))
+            | Some((wineglass_host::LinkKind::Other, false, true)) => {
+                Self::draw_ethernet_plug(painter, cx, cy, scale, white(140));
             }
             _ => {
-                // Wi-Fi fan (also the offline mark when no link is known).
-                let dot = egui::pos2(center.x, center.y + 4.5 * scale);
-                painter.circle_filled(dot, 1.7 * scale, col);
-                if connected || link.map(|l| l.is_up).unwrap_or(false) {
-                    for radius in [4.0_f32, 7.5, 11.0] {
-                        let mut pts = Vec::new();
-                        for i in 0..=12 {
-                            let deg = -140.0 + (i as f32) * (100.0 / 12.0);
-                            let a = deg.to_radians();
-                            pts.push(egui::pos2(
-                                dot.x + (radius * scale) * a.cos(),
-                                dot.y + (radius * scale) * a.sin(),
-                            ));
-                        }
-                        painter.add(egui::epaint::PathShape::line(pts, stroke));
-                    }
-                }
-                if !connected {
-                    painter.line_segment(
-                        [
-                            egui::pos2(center.x - 7.0 * scale, center.y + 6.0 * scale),
-                            egui::pos2(center.x + 7.0 * scale, center.y - 6.0 * scale),
-                        ],
-                        stroke,
-                    );
-                }
+                let _ = (connected, up);
+                Self::draw_wifi_fan(painter, cx, cy, scale, white(95), true);
             }
         }
     }
 
+    /// Small lightning bolt polygon centered at (cx, cy).
+    fn draw_bolt(painter: &egui::Painter, cx: f32, cy: f32, scale: f32, col: egui::Color32) {
+        let w = 8.0 * scale;
+        let h = 13.0 * scale;
+        let rel = [
+            (0.55, 0.0),
+            (0.18, 0.52),
+            (0.44, 0.52),
+            (0.34, 1.0),
+            (0.86, 0.40),
+            (0.56, 0.40),
+        ];
+        let pts: Vec<egui::Pos2> = rel
+            .iter()
+            .map(|(x, y)| egui::pos2(cx - w * 0.5 + x * w, cy - h * 0.5 + y * h))
+            .collect();
+        painter.add(egui::epaint::PathShape {
+            points: pts,
+            closed: true,
+            fill: col,
+            stroke: Default::default(),
+        });
+    }
+
     fn draw_status_bar(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
-        let time_pos = egui::pos2(rect.min.x + 28.0 * scale, rect.min.y + 18.0 * scale);
+        let cy = rect.min.y + 24.0 * scale;
+        // Time, left aligned, vertically centered in the bar.
         painter.text(
-            time_pos,
-            egui::Align2::LEFT_TOP,
+            egui::pos2(rect.min.x + 26.0 * scale, cy),
+            egui::Align2::LEFT_CENTER,
             &self.cached_time_str,
-            egui::FontId::proportional(15.0 * scale),
+            egui::FontId::proportional(15.5 * scale),
             egui::Color32::WHITE,
         );
-        let icon_center = egui::pos2(
-            rect.max.x - 48.0 * scale - 86.0 * scale,
-            rect.min.y + 25.5 * scale,
-        );
-        self.draw_link_icon(painter, icon_center, scale);
+
         let bat = self.cached_battery;
-        let bx = rect.max.x - 48.0 * scale;
-        let by = rect.min.y + 20.0 * scale;
-        let body =
-            egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(22.0 * scale, 11.0 * scale));
-        let stroke_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210);
+        let charging =
+            bat.has_battery && bat.state == wineglass_host::BatteryState::Charging;
+        let frac = if bat.has_battery && bat.level >= 0.0 {
+            bat.level.clamp(0.0, 1.0)
+        } else {
+            1.0 // desktop / AC power: full battery, no fake percentage
+        };
+
+        // Right group, anchored at the right edge: [link] [bolt] [battery+cap]
+        let right_edge = rect.max.x - 20.0 * scale;
+        let cap_w = 1.8 * scale;
+        let cap_h = 5.0 * scale;
+        let body_w = 27.0 * scale;
+        let body_h = 13.0 * scale;
+        let body_right = right_edge - cap_w - 1.3 * scale;
+        let body_x = body_right - body_w;
+        let body = egui::Rect::from_min_size(
+            egui::pos2(body_x, cy - body_h * 0.5),
+            egui::vec2(body_w, body_h),
+        );
+        let outline_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 165);
         painter.rect_stroke(
             body,
-            egui::Rounding::same(2.5 * scale),
-            egui::Stroke::new(1.2 * scale, stroke_col),
+            egui::Rounding::same(3.5 * scale),
+            egui::Stroke::new(1.0 * scale, outline_col),
         );
+
         let inner = body.shrink(2.0 * scale);
-        if bat.has_battery && bat.level >= 0.0 {
-            let frac = bat.level.clamp(0.0, 1.0);
-            let fill_w = (inner.width() * frac).max(1.5 * scale);
+        if frac > 0.0 {
+            let fill_color = if charging {
+                egui::Color32::from_rgb(48, 209, 88)
+            } else if frac <= 0.20 {
+                egui::Color32::from_rgb(255, 59, 48)
+            } else {
+                egui::Color32::WHITE
+            };
+            let fill_w = if frac >= 1.0 {
+                inner.width()
+            } else {
+                (inner.width() * frac).max(2.0 * scale)
+            };
             let fill_rect =
                 egui::Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
-            let fill_color = match bat.state {
-                wineglass_host::BatteryState::Charging => egui::Color32::from_rgb(48, 209, 88),
-                _ if frac <= 0.20 => egui::Color32::from_rgb(255, 69, 58),
-                _ => egui::Color32::WHITE,
-            };
-            painter.rect_filled(fill_rect, egui::Rounding::same(1.2 * scale), fill_color);
-            if let Some(pct) = bat.percent() {
-                let pct_text = match bat.state {
-                    wineglass_host::BatteryState::Charging => format!("⚡ {pct}%"),
-                    _ => format!("{pct}%"),
-                };
-                painter.text(
-                    egui::pos2(bx - 6.0 * scale, rect.min.y + 18.0 * scale),
-                    egui::Align2::RIGHT_TOP,
-                    pct_text,
-                    egui::FontId::proportional(12.0 * scale),
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 215),
-                );
-            }
-        } else {
-            // Desktop / no battery: show plugged-in style with no fake percentage.
-            painter.rect_filled(
-                inner,
-                egui::Rounding::same(1.2 * scale),
-                egui::Color32::from_rgba_unmultiplied(150, 210, 255, 210),
-            );
-            painter.text(
-                egui::pos2(bx - 6.0 * scale, rect.min.y + 18.0 * scale),
-                egui::Align2::RIGHT_TOP,
-                "AC",
-                egui::FontId::proportional(12.0 * scale),
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
-            );
+            painter.rect_filled(fill_rect, egui::Rounding::same(2.0 * scale), fill_color);
         }
+        // cap
         let cap = egui::Rect::from_min_size(
-            egui::pos2(body.max.x + 1.5 * scale, by + 3.2 * scale),
-            egui::vec2(1.8 * scale, 4.6 * scale),
+            egui::pos2(body_right + 1.3 * scale, cy - cap_h * 0.5),
+            egui::vec2(cap_w, cap_h),
         );
-        painter.rect_filled(cap, egui::Rounding::same(0.9 * scale), stroke_col);
+        painter.rect_filled(cap, egui::Rounding::same(0.9 * scale), outline_col);
+
+        // Charging bolt immediately left of the battery.
+        let mut group_left = body_x;
+        if charging {
+            let bolt_w = 8.0 * scale;
+            let bolt_cx = body_x - 5.0 * scale - bolt_w * 0.5;
+            Self::draw_bolt(
+                painter,
+                bolt_cx,
+                cy,
+                scale,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+            );
+            group_left = bolt_cx - bolt_w * 0.5;
+        }
+
+        // Connectivity glyph, tightly grouped left of bolt/battery.
+        let icon_w = 17.0 * scale;
+        let icon_cx = group_left - 6.0 * scale - icon_w * 0.5;
+        self.draw_link_icon(painter, icon_cx, cy, scale);
     }
 
     fn boot_screen(&self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
@@ -1026,11 +1106,38 @@ fn char_to_calc_key(ch: char) -> Option<CalcKey> {
 
 /// Render a single frame of the phone shell headlessly via Vulkan to RGBA bytes
 /// (`width * height * 4`). Used by offscreen preview verification tests/tools.
+/// Test/preview override for the status-bar host state (link + battery),
+/// so every icon state can be rendered and screenshot-verified.
+pub struct MockHostStatus {
+    pub link: Option<wineglass_host::LinkInfo>,
+    pub battery: wineglass_host::BatteryInfo,
+}
+
 pub fn render_offscreen_rgba(
     config: ShellConfig,
     width: u32,
     height: u32,
     skip_boot: bool,
+) -> Result<Vec<u8>, ShellError> {
+    render_offscreen_rgba_inner(config, width, height, skip_boot, None)
+}
+
+pub fn render_offscreen_rgba_with_mock_status(
+    config: ShellConfig,
+    width: u32,
+    height: u32,
+    skip_boot: bool,
+    mock: MockHostStatus,
+) -> Result<Vec<u8>, ShellError> {
+    render_offscreen_rgba_inner(config, width, height, skip_boot, Some(mock))
+}
+
+fn render_offscreen_rgba_inner(
+    config: ShellConfig,
+    width: u32,
+    height: u32,
+    skip_boot: bool,
+    mock: Option<MockHostStatus>,
 ) -> Result<Vec<u8>, ShellError> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
@@ -1071,6 +1178,10 @@ pub fn render_offscreen_rgba(
 
     let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
     let mut app = ShellApp::new(config);
+    if let Some(m) = mock {
+        app.cached_link = m.link;
+        app.cached_battery = m.battery;
+    }
     app.skip_boot = skip_boot;
     app.fps_ema = 60.0;
 
