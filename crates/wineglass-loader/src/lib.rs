@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use wineglass_macho::{ImportKind, MachO};
 use wineglass_runtime::{
-    CpuState, GuestMemory, Machine, ResolvedImport, StubRegistry, EXIT_SENTINEL,
+    CpuState, GuestMemory, Machine, ResolvedImport, StubRegistry, EXIT_SENTINEL, HEAP_BASE,
+    HEAP_SIZE,
 };
 
 pub const STUB_REGION_BASE: u64 = 0x7F00_0000;
@@ -163,6 +164,7 @@ pub fn load(macho: &MachO, file_bytes: &[u8], stubs: StubRegistry) -> Result<Mac
     memory.map_region(STUB_REGION_BASE, stub_region_size);
     memory.map_region(STACK_TOP - STACK_SIZE, STACK_SIZE);
     memory.map_region(EXIT_SENTINEL & !0xFFF, 0x1000);
+    memory.map_region(HEAP_BASE, HEAP_SIZE);
 
     // Map segments (skip __PAGEZERO reservation).
     for seg in &macho.segments {

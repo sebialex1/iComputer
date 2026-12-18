@@ -219,6 +219,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    machine.trace = std::env::var_os("WINEGLASS_TRACE").is_some();
     let outcome = machine.run(10_000_000);
     let title = path
         .file_name()

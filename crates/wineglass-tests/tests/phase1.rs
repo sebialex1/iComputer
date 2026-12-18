@@ -55,7 +55,7 @@ fn unknown_import_fails_with_name_and_callsite() {
     let mut mem = GuestMemory::new();
     mem.map_region(0x1000, 0x1000);
     let mut reg = StubRegistry::with_builtins();
-    let result = reg.dispatch("_no_such_symbol_xyz", [0; 8], 0x5000, 0x5000, &mut mem);
+    let result = reg.dispatch("_no_such_symbol_xyz", [0; 8], 0x5000, 0x5000, 0, &mut mem);
     assert!(
         result.is_none(),
         "unknown import must not dispatch silently"
@@ -82,6 +82,23 @@ fn unknown_import_fails_with_name_and_callsite() {
         msg.contains("0x"),
         "error should include a call site: {msg}"
     );
+}
+
+#[test]
+fn cfixture_executes_with_heap_and_printf() {
+    let data = load_fixture("cfixture.macho");
+    let macho = parse(&data).expect("cfixture parses");
+    let state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    let mut stubs = StubRegistry::with_builtins();
+    wineglass_frameworks::install_framework_stubs(&mut stubs, state);
+    let mut machine = load(&macho, &data, stubs).expect("cfixture loads");
+    let out = machine.run(1_000_000).expect("cfixture runs");
+    assert_eq!(out.exit_code, 7);
+    assert_eq!(
+        out.stdout,
+        "hello fixture world\nsum=42 product=49 quotient=21 len=19\ncalc ok\n"
+    );
+    assert!(out.missing_imports.is_empty(), "{:?}", out.missing_imports);
 }
 
 #[test]

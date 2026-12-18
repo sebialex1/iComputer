@@ -8,6 +8,8 @@ pub struct StubArgs {
     /// Return address (x30) at stub entry — the call site.
     pub call_site: u64,
     pub guest_pc: u64,
+    /// Guest stack pointer at stub entry (Darwin variadic args live here).
+    pub sp: u64,
 }
 
 /// Outcome a stub handler may request.
@@ -111,6 +113,7 @@ impl StubRegistry {
         args: [u64; 8],
         call_site: u64,
         guest_pc: u64,
+        sp: u64,
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
         self.log.push(StubCall {
@@ -124,6 +127,7 @@ impl StubRegistry {
             args,
             call_site,
             guest_pc,
+            sp,
         };
         let outcome = handler.borrow_mut()(&stub_args, memory, &mut self.stdout);
         Some(outcome)
@@ -193,51 +197,12 @@ impl StubRegistry {
             "printf",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, out: &mut Vec<u8>| {
                 let fmt = mem.read_cstring(a.args[0], 8192).unwrap_or_default();
-                let mut text = String::new();
-                let mut argi = 1usize;
-                let mut chars = fmt.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c != '%' {
-                        text.push(c);
-                        continue;
-                    }
-                    // skip simple length modifiers (l, ll, h, z)
-                    let mut spec = String::new();
-                    while let Some(&n) = chars.peek() {
-                        if "lhjz".contains(n) {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    match chars.next() {
-                        Some('s') => {
-                            let p = a.args.get(argi).copied().unwrap_or(0);
-                            text.push_str(&mem.read_cstring(p, 8192).unwrap_or_default());
-                        }
-                        Some('d') | Some('i') => {
-                            text.push_str(&format!(
-                                "{}",
-                                a.args.get(argi).copied().unwrap_or(0) as i64
-                            ));
-                        }
-                        Some('u') => {
-                            text.push_str(&format!("{}", a.args.get(argi).copied().unwrap_or(0)));
-                        }
-                        Some('c') => {
-                            let v = a.args.get(argi).copied().unwrap_or(0) as u8;
-                            text.push(v as char);
-                        }
-                        Some('%') => text.push('%'),
-                        Some(other) => {
-                            spec.push(other);
-                            text.push('%');
-                            text.push_str(&spec);
-                        }
-                        None => text.push('%'),
-                    }
-                    argi += 1;
-                }
+                let mut idx = 0usize; // variadic index: 0 -> first vararg
+                let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
+                    let v = stack_variadic_arg(a, m, idx);
+                    idx += 1;
+                    v
+                });
                 out.extend_from_slice(text.as_bytes());
                 eprintln!(
                     "[wineglass:stub] printf({text:?}) call_site=0x{:x}",
@@ -246,7 +211,466 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
+        self.register(
+            "snprintf",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
+                let (dst, cap, fmt_ptr) = (a.args[0], a.args[1] as usize, a.args[2]);
+                let fmt = mem.read_cstring(fmt_ptr, 8192).unwrap_or_default();
+                let mut idx = 0usize;
+                let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
+                    let v = stack_variadic_arg(a, m, idx);
+                    idx += 1;
+                    v
+                });
+                if cap > 0 && dst != 0 {
+                    let n = text.len().min(cap - 1);
+                    let _ = mem.write_bytes(dst, &text.as_bytes()[..n]);
+                    let _ = mem.write_bytes(dst + n as u64, &[0]);
+                }
+                eprintln!(
+                    "[wineglass:stub] snprintf -> {text:?} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(text.len() as u64)
+            }),
+        );
+        // ---- string / memory stubs (phase 2) ----
+        self.register(
+            "strlen",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                StubOutcome::Return(guest_strlen(mem, a.args[0]).unwrap_or(0))
+            }),
+        );
+        self.register(
+            "strcmp",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                StubOutcome::Return(guest_strcmp(mem, a.args[0], a.args[1]) as u64)
+            }),
+        );
+        self.register(
+            "strncmp",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                StubOutcome::Return(guest_strncmp(mem, a.args[0], a.args[1], a.args[2]) as u64)
+            }),
+        );
+        self.register(
+            "strcpy",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let dst = a.args[0];
+                let mut cur = a.args[1];
+                loop {
+                    let b = mem.read_bytes(cur, 1).unwrap_or_else(|_| vec![0]);
+                    let _ = mem.write_bytes(dst + (cur - a.args[1]), &b);
+                    if b[0] == 0 {
+                        break;
+                    }
+                    cur += 1;
+                }
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "strncpy",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (dst, src, n) = (a.args[0], a.args[1], a.args[2]);
+                for i in 0..n {
+                    let b = mem.read_bytes(src + i, 1).map(|v| v[0]).unwrap_or(0);
+                    let _ = mem.write_bytes(dst + i, &[b]);
+                    if b == 0 {
+                        // pad remainder with zeros
+                        if i + 1 < n {
+                            let pad = vec![0u8; (n - i - 1) as usize];
+                            let _ = mem.write_bytes(dst + i + 1, &pad);
+                        }
+                        break;
+                    }
+                }
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "strcat",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let dst = a.args[0];
+                let dlen = guest_strlen(mem, dst).unwrap_or(0);
+                let mut cur = a.args[1];
+                loop {
+                    let b = mem.read_bytes(cur, 1).unwrap_or_else(|_| vec![0]);
+                    let _ = mem.write_bytes(dst + dlen + (cur - a.args[1]), &b);
+                    if b[0] == 0 {
+                        break;
+                    }
+                    cur += 1;
+                }
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "memcpy",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
+                let data = mem.read_bytes(src, n).unwrap_or_default();
+                let _ = mem.write_bytes(dst, &data);
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "memmove",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
+                let data = mem.read_bytes(src, n).unwrap_or_default();
+                let _ = mem.write_bytes(dst, &data);
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "memset",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (dst, c, n) = (a.args[0], a.args[1] as u8, a.args[2] as usize);
+                let _ = mem.write_bytes(dst, &vec![c; n]);
+                StubOutcome::Return(dst)
+            }),
+        );
+        self.register(
+            "memcmp",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (p, q, n) = (a.args[0], a.args[1], a.args[2] as usize);
+                let x = mem.read_bytes(p, n).unwrap_or_default();
+                let y = mem.read_bytes(q, n).unwrap_or_default();
+                let mut r: i64 = 0;
+                for i in 0..n.min(x.len()).min(y.len()) {
+                    if x[i] != y[i] {
+                        r = x[i] as i64 - y[i] as i64;
+                        break;
+                    }
+                }
+                StubOutcome::Return(r as u64)
+            }),
+        );
+        self.register(
+            "memchr",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (ptr, c, n) = (a.args[0], a.args[1] as u8, a.args[2] as usize);
+                let data = mem.read_bytes(ptr, n).unwrap_or_default();
+                match data.iter().position(|b| *b == c) {
+                    Some(i) => StubOutcome::Return(ptr + i as u64),
+                    None => StubOutcome::Return(0),
+                }
+            }),
+        );
+        // ---- heap stubs (shared bump + free-list allocator) ----
+        let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
+        {
+            let h = heap.clone();
+            self.register(
+                "malloc",
+                stub_handler(move |a: &StubArgs, _m, _o| {
+                    let mut g = h.lock().unwrap();
+                    let p = g.alloc(a.args[0]);
+                    eprintln!(
+                        "[wineglass:stub] malloc({}) -> 0x{p:x} call_site=0x{:x}",
+                        a.args[0], a.call_site
+                    );
+                    StubOutcome::Return(p)
+                }),
+            );
+        }
+        {
+            let h = heap.clone();
+            self.register(
+                "calloc",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let total = a.args[0].saturating_mul(a.args[1]);
+                    let mut g = h.lock().unwrap();
+                    let p = g.alloc(total);
+                    drop(g);
+                    if p != 0 {
+                        let _ = mem.write_bytes(p, &vec![0u8; total as usize]);
+                    }
+                    eprintln!(
+                        "[wineglass:stub] calloc({}, {}) -> 0x{p:x} call_site=0x{:x}",
+                        a.args[0], a.args[1], a.call_site
+                    );
+                    StubOutcome::Return(p)
+                }),
+            );
+        }
+        {
+            let h = heap.clone();
+            self.register("realloc", stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (ptr, new_size) = (a.args[0], a.args[1]);
+                let old_size = {
+                    let g = h.lock().unwrap();
+                    g.live.get(&ptr).copied().unwrap_or(0)
+                };
+                if ptr == 0 {
+                    let mut g = h.lock().unwrap();
+                    return StubOutcome::Return(g.alloc(new_size));
+                }
+                if new_size == 0 {
+                    let mut g = h.lock().unwrap();
+                    g.free(ptr);
+                    return StubOutcome::Return(0);
+                }
+                let new_ptr = {
+                    let mut g = h.lock().unwrap();
+                    g.alloc(new_size)
+                };
+                if new_ptr != 0 && old_size > 0 {
+                    let n = old_size.min(new_size) as usize;
+                    if let Ok(data) = mem.read_bytes(ptr, n) {
+                        let _ = mem.write_bytes(new_ptr, &data);
+                    }
+                }
+                let mut g = h.lock().unwrap();
+                g.free(ptr);
+                eprintln!("[wineglass:stub] realloc(0x{ptr:x}, {new_size}) -> 0x{new_ptr:x} call_site=0x{:x}", a.call_site);
+                StubOutcome::Return(new_ptr)
+            }));
+        }
+        {
+            let h = heap.clone();
+            self.register(
+                "free",
+                stub_handler(move |a: &StubArgs, _m, _o| {
+                    if a.args[0] != 0 {
+                        let mut g = h.lock().unwrap();
+                        g.free(a.args[0]);
+                    }
+                    StubOutcome::Return(0)
+                }),
+            );
+        }
+        self.register(
+            "abort",
+            stub_handler(|a: &StubArgs, _, _| {
+                eprintln!("[wineglass:stub] abort() call_site=0x{:x}", a.call_site);
+                StubOutcome::Exit(134)
+            }),
+        );
+        self.register("getenv", stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+            let name = mem.read_cstring(a.args[0], 256).unwrap_or_default();
+            eprintln!("[wineglass:stub] getenv({name:?}) -> NULL (phase 2: no guest env mediation yet) call_site=0x{:x}", a.call_site);
+            StubOutcome::Return(0)
+        }));
+        self.register(
+            "time",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                const FIXED: u64 = 1_700_000_000;
+                if a.args[0] != 0 {
+                    let _ = mem.write_u64(a.args[0], FIXED);
+                }
+                StubOutcome::Return(FIXED)
+            }),
+        );
+        self.register("clock", stub_handler(|_, _, _| StubOutcome::Return(0)));
     }
+}
+
+/// Guest heap region (mapped by the loader; handlers only hand out pointers).
+pub const HEAP_BASE: u64 = 0x3000_0000;
+pub const HEAP_SIZE: u64 = 0x100_0000; // 16 MiB
+
+pub struct HeapState {
+    bump: u64,
+    freed: Vec<(u64, u64)>,
+    live: std::collections::HashMap<u64, u64>,
+}
+impl HeapState {
+    pub fn new() -> Self {
+        Self {
+            bump: HEAP_BASE,
+            freed: Vec::new(),
+            live: std::collections::HashMap::new(),
+        }
+    }
+    fn round16(n: u64) -> u64 {
+        ((n.max(1)) + 15) & !15u64
+    }
+    pub fn alloc(&mut self, size: u64) -> u64 {
+        let want = Self::round16(size);
+        if let Some(pos) = self.freed.iter().position(|(_, sz)| *sz >= want) {
+            let (ptr, sz) = self.freed.remove(pos);
+            if sz > want + 16 {
+                self.freed.push((ptr + want, sz - want));
+            }
+            self.live.insert(ptr, size);
+            return ptr;
+        }
+        let ptr = self.bump;
+        if ptr
+            .checked_add(want)
+            .map_or(true, |end| end > HEAP_BASE + HEAP_SIZE)
+        {
+            return 0;
+        }
+        self.bump += want;
+        self.live.insert(ptr, size);
+        ptr
+    }
+    pub fn free(&mut self, ptr: u64) {
+        if let Some(sz) = self.live.remove(&ptr) {
+            self.freed.push((ptr, Self::round16(sz)));
+        }
+    }
+}
+impl Default for HeapState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn guest_strlen(mem: &GuestMemory, ptr: u64) -> Option<u64> {
+    let mut n: u64 = 0;
+    loop {
+        if n > 1_000_000 {
+            return None;
+        }
+        let b = mem.read_bytes(ptr + n, 1).ok()?[0];
+        if b == 0 {
+            return Some(n);
+        }
+        n += 1;
+    }
+}
+fn guest_strcmp(mem: &GuestMemory, mut p: u64, mut q: u64) -> i64 {
+    loop {
+        let a = mem.read_bytes(p, 1).map(|v| v[0]).unwrap_or(0);
+        let b = mem.read_bytes(q, 1).map(|v| v[0]).unwrap_or(0);
+        if a != b {
+            return a as i64 - b as i64;
+        }
+        if a == 0 {
+            return 0;
+        }
+        p += 1;
+        q += 1;
+    }
+}
+fn guest_strncmp(mem: &GuestMemory, mut p: u64, mut q: u64, n: u64) -> i64 {
+    for _ in 0..n {
+        let a = mem.read_bytes(p, 1).map(|v| v[0]).unwrap_or(0);
+        let b = mem.read_bytes(q, 1).map(|v| v[0]).unwrap_or(0);
+        if a != b {
+            return a as i64 - b as i64;
+        }
+        if a == 0 {
+            return 0;
+        }
+        p += 1;
+        q += 1;
+    }
+    0
+}
+
+/// Darwin AArch64 variadic argument: slots on the guest stack at [sp + idx*8].
+/// Falls back to the register file for synthetic (non-guest) callers.
+fn stack_variadic_arg(a: &StubArgs, mem: &GuestMemory, idx: usize) -> u64 {
+    if a.sp != 0 {
+        if let Ok(v) = mem.read_u64(a.sp.wrapping_add((idx as u64) * 8)) {
+            return v;
+        }
+    }
+    a.args.get(idx + 1).copied().unwrap_or(0)
+}
+
+/// Minimal C-format expansion shared by printf/snprintf.
+/// `next_arg` yields successive variadic argument values (raw 64-bit slots).
+fn format_guest(
+    fmt: &str,
+    mem: &GuestMemory,
+    next_arg: &mut dyn FnMut(&GuestMemory) -> u64,
+) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        // flags
+        while matches!(chars.peek(), Some('-' | '+' | ' ' | '#' | '0')) {
+            chars.next();
+        }
+        // width (digits or *)
+        if chars.peek() == Some(&'*') {
+            chars.next();
+            let _ = next_arg(mem);
+        } else {
+            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                chars.next();
+            }
+        }
+        // precision
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            let mut p = String::new();
+            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                p.push(chars.next().unwrap());
+            }
+            precision = p.parse().ok();
+        }
+        // length modifiers
+        let mut long: u32 = 0;
+        loop {
+            match chars.peek() {
+                Some('l') => {
+                    chars.next();
+                    long += 1;
+                }
+                Some('h') | Some('z') | Some('j') | Some('t') | Some('q') => {
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        let raw = next_arg(mem);
+        match spec {
+            '%' => out.push('%'),
+            's' => out.push_str(&mem.read_cstring(raw, 8192).unwrap_or_default()),
+            'c' => out.push((raw as u8) as char),
+            'd' | 'i' => {
+                let v: i64 = if long > 0 {
+                    raw as i64
+                } else {
+                    (raw as u32 as i32) as i64
+                };
+                out.push_str(&format!("{v}"));
+            }
+            'u' => {
+                let v: u64 = if long > 0 { raw } else { (raw as u32) as u64 };
+                out.push_str(&format!("{v}"));
+            }
+            'x' => out.push_str(&format!(
+                "{:x}",
+                if long > 0 { raw } else { (raw as u32) as u64 }
+            )),
+            'X' => out.push_str(&format!(
+                "{:X}",
+                if long > 0 { raw } else { (raw as u32) as u64 }
+            )),
+            'p' => out.push_str(&format!("0x{raw:x}")),
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let d = f64::from_bits(raw);
+                let p = precision.unwrap_or(6);
+                match spec {
+                    'e' | 'E' => out.push_str(&format!("{d:.p$e}")),
+                    'g' | 'G' => out.push_str(&format!("{d}")),
+                    _ => out.push_str(&format!("{d:.p$}")),
+                }
+            }
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -266,6 +690,7 @@ mod tests {
                 [1, 0x1000, 15, 0, 0, 0, 0, 0],
                 0x4000,
                 0x4000,
+                0,
                 &mut mem,
             )
             .unwrap();
@@ -284,11 +709,63 @@ mod tests {
     }
 
     #[test]
+    fn string_and_heap_stubs() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.map_region(crate::stubs::HEAP_BASE, crate::stubs::HEAP_SIZE);
+        mem.write_bytes(0x1000, b"hello\0").unwrap();
+        let out = reg
+            .dispatch("strlen", [0x1000, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            .unwrap();
+        assert_eq!(out, StubOutcome::Return(5));
+        // malloc -> memcpy -> strcmp roundtrip through the guest heap
+        let p = reg
+            .dispatch("malloc", [32, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            .unwrap();
+        let StubOutcome::Return(ptr) = p else {
+            panic!("malloc")
+        };
+        assert!(ptr >= crate::stubs::HEAP_BASE);
+        reg.dispatch("memcpy", [ptr, 0x1000, 6, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            .unwrap();
+        let cmp = reg
+            .dispatch("strcmp", [ptr, 0x1000, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            .unwrap();
+        assert_eq!(cmp, StubOutcome::Return(0));
+        reg.dispatch("free", [ptr, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            .unwrap();
+    }
+
+    #[test]
+    fn printf_reads_darwin_stack_variadics() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.map_region(0x8000, 0x1000); // fake stack at 0x8000
+        mem.write_bytes(0x1000, b"n=%d s=%s\n\0").unwrap();
+        mem.write_bytes(0x1100, b"stack\0").unwrap();
+        // x0 = fmt, variadics on stack: [sp]=42, [sp+8]="stack"
+        mem.write_u64(0x8000, 42).unwrap();
+        mem.write_u64(0x8008, 0x1100).unwrap();
+        reg.dispatch(
+            "printf",
+            [0x1000, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0x8000,
+            &mut mem,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&reg.stdout), "n=42 s=stack\n");
+    }
+
+    #[test]
     fn exit_stub_requests_exit() {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
         let out = reg
-            .dispatch("exit", [7, 0, 0, 0, 0, 0, 0, 0], 0, 0, &mut mem)
+            .dispatch("exit", [7, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
             .unwrap();
         assert_eq!(out, StubOutcome::Exit(7));
     }

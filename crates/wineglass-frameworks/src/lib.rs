@@ -155,32 +155,37 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
-    // ---- malloc/free (host-backed bump allocator in guest space is phase 2;
-    //      phase 1 returns a deterministic fake heap pointer domain) -------
-    {
-        let st = state.clone();
-        registry.register(
-            "malloc",
-            stub_handler(move |a, _mem, _out| {
-                let mut g = st.lock().unwrap();
-                let size = a.args[0];
-                // Fake heap domain 0x3000_0000+, bump by rounded size via selector counter reuse is avoided:
-                // use object id counter as allocator cursor.
-                let p = g.objc.alloc_object("NSObject").wrapping_add(0x3000_0000);
-                eprintln!(
-                    "[wineglass:framework] malloc({size}) -> 0x{p:x} (stub allocator, phase 1)"
-                );
-                StubOutcome::Return(p)
-            }),
-        );
-    }
+    // ---- stack canary symbols (clang -fstack-protector) ----
+    // Guest code loads ___stack_chk_guard (a data pointer) and compares
+    // *guard against a saved copy. The loader points the GOT slot at a stub
+    // address in a zero page, so the canary reads as 0 consistently; these
+    // handlers exist so dispatching the fail path (or naming the guard)
+    // is recorded instead of reported as a missing import.
     registry.register(
-        "free",
+        "___stack_chk_guard",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
+    registry.register(
+        "__stack_chk_guard",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
+    registry.register(
+        "___stack_chk_fail",
         stub_handler(|a, _m, _o| {
-            eprintln!("[wineglass:framework] free(0x{:x}) (stub)", a.args[0]);
-            StubOutcome::Return(0)
+            eprintln!("[wineglass:framework] __stack_chk_fail reached call_site=0x{:x} (guest stack canary mismatch)", a.call_site);
+            StubOutcome::Exit(134)
         }),
     );
+    registry.register(
+        "__stack_chk_fail",
+        stub_handler(|a, _m, _o| {
+            eprintln!("[wineglass:framework] __stack_chk_fail reached call_site=0x{:x} (guest stack canary mismatch)", a.call_site);
+            StubOutcome::Exit(134)
+        }),
+    );
+    // malloc/free/calloc/realloc are provided by wineglass-runtime's guest
+    // heap stubs (phase 2). They were removed from here so there is exactly
+    // one allocator.
 
     // Convenience aliases are resolved by the registry's underscore handling,
     // so "_NSLog", "_objc_msgSend", "_UIApplicationMain" etc. all dispatch here.
@@ -200,7 +205,7 @@ mod tests {
         mem.map_region(0x1000, 0x1000);
         mem.write_bytes(0x1000, b"hello log\0").unwrap();
         let out = reg
-            .dispatch("_NSLog", [0x1000, 0, 0, 0, 0, 0, 0, 0], 0, 0, &mut mem)
+            .dispatch("_NSLog", [0x1000, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
             .unwrap();
         assert_eq!(out, StubOutcome::Return(0));
         let g = state.lock().unwrap();
@@ -219,6 +224,7 @@ mod tests {
             .dispatch(
                 "objc_getClass",
                 [0x1000, 0, 0, 0, 0, 0, 0, 0],
+                0,
                 0,
                 0,
                 &mut mem,
