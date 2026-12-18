@@ -29,7 +29,7 @@ impl LocalTimeInfo {
     /// Format suitable for the iOS-style status bar (e.g. "01:08" or "1:08").
     pub fn format_status_bar(&self) -> String {
         if self.prefer_24h {
-            format!("{}:{:02}", self.hour, self.minute)
+            format!("{:02}:{:02}", self.hour, self.minute)
         } else {
             let h12 = match self.hour % 12 {
                 0 => 12,
@@ -232,7 +232,7 @@ mod tests {
             tz_name: "EET".into(),
             prefer_24h: true,
         };
-        assert_eq!(lt.format_status_bar(), "0:05");
+        assert_eq!(lt.format_status_bar(), "00:05");
         lt.prefer_24h = false;
         assert_eq!(lt.format_status_bar(), "12:05");
         lt.hour = 15;

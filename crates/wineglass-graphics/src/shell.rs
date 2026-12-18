@@ -400,9 +400,9 @@ impl ShellApp {
         col: egui::Color32,
         slash: bool,
     ) {
-        let dot = egui::pos2(cx, cy + 4.2 * scale);
-        let stroke = egui::Stroke::new(1.7 * scale, col);
-        for radius in [4.3_f32, 7.6, 10.9] {
+        let dot = egui::pos2(cx, cy + 5.0 * scale);
+        let stroke = egui::Stroke::new(2.2 * scale, col);
+        for radius in [4.8_f32, 8.6, 12.4] {
             let mut pts = Vec::new();
             for i in 0..=16 {
                 let deg = -138.0 + (i as f32) * (96.0 / 16.0);
@@ -414,7 +414,7 @@ impl ShellApp {
             }
             painter.add(egui::epaint::PathShape::line(pts, stroke));
         }
-        painter.circle_filled(dot, 1.6 * scale, col);
+        painter.circle_filled(dot, 2.0 * scale, col);
         if slash {
             let slash_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 170);
             painter.line_segment(
@@ -449,8 +449,8 @@ impl ShellApp {
 
     /// Small lightning bolt polygon centered at (cx, cy).
     fn draw_bolt(painter: &egui::Painter, cx: f32, cy: f32, scale: f32, col: egui::Color32) {
-        let w = 5.5 * scale;
-        let h = 8.5 * scale;
+        let w = 6.0 * scale;
+        let h = 9.5 * scale;
         let rel = [
             (0.55, 0.0),
             (0.18, 0.52),
@@ -472,19 +472,18 @@ impl ShellApp {
     }
 
     fn draw_status_bar(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
-        let cy = rect.min.y + 24.0 * scale;
+        let cy = rect.min.y + 27.0 * scale;
         // Time, left aligned, vertically centered in the bar.
         painter.text(
             egui::pos2(rect.min.x + 26.0 * scale, cy),
             egui::Align2::LEFT_CENTER,
             &self.cached_time_str,
-            egui::FontId::proportional(15.5 * scale),
+            egui::FontId::proportional(16.5 * scale),
             egui::Color32::WHITE,
         );
 
         let bat = self.cached_battery;
-        let charging =
-            bat.has_battery && bat.state == wineglass_host::BatteryState::Charging;
+        let charging = bat.has_battery && bat.state == wineglass_host::BatteryState::Charging;
         let frac = if bat.has_battery && bat.level >= 0.0 {
             bat.level.clamp(0.0, 1.0)
         } else {
@@ -492,25 +491,25 @@ impl ShellApp {
         };
 
         // Right group, anchored at the right edge: [link] [bolt] [battery+cap]
-        let right_edge = rect.max.x - 20.0 * scale;
-        let cap_w = 1.8 * scale;
-        let cap_h = 5.0 * scale;
-        let body_w = 27.0 * scale;
-        let body_h = 13.0 * scale;
+        let right_edge = rect.max.x - 14.0 * scale;
+        let cap_w = 1.6 * scale;
+        let cap_h = 4.4 * scale;
+        let body_w = 29.0 * scale;
+        let body_h = 13.5 * scale;
         let body_right = right_edge - cap_w - 1.3 * scale;
         let body_x = body_right - body_w;
         let body = egui::Rect::from_min_size(
             egui::pos2(body_x, cy - body_h * 0.5),
             egui::vec2(body_w, body_h),
         );
-        let outline_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 165);
+        let outline_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110);
         painter.rect_stroke(
             body,
-            egui::Rounding::same(3.5 * scale),
+            egui::Rounding::same(4.0 * scale),
             egui::Stroke::new(1.0 * scale, outline_col),
         );
 
-        let inner = body.shrink(2.0 * scale);
+        let inner = body.shrink(1.3 * scale);
         if frac > 0.0 {
             let fill_color = if charging {
                 egui::Color32::from_rgb(48, 209, 88)
@@ -526,39 +525,36 @@ impl ShellApp {
             };
             let fill_rect =
                 egui::Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
-            painter.rect_filled(fill_rect, egui::Rounding::same(2.0 * scale), fill_color);
+            painter.rect_filled(fill_rect, egui::Rounding::same(2.8 * scale), fill_color);
         }
         // cap
         let cap = egui::Rect::from_min_size(
             egui::pos2(body_right + 1.3 * scale, cy - cap_h * 0.5),
             egui::vec2(cap_w, cap_h),
         );
-        painter.rect_filled(cap, egui::Rounding::same(0.9 * scale), outline_col);
+        painter.rect_filled(
+            cap,
+            egui::Rounding::same(0.8 * scale),
+            egui::Color32::from_rgba_unmultiplied(170, 170, 170, 190),
+        );
 
-        // Charging bolt inside the battery at its right end (iOS style),
-        // dark on the fill; if the fill does not reach it (very low
-        // charge), fall back to a white bolt just left of the battery.
+        // Charging bolt inside the battery at its right end (iOS style):
+        // dark when it sits on the filled portion, white when the fill
+        // has not reached it yet — always inside the battery outline.
         if charging {
-            let bolt_w = 5.5 * scale;
             let bolt_cx = inner.max.x - 5.0 * scale;
             let fill_right = inner.min.x + inner.width() * frac;
-            let (bx_cx, col) = if fill_right >= bolt_cx + bolt_w * 0.5 {
-                (
-                    bolt_cx,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190),
-                )
+            let col = if fill_right >= bolt_cx {
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 220)
             } else {
-                (
-                    body_x - 5.0 * scale - bolt_w * 0.5,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
-                )
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240)
             };
-            Self::draw_bolt(painter, bx_cx, cy, scale, col);
+            Self::draw_bolt(painter, bolt_cx, cy, scale, col);
         }
 
         // Connectivity glyph (Wi-Fi only), tightly grouped left of battery.
-        let icon_w = 17.0 * scale;
-        let icon_cx = body_x - 6.0 * scale - icon_w * 0.5;
+        let icon_w = 19.0 * scale;
+        let icon_cx = body_x - 5.0 * scale - icon_w * 0.5;
         self.draw_link_icon(painter, icon_cx, cy, scale);
     }
 
