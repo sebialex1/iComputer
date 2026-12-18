@@ -400,6 +400,111 @@ impl StubRegistry {
                 StubOutcome::ReturnFloat(v.to_bits())
             }),
         );
+        // ---- Darwin os_log / stdio / dlopen / dyld stubs (hit by Xcode Debug launcher) ----
+        self.register(
+            "os_log_create",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let subsys = mem.read_cstring(a.args[0], 128).unwrap_or_default();
+                let cat = mem.read_cstring(a.args[1], 128).unwrap_or_default();
+                eprintln!("[wineglass:os_log] os_log_create({subsys:?}, {cat:?})");
+                StubOutcome::Return(1)
+            }),
+        );
+        self.register(
+            "os_log_type_enabled",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "_os_log_impl",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "_os_log_error_impl",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "strchr",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let needle = a.args[1] as u8;
+                let mut cur = a.args[0];
+                for _ in 0..4096 {
+                    let Ok(b) = mem.read_bytes(cur, 1) else {
+                        break;
+                    };
+                    if b[0] == needle {
+                        return StubOutcome::Return(cur);
+                    }
+                    if b[0] == 0 {
+                        break;
+                    }
+                    cur += 1;
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "fwrite",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, out: &mut Vec<u8>| {
+                let (ptr, size, nmemb) = (a.args[0], a.args[1] as usize, a.args[2] as usize);
+                let total = size.saturating_mul(nmemb).min(8192);
+                if let Ok(bytes) = mem.read_bytes(ptr, total) {
+                    out.extend_from_slice(&bytes);
+                }
+                StubOutcome::Return(nmemb as u64)
+            }),
+        );
+        self.register(
+            "freopen",
+            stub_handler(|a: &StubArgs, _m, _o| StubOutcome::Return(a.args[2])),
+        );
+        self.register(
+            "__stderrp",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "localtime",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "_dyld_image_count",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(1)),
+        );
+        self.register(
+            "_dyld_get_image_header",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0x1_0000_0000)),
+        );
+        self.register(
+            "_dyld_get_image_name",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "_dyld_get_dlopen_image_header",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "getsectiondata",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
+        self.register(
+            "dlopen",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let path = mem.read_cstring(a.args[0], 512).unwrap_or_default();
+                eprintln!("[wineglass:dlopen] dlopen({path:?}) -> not yet loaded (dynamic dylib chaining pending)");
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "dlsym",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let sym = mem.read_cstring(a.args[1], 256).unwrap_or_default();
+                eprintln!("[wineglass:dlsym] dlsym({sym:?}) -> NULL");
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "dlerror",
+            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
+        );
         // ---- heap stubs (shared bump + free-list allocator) ----
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
         {

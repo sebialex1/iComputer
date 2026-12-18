@@ -3,92 +3,73 @@
 - **Upstream:** [`everettjf/copyapp`](https://github.com/everettjf/copyapp)
 - **Pinned commit:** `a889d3773b7e9b6e0196376e0cc0e871136f5646` (Apache-2.0)
 - **Target path:** `examples/rebuild/StandardCalculator/` (`CopyAppStandardCalculator`)
-- **Build target:** unsigned `iphoneos` `arm64`, deployment target iOS 17.0, Swift 5.0
-- **Source files audited:** `Sources/AppDelegate.swift`, `Sources/CalculatorViewController.swift`, `project.yml`
+- **CI Build Run:** https://github.com/sebialex1/iComputer/actions/runs/50405822582
+- **Artifacts downloaded (not committed):**
+  - `CopyAppStandardCalculator-arm64-unsigned` (`CopyAppStandardCalculator` 72,688 B + `CopyAppStandardCalculator.debug.dylib` 204,728 B + `__preview.dylib` 16,456 B + `Info.plist`)
+  - `standardcalculator-inspect` (`standardcalculator-inspect.txt`)
 
-> **Honest status note:** This dev environment is Linux (CachyOS), so we cannot
-> invoke Xcode locally. `.github/workflows/build-standard-calculator.yml` builds
-> the unsigned `iphoneos` `arm64` `.app` on `macos-latest`, runs
-> `wineglass inspect` on the real Mach-O binary, and uploads both
-> `CopyAppStandardCalculator-arm64-unsigned` and `standardcalculator-inspect` as
-> CI artifacts. Once downloaded from GitHub Actions, run:
->
-> ```sh
-> cargo run -p wineglass-cli -- inspect CopyAppStandardCalculator.app/CopyAppStandardCalculator
-> ```
->
-> to populate the exact compiled symbol ordinals and chained-fixups table below.
+## 1. Real Launcher Executable (`CopyAppStandardCalculator`)
 
-## 1. Mach-O Structure (expected for `iphoneos` arm64, iOS 17.0)
+Modern Xcode Debug builds split the app into a small launcher trampoline (`CopyAppStandardCalculator`, `72,688` bytes) and the actual compiled Swift code (`CopyAppStandardCalculator.debug.dylib`, `204,728` bytes).
 
 | Field | Value |
 |---|---|
-| Slices | Thin `arm64` (`CPU_TYPE_ARM64 = 0x0100000C`, `ARCHS=arm64`) |
-| Entry point | `LC_MAIN` → Swift `@main` synthesized `main` calling `UIApplicationMain` |
-| Fixups | `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64_OFFSET` / ARM64E userland on iOS 17+); decoded by `wineglass-macho` |
-| Linked libraries (expected) | `/System/Library/Frameworks/UIKit.framework/UIKit`, `/System/Library/Frameworks/Foundation.framework/Foundation`, `/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics`, `/usr/lib/libobjc.A.dylib`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/swift/libswiftCore.dylib`, `/usr/lib/swift/libswiftFoundation.dylib`, `/usr/lib/swift/libswiftUIKit.dylib`, `/usr/lib/swift/libswiftCoreGraphics.dylib` |
-| Exact `wineglass inspect` dump | Pending download of `standardcalculator-inspect` artifact from `build-standard-calculator.yml` |
+| Architecture | Thin `arm64` (`cputype=0x0100000c`, `subtype=0x0`) |
+| Entry point | `0x100004000` |
+| Encryption | `cryptid=0` (unencrypted) |
+| Chained fixups | `true` (`LC_DYLD_CHAINED_FIXUPS` decoded cleanly by `wineglass-macho`) |
+| Linked libraries | `@rpath/CopyAppStandardCalculator.debug.dylib`, `/usr/lib/libSystem.B.dylib` |
+| Unique bound imports | `31` (all in `/usr/lib/libSystem.B.dylib`, all `stubbed`) |
 
-## 2. Chained Fixups / Binds Summary
+### Actual launch trace (`wineglass run CopyAppStandardCalculator --headless`)
 
-- `wineglass-macho` decodes `LC_DYLD_CHAINED_FIXUPS` headers, `DYLD_CHAINED_IMPORT`, `DYLD_CHAINED_IMPORT_ADDEND`, `DYLD_CHAINED_IMPORT_ADDEND64`, and pointer formats `PTR_64`, `PTR_64_OFFSET`, and ARM64E variants.
-- `wineglass-loader` applies internal rebases and writes synthetic stub addresses into every bind slot before execution.
-- Exact bind/rebase counts will be appended once the `standardcalculator-inspect` artifact is inspected.
+After adding the missing `libSystem.B.dylib` stubs (`os_log_create`, `os_log_type_enabled`, `_os_log_impl`, `_os_log_error_impl`, `strchr`, `fwrite`, `freopen`, `__stderrp`, `localtime`, `_dyld_*`, `getsectiondata`, `dlopen`, `dlsym`, `dlerror`), the launcher runs **310 real ARM64 instructions with 0 missing imports and 0 unsupported instructions**:
 
-## 3. Objective-C Classes & Selectors Referenced by Source
+```text
+[wineglass:os_log] os_log_create("com.apple.Previews.StubExecutor", "PreviewsAgentExecutorLibrary")
+[wineglass:stub] getenv("__PREVIEWS_AGENT_STUB_EXECUTOR_STDERR_REDIRECT") -> NULL
+[wineglass:dlsym] dlsym("__previews_injection_jit_link_entrypoint") -> NULL
+[wineglass:stub] getenv("__PREVIEWS_JIT_LINK") -> NULL
+[wineglass:dlopen] dlopen("@rpath/CopyAppStandardCalculator.debug.dylib") -> not yet loaded (dynamic dylib chaining pending)
+[wineglass:stub] abort() call_site=0x100005ae4
+[wineglass:runtime] exited code=134 steps=310 stubs=22 missing=[]
+```
 
-| Class | Selectors used | Status in `wineglass-frameworks` |
+## 2. Actual App Binary (`CopyAppStandardCalculator.debug.dylib`)
+
+| Field | Value |
+|---|---|
+| Architecture | Thin `arm64` (`cputype=0x0100000c`, `subtype=0x0`) |
+| File size | `204,728` bytes |
+| Encryption | `cryptid=0` (unencrypted) |
+| Chained fixups | `true` (all `677` import entries / **`159` unique bound symbols** decoded) |
+| Segments | `__TEXT` (`0x0+0x18000`), `__DATA_CONST` (`0x18000+0x4000`), `__DATA` (`0x1c000+0x4000`), `__LINKEDIT` (`0x20000+0x14000`) |
+
+### Unique bound imports grouped by library (`159` total)
+
+| Library | Count | Key symbols |
 |---|---|---|
-| `UIResponder` | superclass of `AppDelegate` | **Add in Task 4** |
-| `UIApplication` | `UIApplicationMain`, `LaunchOptionsKey` | Implemented |
-| `UIScreen` | `mainScreen`, `bounds` | **Add in Task 4** |
-| `UIWindow` | `initWithFrame:`, `setRootViewController:`, `makeKeyAndVisible` | Implemented |
-| `UIViewController` | `viewDidLoad`, `view` | Implemented |
-| `UIView` | `setBackgroundColor:`, `addSubview:`, `setTranslatesAutoresizingMaskIntoConstraints:`, `safeAreaLayoutGuide`, `leadingAnchor`, `trailingAnchor`, `topAnchor`, `bottomAnchor`, `widthAnchor`, `heightAnchor`, `setClipsToBounds:`, `setTintColor:`, `layer` | **Partial → expand in Task 4** |
-| `UILayoutGuide` | `leadingAnchor`, `trailingAnchor`, `topAnchor`, `bottomAnchor` | **Add in Task 4** |
-| `NSLayoutAnchor` | `constraintEqualToAnchor:constant:`, `constraintEqualToAnchor:multiplier:`, `constraintEqualToConstant:` | **Add in Task 4** |
-| `NSLayoutConstraint` | `activateConstraints:`, `setActive:` | **Add in Task 4** |
-| `UIStackView` | `setAxis:`, `setSpacing:`, `setDistribution:`, `setAlignment:`, `addArrangedSubview:` | **Add in Task 4** |
-| `UILabel` | `setText:`, `setTextColor:`, `setFont:`, `setTextAlignment:`, `setAdjustsFontSizeToFitWidth:`, `setMinimumScaleFactor:` | **Partial → expand in Task 4** |
-| `UIButton` | `buttonWithType:`, `setTitle:forState:`, `setTitleColor:forState:`, `titleLabel`, `setImage:forState:`, `setPreferredSymbolConfiguration:forImageIn:`, `setContentHorizontalAlignment:`, `addAction:forControlEvents:`, `setBackgroundColor:`, `setTintColor:`, `layer` | **Partial → expand in Task 4** |
-| `UIAction` | `actionWithTitle:image:identifier:handler:` (Swift closure block) | **Add in Task 4** |
-| `UIImage` | `systemImageNamed:` (`list.bullet`, `delete.left`) | **Add in Task 4** (fallback glyph) |
-| `UIImageSymbolConfiguration` | `configurationWithPointSize:weight:` | **Add in Task 4** |
-| `UIColor` | `blackColor`, `whiteColor`, `colorWithWhite:alpha:`, `colorWithRed:green:blue:alpha:` | **Partial → add `colorWithWhite:alpha:`** |
-| `UIFont` | `systemFontOfSize:weight:` | **Partial → add `weight:` variant** |
-| `CALayer` | `setCornerRadius:` | Implemented |
-| `NSDecimalNumber` | `decimalNumberWithDecimal:`, `stringValue` | **Add in Task 4** |
+| `/System/Library/Frameworks/Foundation.framework/Foundation` | 18 | `Locale`, `String`/`Array`/`Dictionary` ObjC bridging, `NSDecimal` (`+`, `-`, `*`, `/`, `==`, `string:locale:`, `integerLiteral:`), `_NSStringFromClass`, `_OBJC_CLASS_$_NSLayoutConstraint`, `_OBJC_CLASS_$_NSDecimalNumber` |
+| `/System/Library/Frameworks/UIKit.framework/UIKit` | 19 | `_$s5UIKit17UIApplicationMain...`, `_$sSo8UIActionC5UIKitE5title...`, `_UIFontWeightLight/Regular/UltraLight`, `_OBJC_CLASS_$_UIWindow/UIScreen/UILabel/UIColor/UIFont/UIButton/UIImage/UIStackView/UIAction/UIImageSymbolConfiguration/UIResponder/UIViewController`, `_OBJC_METACLASS_$_UIResponder/UIViewController` |
+| `/usr/lib/libSystem.B.dylib` | 17 | `___chkstk_darwin`, `___stack_chk_fail/guard`, `__availability_version_check`, `_dispatch_once_f`, `_dlsym`, `_exit`, `_fopen/_fread/_fclose/_fseek/_ftell/_rewind`, `_free/_malloc/_memcpy`, `_sscanf` |
+| `/usr/lib/libobjc.A.dylib` | 10 | `_objc_allocWithZone`, `_objc_autoreleaseReturnValue`, `_objc_msgSend`, `_objc_msgSendSuper2`, `_objc_opt_self`, `_objc_release/_retain/_retainAutoreleasedReturnValue`, `__objc_empty_cache`, `_OBJC_METACLASS_$_NSObject` |
+| `/usr/lib/swift/libswiftObjectiveC.dylib` | 1 | `_$s10ObjectiveC22_convertBoolToObjCBoolyAA0eF0VSbF` |
+| `/usr/lib/swift/libswiftCore.dylib` | 94 | `String`, `Character`, `Substring`, `Array`, `Optional`, protocol witness tables (`SH`, `SQ`, `SK`, `Sl`, `Sm`, `Sy`, `TextOutputStreamable`, `CustomStringConvertible`), ARC/metadata helpers |
 
-## 4. Swift Symbols Grouped by Area
+## 3. Exact Remaining Blockers (in launch order)
 
-*(Exact mangled `$s…` names come from the `standardcalculator-inspect` CI artifact.)*
+1. **Multi-image `dlopen` / `dlsym` loader** for `@rpath/CopyAppStandardCalculator.debug.dylib` (map sibling `.debug.dylib`, resolve its chained fixups, return `__debug_main_executable_dylib_entry_point` from `dlsym`).
+2. **Data-symbol GOT resolution** for `_OBJC_CLASS_$_*`, `_OBJC_METACLASS_$_*`, and `_UIFontWeight*` constants (currently stubs return synthetic instruction-trap addresses instead of real guest-readable struct/double pointers).
+3. **`libswiftCore.dylib` (94 symbols)** — `String`, `Character`, `Array`, `Substring`, `DefaultStringInterpolation`, and witness tables (either clean-room shims for the 94 exact symbols or dynamic loading of a clean-room Swift stdlib).
+4. **`Foundation` `NSDecimal` operators + `NSString`/`NSArray`/`NSDictionary` bridging (18 symbols)**.
+5. **`UIKit` Swift shims** (`_$s5UIKit17UIApplicationMain...`, `UIAction` closure-handler initializer).
 
-- **Swift Runtime (`libswiftCore`):**
-  - `swift_retain`, `swift_release`, `swift_allocObject`, `swift_deallocObject`
-  - `swift_bridgeObjectRetain`, `swift_bridgeObjectRelease`
-  - `swift_getInitializedObjCClass`, `swift_getObjCClassFromMetadata`
-  - `swift_once`, `swift_beginAccess`, `swift_endAccess`
-  - `swift_initStackObject`, `swift_arrayInitWithCopy`, `swift_release_n`, `swift_retain_n`
-  - Witness tables & protocol conformance lookup (`swift_conformsToProtocol`, `swift_getWitnessTable`)
-- **Swift Foundation (`libswiftFoundation`):**
-  - `Decimal` (`init?(string:)`, `+`, `-`, `*`, `/`, equality, zero check)
-  - `NSDecimalNumber(decimal:).stringValue`
-  - `String` bridging (`_bridgeToObjectiveC`, `init(_:)` from `NSString`)
-- **Swift UIKit (`libswiftUIKit`):**
-  - `@main` `AppDelegate` launch via `UIApplicationMain`
-  - `UIAction` closure-to-block trampoline for button taps
-  - `UIColor`, `UIFont.Weight`, `UIButton.Type`, `UIControl.Event`, `UIControl.State`
-  - `UIImage(systemName:)`, `UIImage.SymbolConfiguration`
-  - `NSLayoutConstraint.activate(_:)`
+## Reproduction
 
-## 5. Missing APIs Blocking Launch (Sorted by Launch Order)
-
-1. **Swift runtime entry / ARC / metadata** (`swift_getInitializedObjCClass`, `swift_retain`/`release`, `swift_allocObject`, `swift_once`, `swift_beginAccess`/`endAccess`, `objc_opt_self`).
-2. **`UIApplicationMain` → `AppDelegate.application(_:didFinishLaunchingWithOptions:)`** (calling the app delegate method on launch and reading `self.window`).
-3. **`UIScreen.main.bounds`** (frame passed to `UIWindow(frame:)`).
-4. **`UIResponder` base class** (superclass for `AppDelegate` and `UIView`).
-5. **`UIColor(white:alpha:)` & `UIFont.systemFont(ofSize:weight:)`**.
-6. **Auto Layout & `UIStackView`** (`safeAreaLayoutGuide`, anchors, `NSLayoutConstraint.activate`, `UIStackView.addArrangedSubview`) to produce actual non-zero frames for the display label and keypad grid.
-7. **`UIButton` modern APIs** (`titleLabel`, `setImage:forState:`, `UIImage(systemName:)` fallback, `UIAction` handler registration).
-8. **`Foundation.Decimal` / `NSDecimalNumber`** for exact arithmetic and display formatting.
-9. **Dynarmic JIT** (only if profiling shows interpreter speed blocks interaction on i3-8100).
+```sh
+# Download CopyAppStandardCalculator-arm64-unsigned from:
+#   https://github.com/sebialex1/iComputer/actions/runs/50405822582
+cargo run -p wineglass-cli -- inspect <dir>/CopyAppStandardCalculator
+cargo run -p wineglass-cli -- inspect <dir>/CopyAppStandardCalculator.debug.dylib
+cargo run -p wineglass-cli -- run <dir>/CopyAppStandardCalculator --headless
+```

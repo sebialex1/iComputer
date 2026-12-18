@@ -97,10 +97,8 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
         return Err(LoaderError::NoSegments);
     }
     let mut warnings = Vec::new();
-    if macho.has_chained_fixups && !macho.has_dyld_info {
-        warnings.push(
-            "LC_DYLD_CHAINED_FIXUPS present; classic bind decoding unavailable (indirect symbols are used as fallback)".into(),
-        );
+    if macho.has_chained_fixups && macho.imports.is_empty() && macho.rebases.is_empty() {
+        warnings.push("LC_DYLD_CHAINED_FIXUPS present but no chained binds/rebases decoded".into());
     }
 
     // Unique import names, first-seen order (stable + readable in logs).

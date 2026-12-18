@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Vulkan / windowing deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libwayland-dev libxkbcommon-dev libx11-dev
+
+      - name: Build release binaries
+        run: cargo build --release -p wineglass-cli --bins
+
+      - name: Package Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/wineglass-linux-x86_64/fixtures
+          cp target/release/wineglass target/release/icomputer dist/wineglass-linux-x86_64/
+          cp fixtures/hello.macho fixtures/cfixture.macho fixtures/calc_guest.macho dist/wineglass-linux-x86_64/fixtures/
+          cp README.md dist/wineglass-linux-x86_64/
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
+            [ -f "$f" ] && cp "$f" dist/wineglass-linux-x86_64/ || true
+          done
+          tar -czf dist/wineglass-linux-x86_64.tar.gz -C dist wineglass-linux-x86_64
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/wineglass-windows-x86_64/fixtures" | Out-Null
+          Copy-Item target/release/wineglass.exe, target/release/icomputer.exe "dist/wineglass-windows-x86_64/"
+          Copy-Item fixtures/hello.macho, fixtures/cfixture.macho, fixtures/calc_guest.macho "dist/wineglass-windows-x86_64/fixtures/"
+          Copy-Item README.md "dist/wineglass-windows-x86_64/"
+          foreach ($f in @("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
+            if (Test-Path $f) { Copy-Item $f "dist/wineglass-windows-x86_64/" }
+          }
+          Compress-Archive -Path "dist/wineglass-windows-x86_64/*" -DestinationPath "dist/wineglass-windows-x86_64.zip" -Force
+
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: |
+            dist/wineglass-linux-x86_64.tar.gz
+            dist/wineglass-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/wineglass-linux-x86_64.tar.gz
+            release-assets/wineglass-windows-x86_64.zip
+          generate_release_notes: true

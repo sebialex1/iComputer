@@ -46,3 +46,54 @@ jobs:
           out=$(cargo run -q -p wineglass-cli -- run fixtures/hello.macho --headless)
           echo "guest stdout: $out"
           test "$out" = "hello from iOS"
+
+      - name: Build release binaries
+        run: cargo build --release -p wineglass-cli --bins
+
+      - name: Package Linux artifact
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          SHA="${GITHUB_SHA::7}"
+          PKG="wineglass-linux-x86_64-${SHA}"
+          mkdir -p "dist/${PKG}/fixtures"
+          cp target/release/wineglass target/release/icomputer "dist/${PKG}/"
+          cp fixtures/hello.macho fixtures/cfixture.macho fixtures/calc_guest.macho "dist/${PKG}/fixtures/"
+          cp README.md "dist/${PKG}/"
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
+            [ -f "$f" ] && cp "$f" "dist/${PKG}/" || true
+          done
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Linux artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wineglass-linux-x86_64-${{ github.sha }}
+          path: dist/wineglass-linux-x86_64-*.tar.gz
+          if-no-files-found: error
+
+      - name: Package Windows artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          $pkg = "wineglass-windows-x86_64-$sha"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg/fixtures" | Out-Null
+          Copy-Item target/release/wineglass.exe, target/release/icomputer.exe "dist/$pkg/"
+          Copy-Item fixtures/hello.macho, fixtures/cfixture.macho, fixtures/calc_guest.macho "dist/$pkg/fixtures/"
+          Copy-Item README.md "dist/$pkg/"
+          foreach ($f in @("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
+            if (Test-Path $f) { Copy-Item $f "dist/$pkg/" }
+          }
+          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
+          Get-Item "dist/$pkg.zip"
+
+      - name: Upload Windows artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wineglass-windows-x86_64-${{ github.sha }}
+          path: dist/wineglass-windows-x86_64-*.zip
+          if-no-files-found: error
