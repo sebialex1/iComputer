@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wineglass-macho",
+    "crates/wineglass-runtime",
+    "crates/wineglass-loader",
+    "crates/wineglass-objc",
+    "crates/wineglass-frameworks",
+    "crates/wineglass-graphics",
+    "crates/wineglass-tests",
+    "crates/wineglass-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "iComputer (Wineglass) — clean-room translation layer for iOS apps on Linux and Windows"
+
+[profile.dev]
+debug = 1

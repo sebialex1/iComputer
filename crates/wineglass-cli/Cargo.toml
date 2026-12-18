@@ -1,0 +1,22 @@
+[package]
+name = "wineglass-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+default-run = "wineglass"
+
+[[bin]]
+name = "wineglass"
+path = "src/main.rs"
+
+[[bin]]
+name = "icomputer"
+path = "src/main.rs"
+
+[dependencies]
+wineglass-macho = { path = "../wineglass-macho" }
+wineglass-runtime = { path = "../wineglass-runtime" }
+wineglass-loader = { path = "../wineglass-loader" }
+wineglass-frameworks = { path = "../wineglass-frameworks" }
+wineglass-graphics = { path = "../wineglass-graphics" }

@@ -1,0 +1,112 @@
+use std::sync::{Arc, Mutex};
+use wineglass_graphics::{CalcCore, CalcKey};
+use wineglass_loader::{build_plan, load};
+use wineglass_macho::parse;
+use wineglass_runtime::{memory::GuestMemory, StubRegistry};
+use wineglass_tests::load_fixture;
+
+fn hello_machine() -> wineglass_runtime::Machine {
+    let data = load_fixture("hello.macho");
+    let macho = parse(&data).expect("fixture parses");
+    let state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    let mut stubs = StubRegistry::with_builtins();
+    wineglass_frameworks::install_framework_stubs(&mut stubs, state);
+    load(&macho, &data, stubs).expect("fixture loads")
+}
+
+#[test]
+fn fixture_inspect_plan() {
+    let data = load_fixture("hello.macho");
+    let m = parse(&data).unwrap();
+    assert_eq!(m.cpu_type, 0x0100_000C, "arm64");
+    assert!(m.segments.iter().any(|s| s.name == "__TEXT"));
+    assert!(m.sections.iter().any(|s| s.name == "__text"));
+    assert!(m.entry_point.is_some());
+    assert!(
+        m.import_names().iter().any(|n| *n == "_write"),
+        "{:?}",
+        m.imports
+    );
+    let stubs = StubRegistry::with_builtins();
+    let plan = build_plan(&m, &stubs).unwrap();
+    assert!(plan
+        .resolved_imports
+        .iter()
+        .any(|r| r.name == "_write" && r.known));
+    assert!(plan.missing_imports.iter().all(|n| n != "_write"));
+}
+
+#[test]
+fn hello_world_executes() {
+    let mut machine = hello_machine();
+    let out = machine.run(1_000_000).expect("hello fixture runs");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout, "hello from iOS\n");
+    assert!(
+        out.stub_log.iter().any(|c| c.name == "_write"),
+        "{:?}",
+        out.stub_log
+    );
+}
+
+#[test]
+fn unknown_import_fails_with_name_and_callsite() {
+    // A stub address with no registered handler must fail precisely.
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x1000);
+    let mut reg = StubRegistry::with_builtins();
+    let result = reg.dispatch("_no_such_symbol_xyz", [0; 8], 0x5000, 0x5000, &mut mem);
+    assert!(
+        result.is_none(),
+        "unknown import must not dispatch silently"
+    );
+    // …and through the machine: jumping at a missing stub errors by name.
+    let data = load_fixture("hello.macho");
+    let macho = parse(&data).unwrap();
+    let mut stubs = StubRegistry::new(); // NO builtins: _write is unknown now
+                                         // Force the machine pc onto the _write stub slot by running with an
+                                         // empty registry — dispatch fails with UnknownImport{_write}.
+    let mut machine = load(
+        &macho,
+        &data,
+        std::mem::replace(&mut stubs, StubRegistry::new()),
+    )
+    .unwrap();
+    let err = machine.run(1_000_000).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("_write"),
+        "error should name the symbol: {msg}"
+    );
+    assert!(
+        msg.contains("0x"),
+        "error should include a call site: {msg}"
+    );
+}
+
+#[test]
+fn standard_calculator_core_math() {
+    // Compatibility Target 001 arithmetic, exercised through the same
+    // CalcCore the shell preview uses (guest behaviour arrives phase 4).
+    let mut c = CalcCore::new();
+    for k in [
+        CalcKey::Digit(1),
+        CalcKey::Digit(2),
+        CalcKey::Add,
+        CalcKey::Digit(3),
+        CalcKey::Equals,
+    ] {
+        c.press(k);
+    }
+    assert_eq!(c.display(), "15");
+    c.press(CalcKey::Clear);
+    for k in [
+        CalcKey::Digit(8),
+        CalcKey::Divide,
+        CalcKey::Digit(2),
+        CalcKey::Equals,
+    ] {
+        c.press(k);
+    }
+    assert_eq!(c.display(), "4");
+}

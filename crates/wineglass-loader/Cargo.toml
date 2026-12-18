@@ -1,0 +1,10 @@
+[package]
+name = "wineglass-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+wineglass-macho = { path = "../wineglass-macho" }
+wineglass-runtime = { path = "../wineglass-runtime" }

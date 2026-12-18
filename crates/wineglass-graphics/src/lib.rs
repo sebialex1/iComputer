@@ -1,0 +1,18 @@
+//! Graphics: retained scene-graph types (the future UIView/CALayer model),
+//! pure calculator-core logic for the StandardCalculator target, and the
+//! Vulkan-rendered desktop app shell (wgpu Vulkan backend + egui, no
+//! Electron, no webview).
+//!
+//! The shell presents the guest app as a real desktop window with a
+//! phone-sized surface (390x844 logical points by default). Console output
+//! is debug-only; the window is the product surface.
+
+pub mod scene;
+pub mod shell;
+
+pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode};
+pub use shell::{probe_vulkan, run_shell, DebugInfo, ShellConfig, ShellMode};
+
+/// Default logical phone surface size in points.
+pub const PHONE_WIDTH: f32 = 390.0;
+pub const PHONE_HEIGHT: f32 = 844.0;

@@ -1,0 +1,8 @@
+[package]
+name = "wineglass-objc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]

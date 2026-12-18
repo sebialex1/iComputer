@@ -1,0 +1,10 @@
+/target
+*.ipa
+*.app/
+*.dylib
+*.framework/
+*.a
+!fixtures/hello.macho
+.DS_Store
+.idea/
+.vscode/
