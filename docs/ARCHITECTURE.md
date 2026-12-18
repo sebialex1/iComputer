@@ -163,12 +163,16 @@ preview, not guest code).
 - **Link status:** `wineglass-host::link` detects the real primary host
   interface (Wi-Fi vs Ethernet) — Linux from sysfs (`/sys/class/net/*`
   `operstate`/`carrier`, wireless via `wireless/`/`/proc/net/wireless`),
-  Windows by parsing `ipconfig` adapter sections. The shell status bar
-  draws a Wi-Fi fan or an Ethernet globe to match (dimmed wifi-off mark
-  when no link is detected), refreshed every 10s; the debug overlay names
-  the interface (`Ethernet (enp2s0, connected)`). No SSID or signal
-  strength is shown — neither is available std-only without shelling to
-  platform tools, so none is faked.
+  Windows by parsing `ipconfig` adapter sections. The iOS-style status
+  bar draws a Wi-Fi fan only when Wi-Fi is the associated link; Ethernet,
+  offline, and loopback draw no connectivity icon (as on a real iPhone —
+  no plug/globe glyph, no slashed Wi-Fi, no fake cellular bars), refreshed
+  every 10s. The debug overlay names the detected interface
+  (`Ethernet (enp2s0, connected)`). No SSID or signal strength is shown —
+  neither is available std-only without shelling to platform tools, so
+  none is faked. Battery rendering follows the same iOS rules: rounded
+  outline/cap with fill = real level, full-white on AC/desktop with no
+  text label, green fill + in-battery bolt while charging, red at ≤20%.
 
 ## Sandbox
 

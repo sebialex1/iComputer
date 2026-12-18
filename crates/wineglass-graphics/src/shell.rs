@@ -427,83 +427,30 @@ impl ShellApp {
         }
     }
 
-    /// Subtle wired-link glyph (front-view plug: body, two prongs, cable
-    /// stub). Used when Ethernet is the primary link — iOS itself shows no
-    /// ethernet icon, so this is kept small and quiet. No globe.
-    fn draw_ethernet_plug(
-        painter: &egui::Painter,
-        cx: f32,
-        cy: f32,
-        scale: f32,
-        col: egui::Color32,
-    ) {
-        let stroke = egui::Stroke::new(1.5 * scale, col);
-        // prongs
-        for dx in [-3.5_f32, 3.5] {
-            painter.line_segment(
-                [
-                    egui::pos2(cx + dx * scale, cy - 4.2 * scale),
-                    egui::pos2(cx + dx * scale, cy + 0.6 * scale),
-                ],
-                stroke,
-            );
-            painter.circle_filled(
-                egui::pos2(cx + dx * scale, cy + 3.2 * scale),
-                1.0 * scale,
-                col,
-            );
-        }
-        // body
-        let body = egui::Rect::from_min_size(
-            egui::pos2(cx - 6.0 * scale, cy + 0.6 * scale),
-            egui::vec2(12.0 * scale, 5.4 * scale),
-        );
-        painter.rect_stroke(body, egui::Rounding::same(1.6 * scale), stroke);
-        // cable stub
-        painter.line_segment(
-            [
-                egui::pos2(cx, cy + 6.0 * scale),
-                egui::pos2(cx, cy + 8.6 * scale),
-            ],
-            stroke,
-        );
-    }
-
-    /// Draw the connectivity glyph reflecting the real primary host link.
-    /// Ethernet-primary shows the subtle plug glyph; no/loopback/down
-    /// shows a dimmed slashed fan in the same position. Never a globe,
-    /// never a fake cellular signal.
+    /// Draw the connectivity glyph reflecting the real primary host link,
+    /// iOS-style: a Wi-Fi fan only when Wi-Fi is the associated link.
+    /// Ethernet-primary, offline, loopback, or no link draw *nothing* —
+    /// a real iPhone status bar shows no ethernet plug and no slashed
+    /// Wi-Fi; it simply omits the icon (cellular would appear here only
+    /// with a real modem, which hosts do not expose, so none is faked).
     fn draw_link_icon(&self, painter: &egui::Painter, cx: f32, cy: f32, scale: f32) {
         let link = self.cached_link.as_ref();
-        let connected = link.map(|l| l.is_connected).unwrap_or(false);
-        let up = link.map(|l| l.is_up).unwrap_or(false);
         let white = |a: u8| egui::Color32::from_rgba_unmultiplied(255, 255, 255, a);
         match link.map(|l| (l.kind, l.is_connected, l.is_up)) {
             Some((wineglass_host::LinkKind::Wifi, true, _)) => {
                 Self::draw_wifi_fan(painter, cx, cy, scale, white(240), false);
             }
             Some((wineglass_host::LinkKind::Wifi, false, true)) => {
-                Self::draw_wifi_fan(painter, cx, cy, scale, white(165), false);
+                Self::draw_wifi_fan(painter, cx, cy, scale, white(160), false);
             }
-            Some((wineglass_host::LinkKind::Ethernet, true, _))
-            | Some((wineglass_host::LinkKind::Other, true, _)) => {
-                Self::draw_ethernet_plug(painter, cx, cy, scale, white(210));
-            }
-            Some((wineglass_host::LinkKind::Ethernet, false, true))
-            | Some((wineglass_host::LinkKind::Other, false, true)) => {
-                Self::draw_ethernet_plug(painter, cx, cy, scale, white(140));
-            }
-            _ => {
-                let _ = (connected, up);
-                Self::draw_wifi_fan(painter, cx, cy, scale, white(95), true);
-            }
+            _ => {}
         }
     }
 
     /// Small lightning bolt polygon centered at (cx, cy).
     fn draw_bolt(painter: &egui::Painter, cx: f32, cy: f32, scale: f32, col: egui::Color32) {
-        let w = 8.0 * scale;
-        let h = 13.0 * scale;
+        let w = 5.5 * scale;
+        let h = 8.5 * scale;
         let rel = [
             (0.55, 0.0),
             (0.18, 0.52),
@@ -588,24 +535,30 @@ impl ShellApp {
         );
         painter.rect_filled(cap, egui::Rounding::same(0.9 * scale), outline_col);
 
-        // Charging bolt immediately left of the battery.
-        let mut group_left = body_x;
+        // Charging bolt inside the battery at its right end (iOS style),
+        // dark on the fill; if the fill does not reach it (very low
+        // charge), fall back to a white bolt just left of the battery.
         if charging {
-            let bolt_w = 8.0 * scale;
-            let bolt_cx = body_x - 5.0 * scale - bolt_w * 0.5;
-            Self::draw_bolt(
-                painter,
-                bolt_cx,
-                cy,
-                scale,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
-            );
-            group_left = bolt_cx - bolt_w * 0.5;
+            let bolt_w = 5.5 * scale;
+            let bolt_cx = inner.max.x - 5.0 * scale;
+            let fill_right = inner.min.x + inner.width() * frac;
+            let (bx_cx, col) = if fill_right >= bolt_cx + bolt_w * 0.5 {
+                (
+                    bolt_cx,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                )
+            } else {
+                (
+                    body_x - 5.0 * scale - bolt_w * 0.5,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+                )
+            };
+            Self::draw_bolt(painter, bx_cx, cy, scale, col);
         }
 
-        // Connectivity glyph, tightly grouped left of bolt/battery.
+        // Connectivity glyph (Wi-Fi only), tightly grouped left of battery.
         let icon_w = 17.0 * scale;
-        let icon_cx = group_left - 6.0 * scale - icon_w * 0.5;
+        let icon_cx = body_x - 6.0 * scale - icon_w * 0.5;
         self.draw_link_icon(painter, icon_cx, cy, scale);
     }
 
