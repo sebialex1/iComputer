@@ -86,6 +86,15 @@ impl LoadPlan {
     }
 }
 
+fn defined_symbols(macho: &MachO) -> BTreeMap<&str, u64> {
+    macho
+        .symbols
+        .iter()
+        .filter(|s| !s.is_undefined && s.is_external && s.section_ordinal != 0 && s.value != 0)
+        .map(|s| (s.name.as_str(), s.value))
+        .collect()
+}
+
 /// Build the load plan without executing anything.
 pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
     if macho.is_encrypted() {
@@ -101,11 +110,12 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
         warnings.push("LC_DYLD_CHAINED_FIXUPS present but no chained binds/rebases decoded".into());
     }
 
+    let local = defined_symbols(macho);
     // Unique import names, first-seen order (stable + readable in logs).
     let mut names: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for imp in &macho.imports {
-        if imp.name.is_empty() {
+        if imp.name.is_empty() || local.contains_key(imp.name.as_str()) {
             continue;
         }
         if seen.insert(imp.name.as_str()) {
@@ -185,7 +195,8 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
         let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
     }
 
-    // Point every import slot at its stub address.
+    // A weak definition in the app wins over an unresolved external symbol.
+    let local = defined_symbols(macho);
     let stub_by_name: BTreeMap<&str, u64> = plan
         .resolved_imports
         .iter()
@@ -196,9 +207,13 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
             imp.kind,
             ImportKind::Bind | ImportKind::LazyBind | ImportKind::WeakBind | ImportKind::Indirect
         ) {
-            if let (Some(slot), Some(stub)) = (imp.slot_vmaddr, stub_by_name.get(imp.name.as_str()))
-            {
-                let _ = memory.write_u64(slot, stub + imp.addend.max(0) as u64);
+            if let (Some(slot), Some(stub)) = (
+                imp.slot_vmaddr,
+                local
+                    .get(imp.name.as_str())
+                    .or_else(|| stub_by_name.get(imp.name.as_str())),
+            ) {
+                let _ = memory.write_u64(slot, stub.wrapping_add_signed(imp.addend));
             }
         }
     }
