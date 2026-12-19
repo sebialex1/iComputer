@@ -264,6 +264,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     ExitCode::from(out.exit_code as u8)
                 };
             }
+            fw_state.lock().unwrap().prepare_scene_layout();
             let fw_snap = fw_state.lock().unwrap().to_scene_and_actions();
             if let Some((initial_scene, initial_actions)) = fw_snap {
                 eprintln!(
@@ -293,6 +294,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                         "[wineglass:uikit] invoking guest ARM64 IMP 0x{:x} for {action_id}",
                                         act.imp
                                     );
+                                    if act.selector == 0 {
+                                        machine.cpu.x[20] = act.target;
+                                    }
                                     if let Err(err) = machine.call_guest(
                                         act.imp,
                                         &[act.target, act.selector, act.sender],
@@ -327,6 +331,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                 if let Some(lbl) = label {
                                     if let Some(act_id) = find_button_by_title(&fw_worker, &lbl) {
                                         if let Some(act) = actions.get(&act_id).copied() {
+                                            if act.selector == 0 {
+                                                machine.cpu.x[20] = act.target;
+                                            }
                                             let _ = machine.call_guest(
                                                 act.imp,
                                                 &[act.target, act.selector, act.sender],

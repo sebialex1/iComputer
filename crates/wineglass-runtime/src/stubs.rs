@@ -32,6 +32,9 @@ pub enum StubOutcome {
     /// Return a register pair (x0, x1) — e.g. Swift Optional<T> results
     /// (payload in x0, tag in x1) and two-word struct returns.
     Return2(u64, u64),
+    /// Return a register triple (x0, x1, x2) — 24-byte struct returns
+    /// such as Swift `Decimal` by value.
+    Return3(u64, u64, u64),
     /// Tail-call into a guest function address (e.g. guest-registered ObjC IMP),
     /// keeping `x0..x7`, `d0..d7`, and `x30` intact so `ret` returns to caller.
     CallGuest(u64),

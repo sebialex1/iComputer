@@ -1,4 +1,6 @@
 /target
+.env
+.env.*
 *.ipa
 *.app/
 *.dylib

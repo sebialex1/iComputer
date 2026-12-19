@@ -168,6 +168,8 @@ pub struct FrameworkState {
     pub ui_actions: HashMap<u64, u64>,
     /// `UIAction` object id -> block invoke function address.
     pub ui_action_invokes: HashMap<u64, u64>,
+    /// Block capture pointer from block + 0x20 used by Swift invoke thunks (x20).
+    pub ui_action_contexts: HashMap<u64, u64>,
     /// `NSDecimalNumber` object id -> string representation.
     pub decimals: HashMap<u64, String>,
     /// `NSDate` object id -> Unix timestamp seconds (f64).
@@ -244,6 +246,10 @@ impl FrameworkState {
 
     /// Compile the live UIKit view hierarchy into a retained `SceneNode` tree
     /// plus a map of button action IDs to real guest ARM64 callbacks.
+    pub fn prepare_scene_layout(&mut self) {
+        self.solve_layout();
+    }
+
     pub fn to_scene_and_actions(&self) -> Option<(SceneNode, HashMap<String, ButtonAction>)> {
         let win_id = self.key_window?;
         let mut actions = HashMap::new();
@@ -411,7 +417,11 @@ impl FrameworkState {
                                 action_id.clone(),
                                 ButtonAction {
                                     sender: v.id,
-                                    target: block_ptr,
+                                    target: self
+                                        .ui_action_contexts
+                                        .get(&act_id)
+                                        .copied()
+                                        .unwrap_or(block_ptr),
                                     selector: 0,
                                     imp: invoke,
                                 },
@@ -995,7 +1005,31 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
 
                 // Built-in UIKit / Foundation instance methods.
                 match sel_name.as_str() {
-                    "init" | "retain" | "autorelease" => StubOutcome::Return(receiver),
+                    "initWithNibName:bundle:" => StubOutcome::Return(receiver),
+                    "initWithWhite:alpha:" => {
+                        let w = f64::from_bits(a.fp[0]) as f32;
+                        let al = f64::from_bits(a.fp[1]) as f32;
+                        g.colors.insert(receiver, ColorRgba(w, w, w, al));
+                        StubOutcome::Return(receiver)
+                    }
+                    "initWithRed:green:blue:alpha:" => {
+                        let r = f64::from_bits(a.fp[0]) as f32;
+                        let gr = f64::from_bits(a.fp[1]) as f32;
+                        let b = f64::from_bits(a.fp[2]) as f32;
+                        let al = f64::from_bits(a.fp[3]) as f32;
+                        g.colors.insert(receiver, ColorRgba(r, gr, b, al));
+                        StubOutcome::Return(receiver)
+                    }
+                    "retain" | "autorelease" => StubOutcome::Return(receiver),
+                    "init" => {
+                        if let Some(cls_name) = g.objc.object_class(receiver).map(|s| s.to_string()) {
+                            if let Some(imp) = g.objc.lookup_guest_imp(&cls_name, "initWithNibName:bundle:") {
+                                let sid = g.objc.intern_selector("initWithNibName:bundle:");
+                                return StubOutcome::CallGuestWithArgs(imp, [receiver, sid, 0, 0, 0, 0, 0, 0]);
+                            }
+                        }
+                        StubOutcome::Return(receiver)
+                    },
                     "release" => StubOutcome::Return(0),
                     "initWithFrame:" => {
                         let rect = Rect {
@@ -1267,6 +1301,14 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             v.ui_action = Some(a.args[2]);
                         }
                         StubOutcome::Return(0)
+                    }
+                    "initWithDecimal:" => {
+                        let value = mem
+                            .read_u64(a.args[2])
+                            .map(f64::from_bits)
+                            .unwrap_or(0.0);
+                        g.decimals.insert(receiver, format_swift_decimal(value));
+                        StubOutcome::Return(receiver)
                     }
                     "stringValue" => {
                         let text = g
@@ -1750,6 +1792,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
                 .or_else(|| mem.read_cstring(a.args[0], 4096).ok())
                 .unwrap_or_default();
+                if let Some((x0, x1)) = encode_swift_small_string(&text) {
+                    return StubOutcome::Return2(x0, x1);
+                }
                 let dst = wineglass_runtime::HEAP_BASE + 0x400;
                 let _ = mem.write_bytes(dst, text.as_bytes());
                 let _ = mem.write_bytes(dst + text.len() as u64, &[0]);
@@ -1757,7 +1802,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "[wineglass:swift] String._unconditionallyBridgeFromObjectiveC -> {text:?} at 0x{dst:x} call_site=0x{:x}",
                     a.call_site
                 );
-                StubOutcome::Return(dst)
+                StubOutcome::Return2(dst, text.len() as u64)
             }),
         );
     }
@@ -1910,8 +1955,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 let text = if let Some(t) = existing {
                     t
                 } else {
-                    let bytes = x0.to_le_bytes().iter().chain(x1.to_le_bytes().iter()).copied().collect::<Vec<u8>>();
-                    if bytes[15] & 0xF0 == 0xF0 {
+                    let bytes = x0
+                        .to_le_bytes()
+                        .iter()
+                        .chain(x1.to_le_bytes().iter())
+                        .copied()
+                        .collect::<Vec<u8>>();
+                    if bytes[15] & 0xF0 == 0xF0
+                        || bytes[15] & 0xE0 == 0xA0
+                        || bytes[15] & 0xE0 == 0xE0
+                    {
                         let len = (bytes[15] & 0x0F) as usize;
                         String::from_utf8_lossy(&bytes[..len.min(15)]).into_owned()
                     } else if (0..=1_000_000).contains(&x1) {
@@ -1943,7 +1996,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             "swift_getTypeByMangledNameInContext2",
             stub_handler(move |a, mem, _o| {
                 let name = mem.read_cstring(a.args[0], 512).unwrap_or_default();
-                let mut g = st.lock().unwrap();
+                let g = st.lock().unwrap();
                 let known = g
                     .class_metadata
                     .iter()
@@ -1958,7 +2011,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         h ^= *b as u64;
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
-                    wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16
+                    let meta = wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16;
+                    let vwt = wineglass_runtime::HEAP_BASE + 0x10000 + (h % 256) * 0x80;
+                    install_trivial_swift_witnesses(mem, vwt);
+                    let _ = mem.write_u64(meta.wrapping_sub(8), vwt);
+                    meta
                 };
                 eprintln!(
                     "[wineglass:swift] swift_getTypeByMangledNameInContext2({name:?}) -> 0x{meta:x} call_site=0x{:x}",
@@ -2007,7 +2064,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         registry.register(
             "swift_getObjCClassMetadata",
             stub_handler(move |a, mem, _o| {
-                let mut g = st.lock().unwrap();
+                let g = st.lock().unwrap();
                 let name = resolve_class_name_from_value(&g.objc, mem, &a.addr_names, a.args[0]);
                 let meta = name.as_deref().and_then(|n| {
                     g.class_metadata
@@ -2021,7 +2078,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         h ^= *b as u64;
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
-                    wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16
+                    let meta = wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16;
+                    let vwt = wineglass_runtime::HEAP_BASE + 0x10000 + (h % 256) * 0x80;
+                    install_trivial_swift_witnesses(mem, vwt);
+                    let _ = mem.write_u64(meta.wrapping_sub(8), vwt);
+                    meta
                 });
                 eprintln!(
                     "[wineglass:swift] swift_getObjCClassMetadata(0x{:x}) class={name:?} -> 0x{meta:x} call_site=0x{:x}",
@@ -2144,11 +2205,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     // are no-ops and load-strong reads the referenced object pointer.
     registry.register(
         "swift_unknownObjectWeakInit",
-        stub_handler(|a, _m, _o| {
-            eprintln!(
-                "[wineglass:swift] swift_unknownObjectWeakInit(0x{:x}) call_site=0x{:x}",
-                a.args[0], a.call_site
-            );
+        stub_handler(|a, mem, _o| {
+            let _ = mem.write_u64(a.args[0], a.args[1]);
+            let _ = mem.write_u64(a.args[0] + 8, 0);
             StubOutcome::Return(0)
         }),
     );
@@ -2186,6 +2245,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             stub_handler(move |a, mem, _o| {
                 let block_ptr = a.sp;
                 let invoke = mem.read_u64(block_ptr + 24).unwrap_or(0);
+                let capture_ctx = mem.read_u64(block_ptr + 0x20).unwrap_or(0);
                 let mut g = st.lock().unwrap();
                 if g.guest_instance_bump == 0 {
                     g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
@@ -2198,6 +2258,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 let obj = g.objc.alloc_object("UIAction");
                 g.ui_actions.insert(obj, heap_block);
                 g.ui_action_invokes.insert(obj, invoke);
+                g.ui_action_contexts.insert(obj, capture_ctx);
                 eprintln!(
                     "[wineglass:framework] swift UIAction.init -> 0x{obj:x} block=0x{heap_block:x} invoke=0x{invoke:x} call_site=0x{:x}",
                     a.call_site
@@ -2297,6 +2358,27 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         }),
     );
 
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS6appendyySSF",
+            stub_handler(move |a, mem, _o| {
+                append_to_swift_string(a.all_regs[20], a.args[0], a.args[1], &st, mem);
+                StubOutcome::Return(0)
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSJ5write2toyxz_ts16TextOutputStreamRzlF",
+            stub_handler(move |a, mem, _o| {
+                append_to_swift_string(a.all_regs[20], a.args[1], a.args[2], &st, mem);
+                StubOutcome::Return(0)
+            }),
+        );
+    }
+
     // `String.append(contentsOf:)`: self is an indirect String struct
     // pointer (x0); contents arrive as a String pair on the stack at
     // sp+0x18 in this specialization. Append and write the result String
@@ -2334,6 +2416,96 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     a.call_site
                 );
                 StubOutcome::Return(0)
+            }),
+        );
+    }
+
+    registry.register(
+        "___chkstk_darwin",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
+
+    registry.register(
+        "$s10Foundation6LocaleVMa",
+        stub_handler(|_a, mem, _o| StubOutcome::Return(install_locale_metadata(mem))),
+    );
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSo9NSDecimala10FoundationE6string6localeABSgSSh_AC6LocaleVSghtcfC",
+            stub_handler(move |a, mem, _o| {
+                let text = {
+                    let g = st.lock().unwrap();
+                    g.strings
+                        .get(&a.args[0])
+                        .cloned()
+                        .unwrap_or_else(|| decode_swift_string_pair(a.args[0], a.args[1], mem))
+                };
+                match text.parse::<f64>() {
+                    Ok(value) if value.is_finite() => StubOutcome::Return3(value.to_bits(), 0, 0),
+                    _ => StubOutcome::Return3(0, 0, 1u64 << 32),
+                }
+            }),
+        );
+    }
+    registry.register(
+        "$sSo9NSDecimala10FoundationE14integerLiteralABSi_tcfC",
+        stub_handler(|a, _mem, _o| {
+            StubOutcome::Return3(((a.args[0] as i64) as f64).to_bits(), 0, 0)
+        }),
+    );
+    for (name, op) in [
+        ("$sSo9NSDecimala10FoundationE1doiyA2B_ABtFZ", '/'),
+        ("$sSo9NSDecimala10FoundationE1moiyA2B_ABtFZ", '*'),
+        ("$sSo9NSDecimala10FoundationE1poiyA2B_ABtFZ", '+'),
+        ("$sSo9NSDecimala10FoundationE1soiyA2B_ABtFZ", '-'),
+    ] {
+        registry.register(
+            name,
+            stub_handler(move |a, _mem, _o| {
+                let lhs = f64::from_bits(a.args[0]);
+                let rhs = f64::from_bits(a.args[3]);
+                let value = match op {
+                    '/' => lhs / rhs,
+                    '*' => lhs * rhs,
+                    '+' => lhs + rhs,
+                    _ => lhs - rhs,
+                };
+                StubOutcome::Return3(value.to_bits(), 0, 0)
+            }),
+        );
+    }
+    registry.register(
+        "$sSo9NSDecimala10FoundationE2eeoiySbAB_ABtFZ",
+        stub_handler(|a, _mem, _o| StubOutcome::Return((a.args[0] == a.args[3]) as u64)),
+    );
+
+    {
+        let st = state.clone();
+        registry.register(
+            "$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF",
+            stub_handler(move |a, mem, _o| {
+                let lhs = { let g = st.lock().unwrap(); g.strings.get(&a.args[0]).cloned().unwrap_or_else(|| decode_swift_string_pair(a.args[0], a.args[1], mem)) };
+                let rhs = decode_swift_string_pair(a.args[2], a.args[3], mem);
+                let cmp = lhs.cmp(&rhs);
+                let result = matches!((a.args[4], cmp), (0, std::cmp::Ordering::Equal) | (1, std::cmp::Ordering::Less) | (2, std::cmp::Ordering::Greater));
+                StubOutcome::Return(result as u64)
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS5countSivg",
+            stub_handler(move |a, mem, _o| {
+                let text = {
+                    let g = st.lock().unwrap();
+                    g.strings
+                        .get(&a.args[0])
+                        .cloned()
+                        .unwrap_or_else(|| decode_swift_string_pair(a.args[0], a.args[1], mem))
+                };
+                StubOutcome::Return(text.chars().count() as u64)
             }),
         );
     }
@@ -2485,6 +2657,113 @@ fn resolve_class_name_from_value(
     None
 }
 
+fn install_trivial_swift_witnesses(mem: &mut GuestMemory, witnesses: u64) {
+    let destroy = witnesses + 0x60;
+    let get_enum_tag = witnesses + 0x64;
+    let store_enum_tag = witnesses + 0x6c;
+    let copy = witnesses + 0x70;
+    for (offset, word) in [
+        (0x60, 0xd65f_03c0),
+        (0x64, 0xaa1f_03e0),
+        (0x68, 0xd65f_03c0),
+        (0x6c, 0xd65f_03c0),
+        (0x70, 0xa940_4828),
+        (0x74, 0xa900_4808),
+        (0x78, 0xd65f_03c0),
+    ] {
+        mem.write_u32(witnesses + offset, word).unwrap();
+    }
+    for (offset, value) in [
+        (0x08, destroy),
+        (0x10, copy),
+        (0x18, copy),
+        (0x20, copy),
+        (0x28, copy),
+        (0x30, get_enum_tag),
+        (0x38, store_enum_tag),
+        (0x40, 16),
+        (0x48, 16),
+        (0x50, 7),
+        (0x58, 0),
+    ] {
+        mem.write_u64(witnesses + offset, value).unwrap();
+    }
+}
+
+fn format_swift_decimal(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else if value.is_finite() && value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        format!("{value:.0}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn install_locale_metadata(mem: &mut GuestMemory) -> u64 {
+    let metadata = wineglass_runtime::HEAP_BASE + wineglass_runtime::HEAP_SIZE - 0x3000;
+    let witnesses = metadata + 0x1000;
+    let code = metadata + 0x2000;
+    let get_enum_tag = code;
+    let store_enum_tag = code + 8;
+    mem.write_u32(get_enum_tag, 0x3940_2000).unwrap();
+    mem.write_u32(get_enum_tag + 4, 0xd65f_03c0).unwrap();
+    mem.write_u32(store_enum_tag, 0x3900_2001).unwrap();
+    mem.write_u32(store_enum_tag + 4, 0xd65f_03c0).unwrap();
+    mem.write_u64(metadata - 8, witnesses).unwrap();
+    mem.write_u64(witnesses + 0x30, get_enum_tag).unwrap();
+    mem.write_u64(witnesses + 0x38, store_enum_tag).unwrap();
+    mem.write_u64(witnesses + 0x40, 8).unwrap();
+    mem.write_u64(witnesses + 0x48, 8).unwrap();
+    mem.write_u64(witnesses + 0x50, 7).unwrap();
+    mem.write_u64(witnesses + 0x58, 0).unwrap();
+    metadata
+}
+
+fn append_to_swift_string(
+    self_ptr: u64,
+    suffix_x0: u64,
+    suffix_x1: u64,
+    state: &Arc<Mutex<FrameworkState>>,
+    mem: &mut GuestMemory,
+) {
+    let self_text = decode_swift_string_pair(
+        mem.read_u64(self_ptr).unwrap_or(0),
+        mem.read_u64(self_ptr + 8).unwrap_or(0),
+        mem,
+    );
+    let suffix = decode_swift_string_pair(suffix_x0, suffix_x1, mem);
+    let result = format!("{self_text}{suffix}");
+    let pair = if let Some(pair) = encode_swift_small_string(&result) {
+        pair
+    } else {
+        let mut g = state.lock().unwrap();
+        if g.guest_instance_bump == 0 {
+            g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+        }
+        let dst = g.guest_instance_bump;
+        let alloc_size = (((result.len() as u64).max(16)) + 15) & !15u64;
+        g.guest_instance_bump += alloc_size;
+        let _ = mem.write_bytes(dst, result.as_bytes());
+        (dst, result.len() as u64)
+    };
+    let _ = mem.write_u64(self_ptr, pair.0);
+    let _ = mem.write_u64(self_ptr + 8, pair.1);
+}
+
+fn encode_swift_small_string(text: &str) -> Option<(u64, u64)> {
+    if text.len() > 15 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..text.len()].copy_from_slice(text.as_bytes());
+    bytes[15] = 0xe0 | text.len() as u8;
+    Some((
+        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+    ))
+}
+
 /// Decode a Swift String passed by value in a register pair: small-string
 /// inline encoding (x0/x1 bytes, tag byte 0xF0|len at [15]) or heap
 /// buffer pointer + count.
@@ -2495,7 +2774,7 @@ fn decode_swift_string_pair(x0: u64, x1: u64, mem: &GuestMemory) -> String {
         .chain(x1.to_le_bytes().iter())
         .copied()
         .collect();
-    if bytes[15] & 0xF0 == 0xF0 {
+    if bytes[15] & 0xF0 == 0xF0 || bytes[15] & 0xE0 == 0xA0 || bytes[15] & 0xE0 == 0xE0 {
         let len = (bytes[15] & 0x0F) as usize;
         return String::from_utf8_lossy(&bytes[..len.min(15)]).into_owned();
     }

@@ -290,6 +290,13 @@ impl Machine {
                     self.cpu.pc = call_site;
                     return Ok(None);
                 }
+                Some(StubOutcome::Return3(v0, v1, v2)) => {
+                    self.cpu.x[0] = v0;
+                    self.cpu.x[1] = v1;
+                    self.cpu.x[2] = v2;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
                 Some(StubOutcome::ReturnFloat(bits)) => {
                     self.cpu.fp[0] = bits;
                     self.cpu.pc = call_site;
