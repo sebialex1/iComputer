@@ -107,14 +107,36 @@ impl Painter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowKind {
+    Library,
+    #[cfg(target_os = "linux")]
+    GameLog,
+}
+
 pub fn run(mut app: Launcher) -> Result<()> {
+    run_window(WindowKind::Library, move |ctx, light| {
+        app.set_system_light(light);
+        app.paint(ctx)
+    })
+}
+
+pub(crate) fn run_window(
+    kind: WindowKind,
+    mut paint: impl FnMut(&egui::Context, bool) -> crate::ui::WindowAction + 'static,
+) -> Result<()> {
+    let library = kind == WindowKind::Library;
     let events = EventLoopBuilder::<std::time::Instant>::with_user_event().build()?;
     let window = Arc::new(
         WindowBuilder::new()
-            .with_title("Wineglass")
+            .with_title(if library {
+                "Wineglass"
+            } else {
+                "Wineglass Game Log"
+            })
             .with_inner_size(LogicalSize::new(STARTUP[0], STARTUP[1]))
             .with_min_inner_size(LogicalSize::new(400., 235.))
-            .with_decorations(false)
+            .with_decorations(!library)
             .with_visible(false)
             .build(&events)?,
     );
@@ -130,9 +152,11 @@ pub fn run(mut app: Launcher) -> Result<()> {
         let _ = window.request_inner_size(target);
     }
     let ctx = launcher_context();
-    adjust_zoom(&ctx, &window);
-    #[cfg(windows)]
-    round_windows_corner(&window, true);
+    if library {
+        adjust_zoom(&ctx, &window);
+        #[cfg(windows)]
+        round_windows_corner(&window, true);
+    }
     let mut egui = egui_winit::State::new(
         ctx.clone(),
         egui::ViewportId::ROOT,
@@ -169,19 +193,26 @@ pub fn run(mut app: Launcher) -> Result<()> {
             let _ = proxy.send_event(at);
         }
     });
-    app.set_system_light(window.theme() == Some(Theme::Light));
+    let mut system_light = window.theme() == Some(Theme::Light);
     window.set_visible(true);
     window.request_redraw();
-    let mut next = std::time::Instant::now();
+    let mut next = Some(std::time::Instant::now());
     events.run(move |event, elwt| match event {
         Event::UserEvent(at) => {
-            next = next.min(at);
+            next = Some(next.map_or(at, |prev| prev.min(at)));
         }
         Event::AboutToWait => {
-            if std::time::Instant::now() >= next {
-                window.request_redraw();
+            if let Some(at) = next {
+                if std::time::Instant::now() >= at {
+                    window.request_redraw();
+                    next = None;
+                    elwt.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                } else {
+                    elwt.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at));
+                }
+            } else {
+                elwt.set_control_flow(winit::event_loop::ControlFlow::Wait);
             }
-            elwt.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
         }
         Event::WindowEvent { event, window_id } if window_id == window.id() => {
             if egui.on_window_event(&window, &event).repaint {
@@ -190,13 +221,15 @@ pub fn run(mut app: Launcher) -> Result<()> {
             match event {
                 WindowEvent::CloseRequested => elwt.exit(),
                 WindowEvent::ThemeChanged(theme) => {
-                    app.set_system_light(theme == Theme::Light);
+                    system_light = theme == Theme::Light;
                     window.request_redraw();
                 }
                 WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
-                    adjust_zoom(&ctx, &window);
-                    #[cfg(windows)]
-                    round_windows_corner(&window, false);
+                    if library {
+                        adjust_zoom(&ctx, &window);
+                        #[cfg(windows)]
+                        round_windows_corner(&window, false);
+                    }
                     config.width = sz.width;
                     config.height = sz.height;
                     surface.configure(&painter.device, &config);
@@ -205,7 +238,7 @@ pub fn run(mut app: Launcher) -> Result<()> {
                 WindowEvent::RedrawRequested => {
                     let mut a = Default::default();
                     let out = ctx.run(egui.take_egui_input(&window), |ctx| {
-                        a = app.paint(ctx);
+                        a = paint(ctx, system_light);
                     });
                     if a.close {
                         elwt.exit();
@@ -224,9 +257,13 @@ pub fn run(mut app: Launcher) -> Result<()> {
                         .viewport_output
                         .get(&egui::ViewportId::ROOT)
                         .map(|p| p.repaint_delay)
-                        .unwrap_or(std::time::Duration::from_secs(2))
-                        .min(std::time::Duration::from_secs(2));
-                    next = std::time::Instant::now() + delay;
+                        .unwrap_or(std::time::Duration::MAX);
+                    let delay = if library {
+                        delay.min(std::time::Duration::from_secs(2))
+                    } else {
+                        delay
+                    };
+                    next = std::time::Instant::now().checked_add(delay);
                     egui.handle_platform_output(&window, out.platform_output.clone());
                     let tex = match surface.get_current_texture() {
                         Ok(tex) => tex,

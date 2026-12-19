@@ -31,7 +31,7 @@ The test suite includes a fake child that captures arguments and environment. `-
 
 Use --profile <JSON file> to keep a demo setup separate from the default launcher preferences. Developer settings can override the next launch's startup step limit (1 to 200,000,000); by default Wineglass chooses its own limit.
 
-On Windows, Developer → Game log console is on by default. It opens a separate, read-only view of that launch's runtime log. Closing this console asks that game to close normally so it can save. It does not close the launcher.
+On Windows and Linux, **Developer → Game log console** is on by default. It opens a separate, read-only view of that launch’s runtime log. On Linux this is a native window, not a terminal: closing it leaves both the game and launcher running. On Windows, closing the console requests a normal game shutdown; it never closes the launcher.
 
 For single-file release builds, see [packaging/README.md](packaging/README.md). Those packages include their matching runtime and do not contain IPAs.
 

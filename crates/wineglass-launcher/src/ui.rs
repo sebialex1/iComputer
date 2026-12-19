@@ -349,8 +349,8 @@ impl Launcher {
             return;
         }
         let started = SystemTime::now();
-        let show_console = cfg!(windows) && self.prefs.game_log_console;
-        let close_link = show_console
+        let show_console = cfg!(any(windows, target_os = "linux")) && self.prefs.game_log_console;
+        let close_link = (cfg!(windows) && show_console)
             .then(crate::console_close::CloseLink::new)
             .transpose();
         let close_warning = close_link.as_ref().err().is_some();
@@ -365,11 +365,7 @@ impl Launcher {
                 cmd.spawn().map_err(anyhow::Error::from)
             }) {
             Ok(child) => {
-                let target = LogTarget::enabled(
-                    cfg!(windows) && self.prefs.game_log_console,
-                    child.id(),
-                    started,
-                );
+                let target = LogTarget::enabled(show_console, child.id(), started);
                 self.child = Some(child);
                 self.close_link = close_link;
                 self.detail = None;

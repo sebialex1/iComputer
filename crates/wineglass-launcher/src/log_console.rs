@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use wineglass_launcher::LogTarget;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[path = "log_console_filter.rs"]
 mod filter;
+#[cfg(any(target_os = "linux", test))]
+#[path = "log_console_view.rs"]
+mod view;
 
 #[cfg(windows)]
 pub fn open(target: LogTarget, link: Option<&str>) -> Result<()> {
@@ -20,7 +23,27 @@ pub fn open(target: LogTarget, link: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn open(target: LogTarget, _: Option<&str>) -> Result<()> {
+    use std::process::{Command, Stdio};
+    // Spawn a sibling viewer with a fixed session token, never a shell or a
+    // user-configured terminal command. Reap it without blocking the launcher.
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--log-view")
+        .arg(target.encode())
+        .stdin(Stdio::null())
+        .spawn()
+        .context("Could not start the Wineglass log viewer")?;
+    std::thread::Builder::new()
+        .name("log-view-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .context("Could not watch the Wineglass log viewer")?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn open(_: LogTarget, _: Option<&str>) -> Result<()> {
     Ok(())
 }
@@ -170,7 +193,23 @@ pub fn run(target: LogTarget, link: Option<&str>) -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn run(target: LogTarget, link: Option<&str>) -> Result<()> {
+    anyhow::ensure!(link.is_none(), "Close links are not supported on Linux");
+    let paths = directories::ProjectDirs::from("", "Wineglass", "Wineglass")
+        .context("No Wineglass logs directory")?;
+    let mut view = view::LogView::new(
+        paths.data_local_dir().join("logs"),
+        target,
+        std::time::Instant::now(),
+    );
+    crate::native::run_window(crate::native::WindowKind::GameLog, move |ctx, _| {
+        view.paint(ctx);
+        Default::default()
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn run(_: LogTarget, _: Option<&str>) -> Result<()> {
-    anyhow::bail!("The separate console is currently Windows-only")
+    anyhow::bail!("The separate game log window is not supported on this platform")
 }

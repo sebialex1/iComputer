@@ -169,6 +169,7 @@ impl LogTail {
                 output.push(ch);
                 if ch == '\n' {
                     self.finished |= self.last_line.starts_with("Worker exit code: ")
+                        || self.last_line.starts_with("Worker exit status: ")
                         || self.last_line.starts_with("Worker signal: ");
                     self.last_line.clear();
                 } else if self.last_line.len() < 128 {

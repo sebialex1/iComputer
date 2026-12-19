@@ -311,7 +311,7 @@ mod tests {
     }
 }
 fn developer(app: &mut Launcher, ui: &mut Ui) {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         row(ui, app.color, "Game log console", |ui| {
             toggle(ui, &mut app.prefs.game_log_console, app.color)
                 .on_hover_text("Open a separate read-only log window on the next launch");
