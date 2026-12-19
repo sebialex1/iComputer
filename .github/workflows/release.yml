@@ -1,88 +1,238 @@
-name: Release
+name: Wineglass release
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
+# Maintainers must configure a tag ruleset that restricts creation, updates and
+# deletion of v* tags. Unprotected tags are not a release authorization.
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: wineglass-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.0'
 
 jobs:
-  build:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  validate:
+    name: Validate protected version tag
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && !github.event.deleted && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux Vulkan / windowing deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libwayland-dev libxkbcommon-dev libx11-dev
-
-      - name: Build release binaries
-        run: cargo build --release -p wineglass-cli --bins
-
-      - name: Package Linux release archive
-        if: runner.os == 'Linux'
+      - name: Require a stable tag on default-branch history
+        id: tag
         shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          mkdir -p dist/wineglass-linux-x86_64/fixtures
-          cp target/release/wineglass target/release/icomputer dist/wineglass-linux-x86_64/
-          cp fixtures/hello.macho fixtures/cfixture.macho fixtures/calc_guest.macho dist/wineglass-linux-x86_64/fixtures/
-          cp README.md dist/wineglass-linux-x86_64/
-          for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
-            [ -f "$f" ] && cp "$f" dist/wineglass-linux-x86_64/ || true
-          done
-          tar -czf dist/wineglass-linux-x86_64.tar.gz -C dist wineglass-linux-x86_64
+          set -euo pipefail
+          test "$GITHUB_REF_PROTECTED" = true
+          version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$GITHUB_REF_NAME" =~ $version_re && ${#GITHUB_REF_NAME} -le 40 ]] || {
+            echo "Expected a stable version tag of the form vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          }
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
+          commit=$(git rev-parse --verify "refs/tags/${GITHUB_REF_NAME}^{commit}")
+          event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" = "$event_commit" ]]
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"
+          printf 'commit=%s\ntag=%s\n' "$commit" "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Package Windows release archive
-        if: runner.os == 'Windows'
+  windows:
+    name: Test and build Windows single executable
+    needs: validate
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.asset.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+
+      - name: Test and compile standalone executable
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist/wineglass-windows-x86_64/fixtures" | Out-Null
-          Copy-Item target/release/wineglass.exe, target/release/icomputer.exe "dist/wineglass-windows-x86_64/"
-          Copy-Item fixtures/hello.macho, fixtures/cfixture.macho, fixtures/calc_guest.macho "dist/wineglass-windows-x86_64/fixtures/"
-          Copy-Item README.md "dist/wineglass-windows-x86_64/"
-          foreach ($f in @("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
-            if (Test-Path $f) { Copy-Item $f "dist/wineglass-windows-x86_64/" }
-          }
-          Compress-Archive -Path "dist/wineglass-windows-x86_64/*" -DestinationPath "dist/wineglass-windows-x86_64.zip" -Force
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace
+          cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
+          cargo build --locked --release -p wineglass-cli --bin icomputer
+          $env:WINEGLASS_EMBED_RUNTIME = (Resolve-Path -LiteralPath 'target/release/icomputer.exe').Path
+          cargo build --locked --release --manifest-path crates/wineglass-launcher/Cargo.toml --features bundled-runtime
 
-      - name: Upload release asset artifact
-        uses: actions/upload-artifact@v4
+      - name: Stage and verify the single-file distribution
+        id: asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'wineglass-windows'
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          $asset = Join-Path $dist 'Wineglass-Windows-x86_64.exe'
+          Copy-Item -LiteralPath 'crates/wineglass-launcher/target/release/wineglass-launcher.exe' -Destination $asset
+          $process = Start-Process -FilePath $asset -ArgumentList '--verify-bundle' -WorkingDirectory $dist -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Windows bundle verification failed: $($process.ExitCode)" }
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: release-${{ runner.os }}
-          path: |
-            dist/wineglass-linux-x86_64.tar.gz
-            dist/wineglass-windows-x86_64.zip
+          name: wineglass-release-windows
+          path: ${{ runner.temp }}/wineglass-windows/Wineglass-Windows-x86_64.exe
           if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Test and build Linux AppImage
+    needs: validate
+    # Keep the older glibc build floor while this hosted image is supported.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.asset.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
+            libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers patchelf pkg-config
+
+      - name: Test and compile AppImage components
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace
+          cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
+          cargo build --locked --release -p wineglass-cli --bin icomputer
+          WINEGLASS_EMBED_RUNTIME="$(realpath target/release/icomputer)" \
+            cargo build --locked --release --manifest-path crates/wineglass-launcher/Cargo.toml --features bundled-runtime
+
+      - name: Stage and verify a FUSE-free AppImage
+        id: asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/wineglass-tools.XXXXXX")
+          dist="$RUNNER_TEMP/wineglass-linux"
+          mkdir "$dist"
+          asset="$dist/Wineglass-Linux-x86_64.AppImage"
+
+          download() {
+            local url="$1" path="$2" sha="$3"
+            curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+              --proto '=https' --proto-redir '=https' --output "$path" "$url"
+            printf '%s  %s\n' "$sha" "$path" | sha256sum --status -c -
+          }
+
+          # SHA-256 values come from the corresponding official GitHub release assets.
+          download https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage \
+            "$tools/linuxdeploy" c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          download https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+            "$tools/appimagetool" ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          download https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+            "$tools/runtime-x86_64" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          chmod +x "$tools/linuxdeploy" "$tools/appimagetool"
+
+          LINUXDEPLOY="$tools/linuxdeploy" APPIMAGETOOL="$tools/appimagetool" \
+            APPIMAGE_RUNTIME="$tools/runtime-x86_64" \
+            bash crates/wineglass-launcher/packaging/build-appimage.sh \
+              target/release/icomputer crates/wineglass-launcher/target/release/wineglass-launcher "$asset"
+          (
+            cd "$dist"
+            env -u DISPLAY -u WAYLAND_DISPLAY APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --verify-bundle
+          )
+          read -r hash _ < <(sha256sum "$asset")
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wineglass-release-linux
+          path: ${{ runner.temp }}/wineglass-linux/Wineglass-Linux-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish both verified Wineglass distributions
+    needs: [validate, windows, linux]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
+      # No source checkout, PR artifacts, caches or extracted-code execution.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          path: release-assets
-          merge-multiple: true
+          name: wineglass-release-windows
+          path: ${{ runner.temp }}/release-assets/windows
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          files: |
-            release-assets/wineglass-linux-x86_64.tar.gz
-            release-assets/wineglass-windows-x86_64.zip
-          generate_release_notes: true
+          name: wineglass-release-linux
+          path: ${{ runner.temp }}/release-assets/linux
+
+      - name: Check both assets against their build hashes
+        shell: bash
+        env:
+          WINDOWS_SHA: ${{ needs.windows.outputs.sha256 }}
+          LINUX_SHA: ${{ needs.linux.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          [[ "$WINDOWS_SHA" =~ ^[0-9a-f]{64}$ && "$LINUX_SHA" =~ ^[0-9a-f]{64}$ ]]
+          win=windows/Wineglass-Windows-x86_64.exe
+          linux=linux/Wineglass-Linux-x86_64.AppImage
+          [[ -f "$win" && -s "$win" && ! -L "$win" && -f "$linux" && -s "$linux" && ! -L "$linux" ]]
+          printf '%s  %s\n%s  %s\n' "$WINDOWS_SHA" "$win" "$LINUX_SHA" "$linux" | sha256sum -c -
+
+      - name: Create GitHub Release without creating or changing the tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+
+          # Verify the same protected tag still refers to the tested commit.
+          read -r object_type object_sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + " " + .object.sha')
+          [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$object_type" = tag ]]; then
+            read -r object_type object_sha < <(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" --jq '.object.type + " " + .object.sha')
+          fi
+          [[ "$object_type" = commit && "$object_sha" = "$EXPECTED_COMMIT" ]]
+
+          cd "$RUNNER_TEMP/release-assets"
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Wineglass $RELEASE_TAG" --generate-notes "$RELEASE_TAG" \
+            windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage
