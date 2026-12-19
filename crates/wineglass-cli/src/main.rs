@@ -1,9 +1,10 @@
-//! iComputer / Wineglass CLI.
-//!
-//! The user-facing product is the graphical app window (`run` without
-//! `--headless`). Terminal output is debug logging only.
+// iComputer / Wineglass CLI.
+//
+// The user-facing product is the graphical app window (`run` without
+// `--headless`). Terminal output is debug logging only.
 
 mod bundle;
+mod launcher;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,7 @@ fn print_help() {
         "iComputer (Wineglass) — clean-room iOS app translation layer (phase 1)\n\
 \n\
 USAGE:\n\
+  icomputer [App.ipa|App.app]             open picker or launch a bundle\n\
   wineglass doctor\n\
   wineglass inspect <binary>\n\
   wineglass run <binary|App.app|App.ipa> [--headless] [--allow-local-network]\n\
@@ -51,9 +53,11 @@ COMMANDS:\n\
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        print_help();
-        return ExitCode::from(2);
+    if args.is_empty() || launcher::is_bundle(&args[0]) {
+        return launcher::start(&args, true);
+    }
+    if args[0] == "run" && args[1..].iter().any(|a| launcher::is_bundle(a)) {
+        return launcher::start(&args[1..], false);
     }
     match args[0].as_str() {
         "doctor" => doctor(),
@@ -64,7 +68,7 @@ fn main() -> ExitCode {
             };
             inspect(path)
         }
-        "run" => run_cmd(&args[1..]),
+        "--bundle-worker" | "run" => run_cmd(&args[1..]),
         "-h" | "--help" | "help" => {
             print_help();
             ExitCode::SUCCESS
@@ -219,6 +223,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     };
 
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    let bundled = container.is_some();
     fw_state.lock().unwrap().container = container;
     fw_state.lock().unwrap().network_policy.allow_local_network = allow_local_network;
     let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
@@ -442,7 +447,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     );
                 }
             }
-            if headless {
+            if bundled || headless {
                 return ExitCode::from(1);
             }
             let missing = plan.missing_imports.clone();

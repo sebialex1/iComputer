@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "icomputer"
-path = "src/main.rs"
+path = "src/icomputer.rs"
 
 [dependencies]
 wineglass-macho = { path = "../wineglass-macho" }
