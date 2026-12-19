@@ -639,6 +639,26 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             StubOutcome::Return(0)
         }),
     );
+    // No AudioUnit providers yet. Let guests choose their no-device path.
+    registry.register(
+        "AudioComponentFindNext",
+        stub_handler(|_, _, _| {
+            eprintln!("[compatibility] AudioToolbox has no registered output components");
+            StubOutcome::Return(0)
+        }),
+    );
+    for name in [
+        "AudioOutputUnitStop",
+        "AudioUnitUninitialize",
+        "AudioComponentInstanceDispose",
+        "AudioUnitSetProperty",
+        "AudioOutputUnitStart",
+    ] {
+        registry.register(
+            name,
+            stub_handler(|_, _, _| StubOutcome::Return((-50i32) as u32 as u64)),
+        );
+    }
     // ---- NSLog -----------------------------------------------------------
     {
         let st = state.clone();

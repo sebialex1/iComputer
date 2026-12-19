@@ -6,6 +6,13 @@ const RENDERBUFFER: u32 = 0x8d41;
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     next: u32,
+    caps: std::collections::HashSet<u32>,
+    blend: (u32, u32),
+    clear: [f32; 4],
+    viewport: Option<[i32; 4]>,
+    depth_func: u32,
+    depth_clear: f32,
+    scissor: [i32; 4],
     bound: HashMap<u32, u32>,
     attachments: HashMap<(u32, u32), u32>,
     error: u32,
@@ -43,6 +50,17 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         ("glBindFramebuffer", FRAMEBUFFER),
         ("glBindRenderbuffer", RENDERBUFFER),
         ("glFramebufferRenderbuffer", FRAMEBUFFER),
+        ("glEnable", 0),
+        ("glDisable", 0),
+        ("glIsEnabled", 0),
+        ("glBlendFunc", 0),
+        ("glDepthFunc", 0),
+        ("glClearDepthf", 0),
+        ("glViewport", 0),
+        ("glScissor", 0),
+        ("glClearColor", 0),
+        ("glGetString", 0),
+        ("glGetIntegerv", 0),
         ("glGetError", 0),
     ] {
         let st = state.clone();
@@ -57,6 +75,56 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                 let ctx = g.gl.entry(id).or_default();
                 let arg = a.args.map(|v| v as u32);
                 match name {
+                    "glEnable" => {
+                        ctx.caps.insert(arg[0]);
+                    }
+                    "glDisable" => {
+                        ctx.caps.remove(&arg[0]);
+                    }
+                    "glIsEnabled" => return StubOutcome::Return(ctx.caps.contains(&arg[0]) as u64),
+                    "glBlendFunc" => ctx.blend = (arg[0], arg[1]),
+                    "glDepthFunc" => ctx.depth_func = arg[0],
+                    "glClearDepthf" => ctx.depth_clear = f32::from_bits(a.fp[0] as u32),
+                    "glViewport" => ctx.viewport = Some(std::array::from_fn(|i| arg[i] as i32)),
+                    "glScissor" => ctx.scissor = std::array::from_fn(|i| arg[i] as i32),
+                    "glClearColor" => {
+                        ctx.clear =
+                            std::array::from_fn(|i| f32::from_bits(a.fp[i] as u32).clamp(0., 1.))
+                    }
+                    "glGetString" => {
+                        let (offset, text) = match arg[0] {
+                            0x1f00 => (0, "Wineglass"),
+                            0x1f01 => (128, "Wineglass Vulkan"),
+                            0x1f02 => (256, "OpenGL ES 2.0 Wineglass (partial)"),
+                            0x1f03 => (384, ""),
+                            0x8b8c => (512, "OpenGL ES GLSL ES 1.00 (partial)"),
+                            _ => {
+                                ctx.fail(0x500);
+                                return StubOutcome::Return(0);
+                            }
+                        };
+                        let ptr = wineglass_runtime::HEAP_BASE + 0x800 + offset;
+                        if mem
+                            .write_bytes(ptr, format!("{text}\0").as_bytes())
+                            .is_err()
+                        {
+                            return StubOutcome::Return(0);
+                        }
+                        return StubOutcome::Return(ptr);
+                    }
+                    "glGetIntegerv" => {
+                        let v = match arg[0] {
+                            0x8ca6 => ctx.bound.get(&FRAMEBUFFER).copied().unwrap_or(0),
+                            0x8ca7 => ctx.bound.get(&RENDERBUFFER).copied().unwrap_or(0),
+                            0xd33 | 0x84e8 => 4096,
+                            0x8872 | 0x8869 | 0x8b4d => 8,
+                            _ => {
+                                ctx.fail(0x500);
+                                return StubOutcome::Return(0);
+                            }
+                        };
+                        let _ = mem.write_u32(a.args[1], v);
+                    }
                     "glGetError" => {
                         return StubOutcome::Return(std::mem::take(&mut ctx.error) as u64)
                     }
