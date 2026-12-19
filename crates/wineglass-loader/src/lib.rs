@@ -220,6 +220,26 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     Ok(Machine::new(cpu, memory, stubs, plan.resolved_imports))
 }
 
+/// Run S_MOD_INIT_FUNC_POINTERS in image order after binding and before main.
+pub fn initialize(
+    macho: &MachO,
+    machine: &mut Machine,
+) -> std::result::Result<(), wineglass_runtime::ExecError> {
+    let args = [machine.cpu.x[0], machine.cpu.x[1], machine.cpu.x[2], 0, 0];
+    for section in macho.sections.iter().filter(|s| s.flags & 0xff == 9) {
+        let count = section.size / 8;
+        for i in 0..count {
+            let addr = machine.memory.read_u64(section.addr.wrapping_add(i * 8))?;
+            eprintln!(
+                "[wineglass:loader] initializer {}/{count} at {addr:#x}",
+                i + 1
+            );
+            machine.call_guest(addr, &args, &[], 1_000_000)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

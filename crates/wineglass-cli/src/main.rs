@@ -249,8 +249,21 @@ fn run_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    for section in macho
+        .sections
+        .iter()
+        .filter(|s| s.name == "__objc_classlist")
+    {
+        fw_state
+            .lock()
+            .unwrap()
+            .index_classes(&machine.memory, section.addr, section.size);
+    }
     machine.trace = std::env::var_os("WINEGLASS_TRACE").is_some();
-    let outcome = machine.run(10_000_000);
+    // C++ app startup includes resource indexing after static initialization.
+    let budget = if bundled { 100_000_000 } else { 10_000_000 };
+    let outcome =
+        wineglass_loader::initialize(&macho, &mut machine).and_then(|_| machine.run(budget));
     let title = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -265,6 +278,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 out.stub_log.len(),
                 out.missing_imports
             );
+            if bundled {
+                let state = fw_state.lock().unwrap();
+                if state.app_launched && state.key_window.is_none() {
+                    eprintln!("[compatibility] launch blocker: UIApplicationMain returned without a key UIWindow");
+                    return ExitCode::FAILURE;
+                }
+            }
             if headless {
                 print!("{}", out.stdout);
                 // A UIKit delegate returns BOOL for didFinishLaunching, not a process status.
@@ -435,7 +455,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("[compatibility] launch blocker: {e}");
+            eprintln!(
+                "[compatibility] launch blocker: {e} ({} steps, pc={:#x})",
+                machine.steps, machine.cpu.pc
+            );
             for imp in &macho.imports {
                 if plan.missing_imports.contains(&imp.name) {
                     eprintln!(
