@@ -1,50 +1,28 @@
-# Performance targets
+# Performance and diagnostics
 
-## Hardware baselines
+Measure the guest, the native renderer, and input separately. A slow guest update can hold an old frame on screen while the native window is otherwise healthy. A first-use texture conversion can also stall one host frame without affecting sustained gameplay.
 
-| Tier | CPU | GPU | Expectation |
-|---|---|---|---|
-| Floor (must be smooth) | Intel i3-8100 (4 cores, AVX2, no AVX-512) | NVIDIA RTX 2060 6 GB | Phase-4 calculator feels native |
-| Comfortable (should fly) | AMD Ryzen 7 5700X | AMD RX 6700 XT | Headroom for heavier UI apps |
+## Current execution model
 
-Design rule: if it runs smoothly on the floor, it is acceptable. Phase 1 was
-developed and verified on exactly the floor machine (i3-8100 + RTX 2060).
+Wineglass interprets ARM64 instructions and caches raw instruction words. It does not generate or cache native JIT code. A release build reduces host-side overhead, but does not remove work done by the app itself.
 
-## Graphics baseline
+Guest display links pace callbacks. The renderer wakes for new frames and presents through Vulkan; it can coalesce publications when the host is busy. Turning off VSync where supported does not speed up guest logic or bypass the app's own pacing. Guest drawable density changes pixel work independently of native window size.
 
-Vulkan 1.3 **common features only**. The shell requests the wgpu Vulkan
-backend explicitly and uses no vendor extensions, no ray tracing, no
-mesh/fragment-shader extensions. A 390×844 surface at 60 fps is trivial for
-either GPU tier; the budget belongs to CPU translation, not pixels.
+Hardware examples from early development are not minimum requirements or performance guarantees. Use `wineglass doctor` to check the host's reported Vulkan adapter and CPU features, then measure the app path that matters. See [Launcher settings](LAUNCHER-SETTINGS.md) for display controls.
 
-## CPU translation strategy
+## Opt-in traces
 
-- **Phase 1:** interpreter subset (correctness first; step-capped).
-- **Phase 1.1+:** Dynarmic JIT (ARM64 → x86-64). Translation blocks cached
-  by guest pc; the debug overlay reports FPS so JIT wins are visible.
-  Self-modifying guest code must invalidate cached blocks (Dynarmic hooks).
-- Interpreter/JIT share the same `GuestMemory` and stub-address dispatch,
-  so performance work never changes stub semantics.
+Set only the flags needed for the next run. These are diagnostics, not performance switches.
 
-## Objective-C dispatch
+| Flag | Measures |
+|---|---|
+| `WINEGLASS_FRAME_STUTTER_TRACE=1` | Guest publication and host submission cadence, frame gaps, skipped work, and publication age |
+| `WINEGLASS_HOST_FRAME_TRACE=1` | Slow native redraw phases, including UI content, texture updates, and surface acquire/submit |
+| `WINEGLASS_GUEST_CALLBACK_PROFILE=1` | Slow display callbacks, guest instruction counts, sampled address pages, and bounded stub timings |
+| `WINEGLASS_RESOURCE_PHASE_TRACE=1` | Startup/warmup and slow live batches: image decode, plist parsing/bridge, and GLES texture uploads with null versus pixel data |
+| `WINEGLASS_INPUT_STAGE_TRACE=1` | Native event receipt to queue, queue to guest, and guest input-service duration |
+| `WINEGLASS_GLES_PRESENT_SUMMARY=1` | A frame and draw-batch summary at most every two seconds |
 
-`objc_msgSend` is the hottest path in real UIKit apps. Phase-3 design:
-selector interning to small integers (already the registry's model), a
-direct-mapped dispatch cache keyed by (class, selector), and IMP pointers
-resolved at registration time — the standard runtime shape, implemented
-clean-room from public behaviour.
+The resource trace records counts, bytes, and elapsed time, not asset names or contents in its new summary lines. Timing caps mean that only the stated number of calls were measured. A hot guest address is a sampling result, not a full call trace. Debug logs can still contain private data outside these summaries.
 
-## Frame pacing
-
-The shell renders on redraw with a mailbox/fifo present mode, measures FPS
-with an EMA shown in the debug overlay, and targets a steady 60 Hz for UI
-scenes. Guest animation timers (later `CADisplayLink`-equivalent) will be
-paced against the same clock; touch input is delivered on the shell's event
-turn, not from a polling thread.
-
-## What we will measure
-
-- `wineglass doctor` reports CPU features (AVX2 etc.) and the Vulkan device
-  so "slow" reports start from facts.
-- Per-phase: hello fixture steps/sec (interpreter baseline), then the same
-  under Dynarmic; calculator input-to-photon feel on the floor GPU.
+For a reproducible report, note the build, host/GPU, app version, guest display scale, and whether the slowdown is at startup, first level entry, first death/restart, or during sustained play. Compare equivalent actions and settings. Do not present synthetic benchmark speedups as whole-game improvements.

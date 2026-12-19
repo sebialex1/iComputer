@@ -18,6 +18,7 @@ path = "src/icomputer.rs"
 wineglass-macho = { path = "../wineglass-macho" }
 wineglass-runtime = { path = "../wineglass-runtime" }
 wineglass-loader = { path = "../wineglass-loader" }
+wineglass-host = { path = "../wineglass-host" }
 wineglass-frameworks = { path = "../wineglass-frameworks" }
 wineglass-graphics = { path = "../wineglass-graphics" }
 zip = { version = "4", default-features = false, features = ["deflate"] }

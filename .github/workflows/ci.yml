@@ -2,98 +2,69 @@ name: CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.0'
 
 jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2025]
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          components: rustfmt
+          persist-credentials: false
 
-      - name: Install Linux Vulkan / windowing deps
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt
+
+      - name: Install Linux build and Vulkan dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libwayland-dev libxkbcommon-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
+            libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers pkg-config
 
       - name: rustfmt check
         run: cargo fmt --all -- --check
 
       - name: Build workspace
-        run: cargo build --workspace
+        run: cargo build --locked --workspace
 
-      - name: Test workspace
-        run: cargo test --workspace
+      - name: Test workspace and launcher
+        shell: bash
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
+
+      - name: Test AppImage staging without FUSE or packaging downloads
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash crates/wineglass-launcher/packaging/test-appimage-layout.sh
 
       - name: Doctor smoke test
         shell: bash
-        run: cargo run -p wineglass-cli -- doctor
+        run: cargo run --locked -p wineglass-cli --bin wineglass -- doctor
 
-      - name: Inspect + headless hello (Linux + Windows)
+      - name: Inspect and run the checked-in hello fixture
         shell: bash
         run: |
-          cargo run -p wineglass-cli -- inspect fixtures/hello.macho
-          out=$(cargo run -q -p wineglass-cli -- run fixtures/hello.macho --headless)
+          cargo run --locked -p wineglass-cli --bin wineglass -- inspect fixtures/hello.macho
+          out=$(cargo run --locked -q -p wineglass-cli --bin wineglass -- run fixtures/hello.macho --headless)
           echo "guest stdout: $out"
           test "$out" = "hello from iOS"
 
       - name: Build release binaries
-        run: cargo build --release -p wineglass-cli --bins
-
-      - name: Package Linux artifact
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          SHA="${GITHUB_SHA::7}"
-          PKG="wineglass-linux-x86_64-${SHA}"
-          mkdir -p "dist/${PKG}/fixtures"
-          cp target/release/wineglass target/release/icomputer "dist/${PKG}/"
-          cp fixtures/hello.macho fixtures/cfixture.macho fixtures/calc_guest.macho "dist/${PKG}/fixtures/"
-          cp README.md "dist/${PKG}/"
-          for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
-            [ -f "$f" ] && cp "$f" "dist/${PKG}/" || true
-          done
-          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
-          ls -lh "dist/${PKG}.tar.gz"
-
-      - name: Upload Linux artifact
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: wineglass-linux-x86_64-${{ github.sha }}
-          path: dist/wineglass-linux-x86_64-*.tar.gz
-          if-no-files-found: error
-
-      - name: Package Windows artifact
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $sha = $env:GITHUB_SHA.Substring(0, 7)
-          $pkg = "wineglass-windows-x86_64-$sha"
-          New-Item -ItemType Directory -Force -Path "dist/$pkg/fixtures" | Out-Null
-          Copy-Item target/release/wineglass.exe, target/release/icomputer.exe "dist/$pkg/"
-          Copy-Item fixtures/hello.macho, fixtures/cfixture.macho, fixtures/calc_guest.macho "dist/$pkg/fixtures/"
-          Copy-Item README.md "dist/$pkg/"
-          foreach ($f in @("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
-            if (Test-Path $f) { Copy-Item $f "dist/$pkg/" }
-          }
-          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
-          Get-Item "dist/$pkg.zip"
-
-      - name: Upload Windows artifact
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: wineglass-windows-x86_64-${{ github.sha }}
-          path: dist/wineglass-windows-x86_64-*.zip
-          if-no-files-found: error
+        run: cargo build --locked --release -p wineglass-cli --bins

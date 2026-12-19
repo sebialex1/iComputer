@@ -1,4 +1,7 @@
 //! arm64 libc++ alternate String layout. Bytes are not required to be UTF-8.
+mod nothrow;
+mod sort_i32;
+
 use super::*;
 use std::sync::{Arc, Mutex};
 
@@ -14,12 +17,41 @@ fn read(mem: &GuestMemory, obj: u64) -> Option<Vec<u8>> {
     mem.read_bytes(mem.read_u64(obj).ok()?, n as usize).ok()
 }
 
+fn find_byte(mem: &GuestMemory, obj: u64, needle: u8, pos: u64) -> Option<u64> {
+    let repr = mem.read_array::<24>(obj).ok()?;
+    if repr[23] & 128 == 0 {
+        let len = u64::from(repr[23]);
+        if len > 22 || pos >= len {
+            return None;
+        }
+        return repr[pos as usize..len as usize]
+            .iter()
+            .position(|&b| b == needle)
+            .map(|offset| pos + offset as u64);
+    }
+    let len = u64::from_le_bytes(repr[8..16].try_into().unwrap());
+    if len > HEAP_SIZE {
+        return None;
+    }
+    let base = u64::from_le_bytes(repr[..8].try_into().unwrap());
+    mem.find_byte(base, len, pos, needle).ok().flatten()
+}
+
+fn short_repr(data: &[u8]) -> Option<[u8; 24]> {
+    if data.len() > 22 {
+        return None;
+    }
+    let mut inline = [0; 24];
+    inline[..data.len()].copy_from_slice(data);
+    inline[23] = data.len() as u8;
+    Some(inline)
+}
+
 fn assign(mem: &mut GuestMemory, heap: &mut HeapState, obj: u64, data: &[u8]) -> Option<()> {
     let old = mem.read_bytes(obj, 24).ok()?;
     let mut b = [0; 24];
-    if data.len() <= 22 {
-        b[..data.len()].copy_from_slice(data);
-        b[23] = data.len() as u8;
+    if let Some(inline) = short_repr(data) {
+        b = inline;
     } else {
         let n = data.len() as u64;
         let cap = (n + 16) & !15;
@@ -37,6 +69,110 @@ fn assign(mem: &mut GuestMemory, heap: &mut HeapState, obj: u64, data: &[u8]) ->
         heap.free(mem.read_u64(obj).ok()?);
     }
     mem.write_bytes(obj, &b).ok()
+}
+
+// Resize changes the logical byte count, not the encoding. In particular,
+// a stream can resize to NUL-fill, then write binary bytes into the result.
+fn resize(
+    mem: &mut GuestMemory,
+    heap: &Mutex<HeapState>,
+    object: u64,
+    new_len: u64,
+    byte: u8,
+) -> Result<(), &'static str> {
+    const LONG: u64 = 1 << 63;
+    const CHUNK: u64 = 4096;
+    if new_len >= HEAP_SIZE {
+        return Err("length_error (guest C++ exceptions are not emulated)");
+    }
+
+    let mut repr: [u8; 24] = mem
+        .read_bytes(object, 24)
+        .map_err(|_| "invalid string object")?
+        .try_into()
+        .expect("string header width");
+    let is_long = repr[23] & 128 != 0;
+    let (ptr, len, cap) = if is_long {
+        let ptr = u64::from_le_bytes(repr[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(repr[8..16].try_into().unwrap());
+        let cap = u64::from_le_bytes(repr[16..24].try_into().unwrap()) & !LONG;
+        if ptr == 0
+            || cap > HEAP_SIZE
+            || len >= cap
+            || !mem.is_mapped(ptr, cap)
+            || (ptr < object + 24 && object < ptr + cap)
+        {
+            return Err("invalid long string storage");
+        }
+        (ptr, len, cap)
+    } else {
+        let len = u64::from(repr[23]);
+        if len > 22 {
+            return Err("invalid short string length");
+        }
+        (object, len, 23)
+    };
+    if new_len == len {
+        return Ok(());
+    }
+    if !is_long && new_len < cap {
+        if new_len > len {
+            repr[len as usize..new_len as usize].fill(byte);
+        }
+        repr[new_len as usize] = 0;
+        repr[23] = new_len as u8;
+        return mem
+            .write_bytes(object, &repr)
+            .map_err(|_| "invalid string object");
+    }
+
+    let write_tail = |mem: &mut GuestMemory, base| {
+        let bytes = [byte; CHUNK as usize];
+        let mut offset = len;
+        while offset < new_len {
+            let count = (new_len - offset).min(CHUNK);
+            mem.write_bytes(base + offset, &bytes[..count as usize])?;
+            offset += count;
+        }
+        mem.write_bytes(base + new_len, &[0])
+    };
+    if new_len < cap {
+        write_tail(mem, ptr).map_err(|_| "invalid long string storage")?;
+        return mem
+            .write_u64(object + 8, new_len)
+            .map_err(|_| "invalid string object");
+    }
+
+    // The guest heap length includes the trailing NUL. Keep the old buffer
+    // intact until the new contents, terminator, and header are installed.
+    let new_cap = (new_len + 16) & !15;
+    let mut heap = heap.lock().unwrap();
+    let new_ptr = heap.alloc(new_cap);
+    if new_ptr == 0 {
+        return Err("bad_alloc (guest C++ exceptions are not emulated)");
+    }
+    let publish = (|| {
+        let mut offset = 0;
+        while offset < len {
+            let count = (len - offset).min(CHUNK);
+            let copy = mem.read_bytes(ptr + offset, count as usize)?;
+            mem.write_bytes(new_ptr + offset, &copy)?;
+            offset += count;
+        }
+        write_tail(mem, new_ptr)?;
+        repr[0..8].copy_from_slice(&new_ptr.to_le_bytes());
+        repr[8..16].copy_from_slice(&new_len.to_le_bytes());
+        repr[16..24].copy_from_slice(&(new_cap | LONG).to_le_bytes());
+        mem.write_bytes(object, &repr)
+    })();
+    if publish.is_err() {
+        heap.free(new_ptr);
+        return Err("invalid resized string storage");
+    }
+    if is_long {
+        heap.free(ptr);
+    }
+    Ok(())
 }
 
 // Itanium ABI public, unambiguous base traversal. The object vptr points
@@ -96,7 +232,96 @@ fn dynamic_cast(a: &StubArgs, mem: &GuestMemory) -> Option<u64> {
     }
 }
 
+// libc++ returns an lvalue reference. Do not copy the byte to host storage.
+fn char_at(mem: &GuestMemory, object: u64, index: u64) -> Result<u64, &'static str> {
+    let header = mem
+        .read_bytes(object, 24)
+        .map_err(|_| "invalid string object")?;
+    let (base, count) = if header[23] & 128 == 0 {
+        if header[23] > 22 {
+            return Err("invalid short string length");
+        }
+        (object, u64::from(header[23]))
+    } else {
+        let base = u64::from_le_bytes(header[..8].try_into().expect("string header width"));
+        let len = u64::from_le_bytes(header[8..16].try_into().expect("string header width"));
+        if base == 0 || len > HEAP_SIZE {
+            return Err("invalid long string storage");
+        }
+        (base, len)
+    };
+    if index >= count {
+        return Err("out_of_range (guest C++ exceptions are not emulated)");
+    }
+    let addr = base.checked_add(index).ok_or("string address overflow")?;
+    if !mem.is_mapped(addr, 1) {
+        return Err("unmapped string byte");
+    }
+    Ok(addr)
+}
+
 pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
+    nothrow::install(reg, &heap);
+    sort_i32::install(reg);
+
+    reg.register(
+        "_ZNSt3__19to_stringEy",
+        stub_handler(|a, mem, _| {
+            // Darwin arm64 passes the integer in x0, with the fresh
+            // nontrivial return object's storage address separately in x8.
+            // Every unsigned 64-bit decimal is at most 20 bytes (SSO).
+            let dst = a.all_regs[8];
+            let decimal = a.args[0].to_string();
+            let inline = short_repr(decimal.as_bytes()).expect("u64 decimal fits inline");
+            // This is construction, not assignment: do not read/free
+            // potentially uninitialized contents of the destination.
+            if dst == 0 || mem.write_bytes(dst, &inline).is_err() {
+                eprintln!(
+                    "[compatibility] std::to_string: invalid result storage at call_site=0x{:x}",
+                    a.call_site
+                );
+                return StubOutcome::Exit(134);
+            }
+            StubOutcome::Return(dst)
+        }),
+    );
+
+    let resize_heap = heap.clone();
+    reg.register(
+        "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc",
+        stub_handler(move |a, mem, _| {
+            let [object, len, byte, ..] = a.args;
+            match resize(mem, &resize_heap, object, len, byte as u8) {
+                Ok(()) => StubOutcome::Return(0),
+                Err(message) => {
+                    eprintln!(
+                        "[compatibility] basic_string::resize: {message} at call_site=0x{:x}",
+                        a.call_site
+                    );
+                    StubOutcome::Exit(134)
+                }
+            }
+        }),
+    );
+
+    for prefix in ["_ZNSt3", "_ZNKSt3"] {
+        let symbol =
+            format!("{prefix}__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm");
+        reg.register(
+            &symbol,
+            stub_handler(|a, mem, _| match char_at(mem, a.args[0], a.args[1]) {
+                Ok(address) => StubOutcome::Return(address),
+                Err(message) => {
+                    eprintln!(
+                        "[compatibility] basic_string::at: {message} at call_site=0x{:x}",
+                        a.call_site
+                    );
+                    StubOutcome::Exit(134)
+                }
+            }),
+        );
+    }
+
     reg.register(
         "__dynamic_cast",
         stub_handler(|a, mem, _| StubOutcome::Return(dynamic_cast(a, mem).unwrap_or(0))),
@@ -152,7 +377,14 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
             }),
         );
     }
-    for op in ["4findEcm", "5rfindEcm", "7compareEPKc", "7compareEmmPKc"] {
+    reg.register(
+        "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm",
+        stub_handler(|a, mem, _| {
+            let [obj, needle, pos, ..] = a.args;
+            StubOutcome::Return(find_byte(mem, obj, needle as u8, pos).unwrap_or(u64::MAX))
+        }),
+    );
+    for op in ["5rfindEcm", "7compareEPKc", "7compareEmmPKc"] {
         let name = format!("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE{op}");
         reg.register(
             &name,
@@ -173,17 +405,9 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                     let other = mem.read_cstring(ptr, 1 << 20).unwrap_or_default();
                     return StubOutcome::Return(slice.cmp(other.as_bytes()) as i32 as u32 as u64);
                 }
-                let pos = if op == "4findEcm" {
-                    data.iter()
-                        .enumerate()
-                        .skip(y as usize)
-                        .find(|(_, b)| **b == x as u8)
-                        .map(|(i, _)| i)
-                } else {
-                    data[..data.len().min(y.saturating_add(1) as usize)]
-                        .iter()
-                        .rposition(|b| *b == x as u8)
-                };
+                let pos = data[..data.len().min(y.saturating_add(1) as usize)]
+                    .iter()
+                    .rposition(|b| *b == x as u8);
                 StubOutcome::Return(pos.map_or(u64::MAX, |i| i as u64))
             }),
         );
@@ -283,5 +507,210 @@ fn short_and_long() {
         let data = vec![42; n];
         assign(&mut mem, &mut h, HEAP_BASE, &data).unwrap();
         assert_eq!(read(&mem, HEAP_BASE).unwrap(), data);
+    }
+}
+
+#[cfg(test)]
+mod to_string_tests {
+    use super::*;
+    use crate::{CpuState, Machine};
+
+    const SYMBOL: &str = "__ZNSt3__19to_stringEy";
+    const OBJECT: u64 = 0x1108;
+    const STUB: u64 = 0x3000;
+    const ENTRY: u64 = 0x1000;
+
+    fn call(
+        reg: &mut StubRegistry,
+        mem: &mut GuestMemory,
+        value: u64,
+        out: u64,
+    ) -> Option<StubOutcome> {
+        let mut regs = [0; 31];
+        regs[0] = value;
+        regs[8] = out;
+        reg.dispatch_fp(
+            SYMBOL,
+            [value, 0, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+            0,
+            STUB,
+            0,
+            regs,
+            mem,
+        )
+    }
+
+    #[test]
+    fn zero_and_unsigned_max_build_exact_nul_terminated_inline_objects() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        for (value, expected) in [(0, b"0".as_slice()), (u64::MAX, b"18446744073709551615")] {
+            mem.write_bytes(OBJECT - 1, &[0xff; 26]).unwrap();
+            assert!(matches!(
+                call(&mut reg, &mut mem, value, OBJECT),
+                Some(StubOutcome::Return(_))
+            ));
+            let repr = mem.read_array::<24>(OBJECT).unwrap();
+            assert_eq!(repr[23] as usize, expected.len());
+            assert_eq!(&repr[..expected.len()], expected);
+            assert_eq!(repr[expected.len()], 0);
+            assert_eq!(mem.read_array::<1>(OBJECT - 1).unwrap(), [0xff]);
+            assert_eq!(mem.read_array::<1>(OBJECT + 24).unwrap(), [0xff]);
+        }
+    }
+
+    #[test]
+    fn imported_arm64_call_uses_x8_and_never_frees_old_contents() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.write_u32(ENTRY, 0xaa01_03e8).unwrap(); // mov x8, x1
+        mem.write_u32(ENTRY + 4, 0xd61f_0040).unwrap(); // br x2
+        let allocation = match reg.dispatch("malloc", [32, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+        {
+            Some(StubOutcome::Return(p)) if p >= HEAP_BASE => p,
+            other => panic!("guest malloc failed: {other:?}"),
+        };
+        // Raw storage looks like a live long record, but it does not own it:
+        // construction cannot read or destroy these bytes as an existing object.
+        mem.write_u64(OBJECT, allocation).unwrap();
+        mem.write_u64(OBJECT + 8, 24).unwrap();
+        mem.write_u64(OBJECT + 16, (1 << 63) | 32).unwrap();
+        let imports = vec![ResolvedImport {
+            name: SYMBOL.into(),
+            library: None,
+            stub_addr: STUB,
+            known: true,
+        }];
+        let mut m = Machine::new(CpuState::new(ENTRY, 0x1f00), mem, reg, imports);
+        assert!(m
+            .call_guest_callback(ENTRY, &[1 << 63, OBJECT, STUB], &[], 32)
+            .is_ok());
+        assert_eq!(&read(&m.memory, OBJECT).unwrap(), b"9223372036854775808");
+        let next = m
+            .stubs
+            .dispatch("malloc", [32, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut m.memory);
+        assert!(matches!(next, Some(StubOutcome::Return(p)) if p >= HEAP_BASE && p != allocation));
+    }
+
+    #[test]
+    fn invalid_hidden_storage_does_not_partially_construct() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.write_bytes(0x1ff0, &[0xaa; 16]).unwrap();
+        assert_eq!(
+            call(&mut reg, &mut mem, 7, 0x1ff0),
+            Some(StubOutcome::Exit(134))
+        );
+        assert_eq!(mem.read_array::<16>(0x1ff0).unwrap(), [0xaa; 16]);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    const RESIZE: &str =
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc";
+    const OBJECT: u64 = 0x1000;
+
+    fn fixture() -> (StubRegistry, GuestMemory) {
+        let reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(OBJECT, 24);
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        mem.write_bytes(OBJECT, &[0x61, 0, 0xff]).unwrap();
+        mem.write_bytes(OBJECT + 23, &[3]).unwrap();
+        (reg, mem)
+    }
+
+    fn call(
+        reg: &mut StubRegistry,
+        mem: &mut GuestMemory,
+        len: u64,
+        fill: u64,
+    ) -> Option<StubOutcome> {
+        reg.dispatch(RESIZE, [OBJECT, len, fill, 0, 0, 0, 0, 0], 0, 0, 0, mem)
+    }
+
+    #[test]
+    fn short_growth_preserves_nul_and_non_utf8_then_appends_the_fill_byte() {
+        let (mut reg, mut mem) = fixture();
+        assert_eq!(
+            call(&mut reg, &mut mem, 6, 0x1ba),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(
+            mem.read_bytes(OBJECT, 7).unwrap(),
+            [0x61, 0, 0xff, 0xba, 0xba, 0xba, 0]
+        );
+        assert_eq!(mem.read_bytes(OBJECT + 23, 1).unwrap(), [6]);
+    }
+
+    #[test]
+    fn growth_across_the_inline_boundary_and_shrink_preserve_the_logical_bytes() {
+        let (mut reg, mut mem) = fixture();
+        assert_eq!(
+            call(&mut reg, &mut mem, 25, 0x42),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(mem.read_u64(OBJECT + 8).unwrap(), 25);
+        assert!(mem.read_u64(OBJECT + 16).unwrap() >= (1 << 63) + 26);
+        let data = mem.read_u64(OBJECT).unwrap();
+        assert!(data >= HEAP_BASE && mem.is_mapped(data, 26));
+        let mut expected = vec![0x61, 0, 0xff];
+        expected.extend([0x42; 22]);
+        expected.push(0);
+        assert_eq!(mem.read_bytes(data, 26).unwrap(), expected);
+
+        assert_eq!(
+            call(&mut reg, &mut mem, 2, 0xfe),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(mem.read_u64(OBJECT).unwrap(), data);
+        assert_eq!(mem.read_u64(OBJECT + 8).unwrap(), 2);
+        assert_eq!(mem.read_bytes(data, 3).unwrap(), [0x61, 0, 0]);
+
+        assert_eq!(call(&mut reg, &mut mem, 8, 0), Some(StubOutcome::Return(0)));
+        assert_eq!(mem.read_u64(OBJECT).unwrap(), data);
+        assert_eq!(mem.read_u64(OBJECT + 8).unwrap(), 8);
+        assert_eq!(
+            mem.read_bytes(data, 9).unwrap(),
+            [0x61, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        assert_eq!(
+            call(&mut reg, &mut mem, 7003, 0xd3),
+            Some(StubOutcome::Return(0))
+        );
+        let replacement = mem.read_u64(OBJECT).unwrap();
+        assert_ne!(replacement, data);
+        assert_eq!(mem.read_u64(OBJECT + 8).unwrap(), 7003);
+        assert_eq!(
+            mem.read_bytes(replacement, 10).unwrap(),
+            [0x61, 0, 0, 0, 0, 0, 0, 0, 0xd3, 0xd3]
+        );
+        assert_eq!(
+            mem.read_bytes(replacement + 7001, 3).unwrap(),
+            [0xd3, 0xd3, 0]
+        );
+        assert_eq!(
+            reg.dispatch("malloc", [26, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem),
+            Some(StubOutcome::Return(data))
+        );
+    }
+
+    #[test]
+    fn oversized_resize_does_not_change_the_original_string() {
+        let (mut reg, mut mem) = fixture();
+        let before = mem.read_bytes(OBJECT, 24).unwrap();
+        assert_eq!(
+            call(&mut reg, &mut mem, u64::MAX, 0),
+            Some(StubOutcome::Exit(134))
+        );
+        assert_eq!(mem.read_bytes(OBJECT, 24).unwrap(), before);
     }
 }

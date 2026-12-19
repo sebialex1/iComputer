@@ -143,7 +143,15 @@ pub fn parse_proc_wireless(text: &str) -> Vec<String> {
 
 #[cfg(windows)]
 fn read_links_os() -> Vec<LinkInfo> {
-    match std::process::Command::new("ipconfig").output() {
+    use std::os::windows::process::CommandExt;
+
+    // This private status-bar probe is a console program, even when launched
+    // by the GUI subsystem. Capture its output without opening a console.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    match std::process::Command::new("ipconfig")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
         Ok(out) if out.status.success() => {
             parse_windows_ipconfig(&String::from_utf8_lossy(&out.stdout))
         }

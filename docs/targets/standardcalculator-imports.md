@@ -1,9 +1,16 @@
-# StandardCalculator Import & Launch-Blocker Audit
+# StandardCalculator import audit
+
+This page records an early **Debug** artifact and its historical blockers. It is
+not the compatibility status of the unsigned **Release** fixture now used for
+Windows testing. The [fixture workflow](../../.github/workflows/build-standard-calculator.yml)
+disables debug dylibs and previews for the Release build. That app opens on
+Windows and its calculator input is covered by the external-fixture regression.
+See [Compatibility](../COMPATIBILITY.md) for what has been verified.
 
 - **Upstream:** [`everettjf/copyapp`](https://github.com/everettjf/copyapp)
 - **Pinned commit:** `a889d3773b7e9b6e0196376e0cc0e871136f5646` (Apache-2.0)
 - **Target path:** `examples/rebuild/StandardCalculator/` (`CopyAppStandardCalculator`)
-- **CI Build Run:** https://github.com/sebialex1/iComputer/actions/runs/50405822582
+- **Historical Debug CI build:** https://github.com/sebialex1/iComputer/actions/runs/50405822582
 - **Artifacts downloaded (not committed):**
   - `CopyAppStandardCalculator-arm64-unsigned` (`CopyAppStandardCalculator` 72,688 B + `CopyAppStandardCalculator.debug.dylib` 204,728 B + `__preview.dylib` 16,456 B + `Info.plist`)
   - `standardcalculator-inspect` (`standardcalculator-inspect.txt`)
@@ -56,20 +63,36 @@ After adding the missing `libSystem.B.dylib` stubs (`os_log_create`, `os_log_typ
 | `/usr/lib/swift/libswiftObjectiveC.dylib` | 1 | `_$s10ObjectiveC22_convertBoolToObjCBoolyAA0eF0VSbF` |
 | `/usr/lib/swift/libswiftCore.dylib` | 94 | `String`, `Character`, `Substring`, `Array`, `Optional`, protocol witness tables (`SH`, `SQ`, `SK`, `Sl`, `Sm`, `Sy`, `TextOutputStreamable`, `CustomStringConvertible`), ARC/metadata helpers |
 
-## 3. Exact Remaining Blockers (in launch order)
+## 3. Blockers found in this Debug artifact
 
 1. **Multi-image `dlopen` / `dlsym` loader** for `@rpath/CopyAppStandardCalculator.debug.dylib` (map sibling `.debug.dylib`, resolve its chained fixups, return `__debug_main_executable_dylib_entry_point` from `dlsym`).
-2. **Data-symbol GOT resolution** for `_OBJC_CLASS_$_*`, `_OBJC_METACLASS_$_*`, and `_UIFontWeight*` constants (currently stubs return synthetic instruction-trap addresses instead of real guest-readable struct/double pointers).
+2. **Data-symbol GOT resolution** for `_OBJC_CLASS_$_*`, `_OBJC_METACLASS_$_*`, and `_UIFontWeight*` constants (the Debug test at the time saw synthetic instruction-trap addresses instead of guest-readable struct/double pointers).
 3. **`libswiftCore.dylib` (94 symbols)** — `String`, `Character`, `Array`, `Substring`, `DefaultStringInterpolation`, and witness tables (either clean-room shims for the 94 exact symbols or dynamic loading of a clean-room Swift stdlib).
 4. **`Foundation` `NSDecimal` operators + `NSString`/`NSArray`/`NSDictionary` bridging (18 symbols)**.
 5. **`UIKit` Swift shims** (`_$s5UIKit17UIApplicationMain...`, `UIAction` closure-handler initializer).
 
 ## Reproduction
 
+The commands below are for reproducing the **historical Debug** inspect trace.
+For the Release regression, download the unsigned Release artifact from
+the fixture workflow and point `STANDARD_CALCULATOR` to the executable inside
+the `.app` bundle, not to the app directory. Run:
+
 ```sh
-# Download CopyAppStandardCalculator-arm64-unsigned from:
-#   https://github.com/sebialex1/iComputer/actions/runs/50405822582
-cargo run -p wineglass-cli -- inspect <dir>/CopyAppStandardCalculator
-cargo run -p wineglass-cli -- inspect <dir>/CopyAppStandardCalculator.debug.dylib
-cargo run -p wineglass-cli -- run <dir>/CopyAppStandardCalculator --headless
+STANDARD_CALCULATOR="/path/to/CopyAppStandardCalculator.app/CopyAppStandardCalculator" \
+  cargo test --locked -p wineglass-tests --test standard_calculator -- --ignored
+```
+
+On PowerShell, set `$env:STANDARD_CALCULATOR` to the same executable path
+before running `cargo test`. The test guest is intentionally not committed.
+
+### Historical Debug reproduction
+
+```sh
+# Download the historical Debug build from:
+# https://github.com/sebialex1/iComputer/actions/runs/50405822582
+DEBUG_APP="/path/to/CopyAppStandardCalculator.app"
+cargo run --locked -p wineglass-cli -- inspect "$DEBUG_APP/CopyAppStandardCalculator"
+cargo run --locked -p wineglass-cli -- inspect "$DEBUG_APP/CopyAppStandardCalculator.debug.dylib"
+cargo run --locked -p wineglass-cli -- run "$DEBUG_APP/CopyAppStandardCalculator" --headless
 ```

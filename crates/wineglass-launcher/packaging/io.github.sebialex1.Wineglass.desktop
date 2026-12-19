@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wineglass
+Comment=Run local iOS apps in Wineglass
+Exec=wineglass-launcher
+Icon=io.github.sebialex1.Wineglass
+Terminal=false
+Categories=Game;Emulator;

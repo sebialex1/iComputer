@@ -9,12 +9,112 @@
 //! cross-platform, Vulkan backend is requested explicitly).
 
 use crate::scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
+use crate::window_preferences::WindowPreferences;
 use crate::{PHONE_HEIGHT, PHONE_WIDTH};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BOOT_DURATION_MS: u128 = 600;
+
+#[derive(Default)]
+struct StatusPollTiming {
+    clock: Option<Duration>,
+    battery: Option<Duration>,
+    link: Option<Duration>,
+}
+
+#[derive(Default)]
+struct UiTiming {
+    input: Duration,
+    status: Duration,
+    status_polls: StatusPollTiming,
+    pointer: Duration,
+    content: Duration,
+}
+
+fn trace_start(enabled: bool) -> Option<Instant> {
+    enabled.then(Instant::now)
+}
+
+fn trace_elapsed(start: Option<Instant>) -> Duration {
+    start.map_or(Duration::ZERO, |start| start.elapsed())
+}
+
+fn millis(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
+}
+
+fn poll_millis(time: Option<Duration>) -> String {
+    time.map_or_else(|| "-".into(), |time| format!("{:.1}", millis(time)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfacePointerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SurfacePointer {
+    pub phase: SurfacePointerPhase,
+    pub x: f32,
+    pub y: f32,
+    /// When winit delivered the event that egui translated into this sample.
+    pub received_at: Option<Instant>,
+}
+
+// Keep clocks alongside egui-winit's events, not a second input route.
+// Movement floods cannot consume the separately bounded button-edge budget.
+#[derive(Default)]
+struct PointerEventTimes {
+    times: Vec<(usize, Instant)>,
+    moves: usize,
+    edges: usize,
+}
+
+impl PointerEventTimes {
+    const PER_KIND: usize = 2048;
+
+    fn append(&mut self, before: usize, events: &[egui::Event], at: Instant) {
+        for (index, event) in events.iter().enumerate().skip(before) {
+            let count = match event {
+                egui::Event::PointerMoved(_) => &mut self.moves,
+                egui::Event::PointerButton { .. } => &mut self.edges,
+                _ => continue,
+            };
+            if *count < Self::PER_KIND {
+                self.times.push((index, at));
+                *count += 1;
+            }
+        }
+    }
+
+    fn at(&self, index: usize, cooked: &egui::Event, raw: &[egui::Event]) -> Option<Instant> {
+        // If a consumer removed or changed an event, never borrow a
+        // timestamp from a different event. The existing dispatch still runs.
+        if raw.get(index) != Some(cooked) {
+            return None;
+        }
+        let entry = self.times.binary_search_by_key(&index, |(i, _)| *i).ok()?;
+        Some(self.times[entry].1)
+    }
+
+    fn clear(&mut self) {
+        self.times.clear();
+        self.moves = 0;
+        self.edges = 0;
+    }
+}
+
+pub type SurfacePointerSink = Arc<dyn Fn(SurfacePointer) + Send + Sync>;
+
+/// One notification after this native window is both focused and has presented.
+pub type ForegroundSink = Arc<dyn Fn() + Send + Sync>;
+/// One-shot notification for a real user window-close event.
+pub type WindowCloseSink = Box<dyn FnOnce() + Send>;
 
 /// Callback invoked when the user taps a button inside a guest-driven UIKit scene.
 /// Returns the updated `SceneNode` tree produced by the guest after executing its callback.
@@ -50,8 +150,27 @@ pub enum ShellMode {
 }
 
 impl ShellMode {
+    fn shows_status_bar(&self) -> bool {
+        !matches!(
+            self,
+            Self::GuestScene {
+                hide_status: true,
+                ..
+            }
+        )
+    }
+
     fn dimensions(&self) -> (f32, f32) {
         if let Self::GuestScene { scene, .. } = self {
+            if let SceneNode::Surface { frame, .. } = scene {
+                if frame.width.is_finite()
+                    && frame.height.is_finite()
+                    && frame.width > 0.0
+                    && frame.height > 0.0
+                {
+                    return (frame.width, frame.height);
+                }
+            }
             if scene.frame().width > scene.frame().height {
                 return (PHONE_HEIGHT, PHONE_WIDTH);
             }
@@ -130,6 +249,8 @@ pub fn probe_vulkan() -> Option<String> {
 }
 
 struct ShellApp {
+    window_preferences: WindowPreferences,
+    native_guest_textures: crate::guest_texture::GuestTextures,
     textures: std::cell::RefCell<
         std::collections::HashMap<
             usize,
@@ -154,10 +275,16 @@ struct ShellApp {
     debug: DebugInfo,
     phone_rect: Option<egui::Rect>,
     phone_scale: f32,
+    surface_pointer: Option<SurfacePointerSink>,
+    captured_pointer: Option<SurfacePointer>,
 }
 
 impl ShellApp {
     fn new(config: ShellConfig) -> Self {
+        Self::with_window_preferences(config, WindowPreferences::default())
+    }
+
+    fn with_window_preferences(config: ShellConfig, window_preferences: WindowPreferences) -> Self {
         let guest_state = match &config.mode {
             ShellMode::Guest {
                 exit_code: Some(c),
@@ -182,8 +309,11 @@ impl ShellApp {
             } => (missing_imports.clone(), last_stub.clone()),
             _ => (Vec::new(), None),
         };
+        let status_visible = window_preferences.shows_status(config.mode.shows_status_bar());
         Self {
             config,
+            window_preferences,
+            native_guest_textures: Default::default(),
             textures: Default::default(),
             egui_ctx: egui::Context::default(),
             started: Instant::now(),
@@ -193,12 +323,24 @@ impl ShellApp {
             show_debug: false,
             fps_ema: 0.0,
             last_frame: Instant::now(),
-            last_time_poll: Some(Instant::now()),
-            last_battery_poll: Some(Instant::now()),
-            last_link_poll: Some(Instant::now()),
-            cached_time_str: wineglass_host::local_time().format_status_bar(),
-            cached_battery: wineglass_host::read_battery(),
-            cached_link: wineglass_host::primary_link(),
+            last_time_poll: status_visible.then(Instant::now),
+            last_battery_poll: status_visible.then(Instant::now),
+            last_link_poll: status_visible.then(Instant::now),
+            cached_time_str: if status_visible {
+                window_preferences.format_clock(wineglass_host::local_time())
+            } else {
+                String::new()
+            },
+            cached_battery: if status_visible {
+                wineglass_host::read_battery()
+            } else {
+                wineglass_host::BatteryInfo::unknown_desktop()
+            },
+            cached_link: if status_visible {
+                wineglass_host::primary_link()
+            } else {
+                None
+            },
             debug: DebugInfo {
                 guest_state,
                 missing_imports: missing,
@@ -207,11 +349,131 @@ impl ShellApp {
             },
             phone_rect: None,
             phone_scale: 1.0,
+            surface_pointer: None,
+            captured_pointer: None,
         }
     }
 
+    fn prepare_guest_sampler_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut egui_wgpu::Renderer,
+    ) {
+        let scene = match &self.config.mode {
+            ShellMode::GuestScene { scene, .. } => Some(scene),
+            _ => None,
+        };
+        self.native_guest_textures
+            .prepare(scene, device, queue, renderer);
+    }
+
+    fn shows_game_surface(&self) -> bool {
+        matches!(
+            &self.config.mode,
+            ShellMode::GuestScene {
+                scene: SceneNode::Surface { .. },
+                ..
+            }
+        )
+    }
+
     fn is_booting(&self) -> bool {
-        !self.skip_boot && self.started.elapsed().as_millis() < BOOT_DURATION_MS
+        !self.shows_game_surface()
+            && !self.skip_boot
+            && self.started.elapsed().as_millis() < BOOT_DURATION_MS
+    }
+
+    fn cancel_surface_pointer(&mut self, received_at: Instant) {
+        if let (Some(sink), Some(mut sample)) =
+            (&self.surface_pointer, self.captured_pointer.take())
+        {
+            sample.phase = SurfacePointerPhase::Cancel;
+            sample.received_at = Some(received_at);
+            sink(sample);
+        }
+    }
+
+    fn request_guest_window_close(
+        &mut self,
+        received_at: Instant,
+        close: &mut Option<WindowCloseSink>,
+    ) {
+        self.cancel_surface_pointer(received_at);
+        if let Some(notify) = close.take() {
+            notify();
+        }
+    }
+
+    fn send_surface_pointer(&mut self, rect: egui::Rect, scale: f32, times: &PointerEventTimes) {
+        let Some(sink) = &self.surface_pointer else {
+            return;
+        };
+        let events = self.egui_ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| {
+                    matches!(
+                        event,
+                        egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }
+                    )
+                })
+                .map(|(index, event)| (event.clone(), times.at(index, event, &input.raw.events)))
+                .collect::<Vec<_>>()
+        });
+        let mut pending = None;
+        for (event, received_at) in events {
+            let (phase, pos) = match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if rect.contains(pos) && self.captured_pointer.is_none() => {
+                    (SurfacePointerPhase::Down, pos)
+                }
+                egui::Event::PointerMoved(pos) if self.captured_pointer.is_some() => {
+                    (SurfacePointerPhase::Move, pos)
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.captured_pointer.is_some() => (SurfacePointerPhase::Up, pos),
+                _ => continue,
+            };
+            let point = (pos - rect.min) / scale;
+            let sample = SurfacePointer {
+                phase,
+                x: point.x,
+                y: point.y,
+                received_at,
+            };
+            match phase {
+                SurfacePointerPhase::Move => {
+                    self.captured_pointer = Some(sample);
+                    pending = Some(sample);
+                }
+                SurfacePointerPhase::Down => {
+                    self.captured_pointer = Some(sample);
+                    sink(sample);
+                }
+                SurfacePointerPhase::Up => {
+                    if let Some(sample) = pending.take() {
+                        sink(sample);
+                    }
+                    self.captured_pointer = None;
+                    sink(sample);
+                }
+                SurfacePointerPhase::Cancel => unreachable!(),
+            }
+        }
+        if let Some(sample) = pending {
+            sink(sample);
+        }
     }
 
     fn handle_pointer_and_keys(&mut self) {
@@ -224,7 +486,10 @@ impl ShellApp {
                     button,
                     ..
                 } => {
-                    if *pressed && *button == egui::PointerButton::Primary {
+                    if self.surface_pointer.is_none()
+                        && *pressed
+                        && *button == egui::PointerButton::Primary
+                    {
                         if let Some(rect) = self.phone_rect {
                             if rect.contains(*pos) {
                                 let lx = (*pos - rect.min).x / self.phone_scale.max(0.01);
@@ -317,9 +582,15 @@ impl ShellApp {
         }
     }
 
-    fn ui(&mut self, ctx: &egui::Context) {
+    fn ui(&mut self, ctx: &egui::Context, trace: bool, times: &PointerEventTimes) -> UiTiming {
+        let start = trace_start(trace);
         self.handle_pointer_and_keys();
-        self.refresh_host_status();
+        let input = trace_elapsed(start);
+        let start = trace_start(trace);
+        let status_polls = self.refresh_host_status(trace);
+        let status = trace_elapsed(start);
+        let mut pointer = Duration::ZERO;
+        let start = trace_start(trace);
 
         // Full-window pure black canvas — no desktop toolbar, no outer bezel.
         egui::CentralPanel::default()
@@ -339,6 +610,11 @@ impl ShellApp {
                 );
                 let rect = egui::Rect::from_min_size(min, egui::vec2(pw, ph));
                 self.phone_rect = Some(rect);
+                if self.shows_game_surface() {
+                    let before_pointer = trace_start(trace);
+                    self.send_surface_pointer(rect, scale, times);
+                    pointer = trace_elapsed(before_pointer);
+                }
 
                 // Clip all phone content strictly to the 390x844 logical viewport.
                 let mut child = ui.child_ui(rect, egui::Layout::top_down(egui::Align::Min), None);
@@ -371,12 +647,21 @@ impl ShellApp {
                 }
 
                 // Subtle iOS-style home indicator bar at the bottom of the screen.
-                self.draw_home_indicator(child.painter(), rect, scale);
+                if !self.shows_game_surface() {
+                    self.draw_home_indicator(child.painter(), rect, scale);
+                }
 
                 if self.show_debug && !booting {
                     self.debug_overlay(ctx, rect, scale);
                 }
             });
+        UiTiming {
+            input,
+            status,
+            status_polls,
+            pointer,
+            content: trace_elapsed(start),
+        }
     }
 
     fn draw_home_indicator(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
@@ -392,14 +677,27 @@ impl ShellApp {
         );
     }
 
-    fn refresh_host_status(&mut self) {
+    fn shows_status_bar(&self) -> bool {
+        self.window_preferences
+            .shows_status(self.config.mode.shows_status_bar())
+    }
+
+    fn refresh_host_status(&mut self, trace: bool) -> StatusPollTiming {
+        let mut timing = StatusPollTiming::default();
+        if !self.shows_status_bar() {
+            return timing;
+        }
         let now = Instant::now();
         let need_time = self
             .last_time_poll
             .map(|t| now.duration_since(t).as_secs() >= 10)
             .unwrap_or(true);
         if need_time {
-            self.cached_time_str = wineglass_host::local_time().format_status_bar();
+            let start = trace_start(trace);
+            self.cached_time_str = self
+                .window_preferences
+                .format_clock(wineglass_host::local_time());
+            timing.clock = start.map(|start| start.elapsed());
             self.last_time_poll = Some(now);
         }
         let need_bat = self
@@ -407,7 +705,9 @@ impl ShellApp {
             .map(|t| now.duration_since(t).as_secs() >= 30)
             .unwrap_or(true);
         if need_bat {
+            let start = trace_start(trace);
             self.cached_battery = wineglass_host::read_battery();
+            timing.battery = start.map(|start| start.elapsed());
             self.last_battery_poll = Some(now);
         }
         let need_link = self
@@ -415,9 +715,12 @@ impl ShellApp {
             .map(|t| now.duration_since(t).as_secs() >= 10)
             .unwrap_or(true);
         if need_link {
+            let start = trace_start(trace);
             self.cached_link = wineglass_host::primary_link();
+            timing.link = start.map(|start| start.elapsed());
             self.last_link_poll = Some(now);
         }
+        timing
     }
 
     /// Wi-Fi fan glyph (clean-room vector drawing, iOS proportions):
@@ -502,6 +805,9 @@ impl ShellApp {
     }
 
     fn draw_status_bar(&self, painter: &egui::Painter, rect: egui::Rect, scale: f32) {
+        if !self.shows_status_bar() {
+            return;
+        }
         let cy = rect.min.y + 27.0 * scale;
         // Time, left aligned, vertically centered in the bar.
         painter.text(
@@ -872,13 +1178,7 @@ impl ShellApp {
     ) -> Option<SceneNode> {
         let mut clicked_action: Option<String> = None;
         self.render_scene_node(ui, origin_rect.min, scale, root, &mut clicked_action);
-        if !matches!(
-            self.config.mode,
-            ShellMode::GuestScene {
-                hide_status: true,
-                ..
-            }
-        ) {
+        if self.shows_status_bar() {
             self.draw_status_bar(ui.painter(), origin_rect, scale);
         }
         if let Some(action_id) = clicked_action {
@@ -1058,29 +1358,32 @@ impl ShellApp {
                 for draw in draws.iter() {
                     let mut mesh = egui::Mesh::default();
                     if let Some(texture) = &draw.texture {
-                        let key = Arc::as_ptr(texture) as usize;
-                        let handle = &textures
-                            .entry(key)
-                            .or_insert_with(|| {
-                                let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                                    texture.size,
-                                    &texture.rgba,
-                                );
-                                (
-                                    Arc::downgrade(texture),
-                                    ui.ctx().load_texture(
-                                        format!("guest-{key}"),
-                                        pixels,
-                                        egui::TextureOptions::LINEAR,
-                                    ),
-                                )
-                            })
-                            .1;
-                        mesh.texture_id = handle.id();
+                        if let Some(id) = self.native_guest_textures.id(texture, draw.sampler) {
+                            mesh.texture_id = id;
+                        } else {
+                            let key = Arc::as_ptr(texture) as usize;
+                            let handle = &textures
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                                        texture.size,
+                                        &texture.rgba,
+                                    );
+                                    (
+                                        Arc::downgrade(texture),
+                                        ui.ctx().load_texture(
+                                            format!("guest-{key}"),
+                                            pixels,
+                                            egui::TextureOptions::LINEAR,
+                                        ),
+                                    )
+                                })
+                                .1;
+                            mesh.texture_id = handle.id();
+                        }
                     }
                     for v in &draw.vertices {
                         let pos = r.min + egui::vec2(v.pos[0] * r.width(), v.pos[1] * r.height());
-                        let [r, g, b, a] = v.color;
                         mesh.vertices.push(egui::epaint::Vertex {
                             pos,
                             uv: if draw.texture.is_some() {
@@ -1088,7 +1391,7 @@ impl ShellApp {
                             } else {
                                 egui::epaint::WHITE_UV
                             },
-                            color: egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+                            color: retained_vertex_color(v.color, draw.additive),
                         });
                     }
                     mesh.indices.extend(0..mesh.vertices.len() as u32);
@@ -1159,6 +1462,17 @@ impl ShellApp {
                         ui.label(format!("taps: {}", self.taps));
                     });
             });
+    }
+}
+
+fn retained_vertex_color([r, g, b, a]: [u8; 4], additive: bool) -> egui::Color32 {
+    let source = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+    // Preserve the library's premultiplied RGB but leave the destination
+    // untouched: egui's color blend is ONE, ONE_MINUS_SRC_ALPHA.
+    if additive {
+        source.additive()
+    } else {
+        source
     }
 }
 
@@ -1278,9 +1592,10 @@ fn render_offscreen_rgba_inner(
     // Run 2 frames so egui layout settles, uploading texture deltas on EVERY frame
     // (frame 0 carries the font atlas containing the white pixel used by solid shapes).
     let mut final_output = None;
+    app.prepare_guest_sampler_textures(&device, &queue, &mut renderer);
     for _ in 0..2 {
         app.egui_ctx.begin_frame(raw_input.clone());
-        app.ui(&app.egui_ctx.clone());
+        app.ui(&app.egui_ctx.clone(), false, &PointerEventTimes::default());
         let out = app.egui_ctx.end_frame();
         for (id, delta) in &out.textures_delta.set {
             renderer.update_texture(&device, &queue, *id, delta);
@@ -1380,29 +1695,561 @@ struct InnerGpu {
     renderer: egui_wgpu::Renderer,
 }
 
+/// One completed guest surface and its production timing, not a host redraw.
+#[derive(Clone, Debug)]
+pub struct GuestFrameUpdate {
+    pub scene: SceneNode,
+    pub sequence: u64,
+    pub produced_at: Instant,
+    pub callback_time: Duration,
+}
+
+#[path = "frame_profile.rs"]
+#[doc(hidden)]
+pub mod frame_profile;
+
+/// Latest-only guest display updates, independent of input responses.
+///
+/// At most one wake belongs to a pending redraw. A faster producer replaces
+/// the frame in place instead of queueing obsolete frames or extra wakes.
+#[derive(Clone, Default)]
+pub struct FrameMailbox {
+    state: Arc<Mutex<FrameMailboxState>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FrameSignal {
+    #[default]
+    Idle,
+    WakeQueued,
+    RedrawRequested,
+}
+
+type FrameWake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct FrameMailboxState {
+    latest: Option<GuestFrameUpdate>,
+    wake: Option<FrameWake>,
+    signal: FrameSignal,
+}
+
+impl FrameMailboxState {
+    fn queue_wake(&mut self) -> Option<FrameWake> {
+        if self.latest.is_none() || self.signal != FrameSignal::Idle {
+            return None;
+        }
+        let wake = self.wake.clone()?;
+        self.signal = FrameSignal::WakeQueued;
+        Some(wake)
+    }
+}
+
+impl FrameMailbox {
+    pub fn publish(&self, frame: GuestFrameUpdate) {
+        let wake = {
+            let mut state = self.state.lock().unwrap();
+            state.latest = Some(frame);
+            state.queue_wake()
+        };
+        // Do not call into platform/event-loop code under the mailbox lock.
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let wake = {
+            let mut state = self.state.lock().unwrap();
+            state.wake = Some(Arc::new(wake));
+            // Covers a guest frame produced before Winit was ready.
+            state.queue_wake()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn request_redraw_on_wake(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.signal != FrameSignal::WakeQueued {
+            return false;
+        }
+        if state.latest.is_some() {
+            state.signal = FrameSignal::RedrawRequested;
+            true
+        } else {
+            // An input/OS redraw may already have consumed the frame.
+            state.signal = FrameSignal::Idle;
+            false
+        }
+    }
+
+    fn take_for_redraw(&self) -> Option<GuestFrameUpdate> {
+        let mut state = self.state.lock().unwrap();
+        if state.signal == FrameSignal::RedrawRequested {
+            state.signal = FrameSignal::Idle;
+        }
+        // If a Winit wake is still queued, it already covers any publish
+        // racing this input/OS redraw. Leave that wake in charge.
+        state.latest.take()
+    }
+}
+
+const GUEST_TITLE_PERIOD: Duration = Duration::from_millis(250);
+const GUEST_STALL_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct GuestFrameSample {
+    sequence: u64,
+    produced_at: Instant,
+    callback_time: Duration,
+    batches: usize,
+}
+
+#[derive(Default)]
+struct GuestFrameStats {
+    latest: Option<GuestFrameSample>,
+    seconds_per_frame: Option<f64>,
+}
+
+impl GuestFrameStats {
+    fn observe(&mut self, frame: &GuestFrameUpdate) -> bool {
+        let SceneNode::Surface { draws, .. } = &frame.scene else {
+            return false;
+        };
+        if let Some(last) = self.latest {
+            if frame.sequence <= last.sequence || frame.produced_at < last.produced_at {
+                return false;
+            }
+            // The latest-only mailbox may skip guest frames. Sequence deltas
+            // recover the producer rate instead of counting host observations.
+            let elapsed = frame.produced_at.duration_since(last.produced_at);
+            self.seconds_per_frame = (!elapsed.is_zero())
+                .then(|| elapsed.as_secs_f64() / (frame.sequence - last.sequence) as f64);
+        }
+        self.latest = Some(GuestFrameSample {
+            sequence: frame.sequence,
+            produced_at: frame.produced_at,
+            callback_time: frame.callback_time,
+            batches: draws.len(),
+        });
+        true
+    }
+
+    fn caption(
+        &self,
+        base: &str,
+        now: Instant,
+        seed_submitted_at: Option<Instant>,
+        seed_batches: usize,
+    ) -> String {
+        if let Some(latest) = self.latest {
+            let age = now.saturating_duration_since(latest.produced_at);
+            let batches = latest.batches;
+            if age >= GUEST_STALL_AFTER {
+                return format!(
+                    "{base} | 0 guest FPS | last frame {:.1}s ago | {batches} batches/frame",
+                    age.as_secs_f64()
+                );
+            }
+            let callback_ms = latest.callback_time.as_secs_f64() * 1_000.0;
+            if let Some(period) = self.seconds_per_frame {
+                return format!(
+                    "{base} | {:.1} guest FPS | {:.1} ms/frame | {batches} batches/frame | {callback_ms:.1} ms callback",
+                    1.0 / period,
+                    period * 1_000.0
+                );
+            }
+            return format!("{base} | sampling guest FPS | {batches} batches/frame | {callback_ms:.1} ms callback");
+        }
+        if let Some(at) = seed_submitted_at {
+            let age = now.saturating_duration_since(at);
+            if age >= GUEST_STALL_AFTER {
+                return format!(
+                    "{base} | 0 guest FPS | last frame {:.1}s ago | {seed_batches} batches/frame",
+                    age.as_secs_f64()
+                );
+            }
+        }
+        format!("{base} | waiting for guest frame timing | {seed_batches} batches/frame")
+    }
+}
+
+#[cfg(test)]
+mod guest_close_tests {
+    use super::*;
+
+    #[test]
+    fn native_and_log_close_share_one_callback_after_pointer_cancel() {
+        let mut app = ShellApp::new(ShellConfig {
+            title: "fixture".into(),
+            subtitle: String::new(),
+            mode: ShellMode::CalculatorPreview,
+        });
+        let (events, seen) = std::sync::mpsc::channel();
+        let pointer = events.clone();
+        let when = Instant::now();
+        app.surface_pointer = Some(Arc::new(move |sample| {
+            assert_eq!(sample.phase, SurfacePointerPhase::Cancel);
+            assert_eq!(sample.received_at, Some(when));
+            pointer.send("cancel").unwrap();
+        }));
+        app.captured_pointer = Some(SurfacePointer {
+            phase: SurfacePointerPhase::Down,
+            x: 1.0,
+            y: 1.0,
+            received_at: None,
+        });
+        let mut close: Option<WindowCloseSink> = Some(Box::new(move || {
+            events.send("close").unwrap();
+        }));
+        // Both event branches use this method. A second request is idempotent.
+        app.request_guest_window_close(when, &mut close);
+        app.request_guest_window_close(when, &mut close);
+        assert!(close.is_none());
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["cancel", "close"]);
+    }
+}
+
+#[cfg(test)]
+mod guest_title_tests {
+    use super::*;
+    use crate::scene::Draw;
+
+    fn frame(sequence: u64, produced_at: Instant, batches: usize) -> GuestFrameUpdate {
+        GuestFrameUpdate {
+            scene: SceneNode::Surface {
+                frame: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 720.0,
+                    height: 405.0,
+                },
+                clear: [0.0, 0.0, 0.0, 1.0],
+                draws: Arc::new(vec![
+                    Draw {
+                        vertices: Vec::new(),
+                        texture: None,
+                        additive: false,
+                        sampler: None,
+                    };
+                    batches
+                ]),
+            },
+            sequence,
+            produced_at,
+            callback_time: Duration::from_millis(7),
+        }
+    }
+
+    #[test]
+    fn mailbox_wakes_for_frame_published_before_winit_and_coalesces_until_redraw() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mailbox = FrameMailbox::default();
+        let now = Instant::now();
+        mailbox.publish(frame(1, now, 1));
+        mailbox.publish(frame(2, now, 1));
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let wake_count = count.clone();
+        let state = Arc::downgrade(&mailbox.state);
+        mailbox.set_waker(move || {
+            // Notify outside the lock, so event processing can immediately acquire it.
+            assert!(state.upgrade().unwrap().try_lock().is_ok());
+            wake_count.fetch_add(1, Ordering::SeqCst);
+        });
+        mailbox.publish(frame(3, now, 1));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(mailbox.request_redraw_on_wake());
+        mailbox.publish(frame(4, now, 1));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!mailbox.request_redraw_on_wake());
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 4);
+        assert!(mailbox.take_for_redraw().is_none());
+
+        mailbox.publish(frame(5, now, 1));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(mailbox.request_redraw_on_wake());
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 5);
+    }
+
+    #[test]
+    fn mailbox_os_redraw_and_stale_wake_cannot_drop_the_next_publication() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mailbox = FrameMailbox::default();
+        let now = Instant::now();
+        let count = Arc::new(AtomicUsize::new(0));
+        let wake_count = count.clone();
+        mailbox.set_waker(move || {
+            wake_count.fetch_add(1, Ordering::SeqCst);
+        });
+
+        mailbox.publish(frame(1, now, 1));
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 1);
+        mailbox.publish(frame(2, now, 1));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(mailbox.request_redraw_on_wake());
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 2);
+
+        mailbox.publish(frame(3, now, 1));
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 3);
+        assert!(!mailbox.request_redraw_on_wake());
+        mailbox.publish(frame(4, now, 1));
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert!(mailbox.request_redraw_on_wake());
+        assert_eq!(mailbox.take_for_redraw().unwrap().sequence, 4);
+    }
+
+    #[test]
+    fn additive_lines_keep_premultiplied_rgb_without_attenuating_destination() {
+        let color = [220, 100, 40, 128];
+        let normal = retained_vertex_color(color, false);
+        let additive = retained_vertex_color(color, true);
+        assert!(normal.r() < color[0] && normal.r() > 0);
+        assert_eq!(additive.to_array()[..3], normal.to_array()[..3]);
+        assert_eq!(normal.a(), 128);
+        assert_eq!(additive.a(), 0);
+        assert_eq!(
+            retained_vertex_color([250, 50, 25, 0], true).to_array(),
+            [0; 4]
+        );
+    }
+
+    #[test]
+    fn hidden_guest_status_never_initializes_host_status_polls() {
+        let config = ShellConfig {
+            title: "Hidden status test".into(),
+            subtitle: String::new(),
+            mode: ShellMode::GuestScene {
+                hide_status: true,
+                scene: frame(1, Instant::now(), 1).scene,
+                on_action: Arc::new(Mutex::new(|_: &str| None)),
+                on_text: None,
+                missing_imports: Vec::new(),
+                last_stub: None,
+            },
+        };
+        let mut app = ShellApp::new(config);
+        assert!(app.last_time_poll.is_none());
+        assert!(app.last_battery_poll.is_none());
+        assert!(app.last_link_poll.is_none());
+        assert!(app.cached_time_str.is_empty());
+        assert!(app.cached_link.is_none());
+        let timing = app.refresh_host_status(true);
+        assert!(timing.clock.is_none() && timing.battery.is_none() && timing.link.is_none());
+        assert!(
+            app.last_time_poll.is_none()
+                && app.last_battery_poll.is_none()
+                && app.last_link_poll.is_none()
+        );
+        assert!(ShellMode::CalculatorPreview.shows_status_bar());
+        if let ShellMode::GuestScene { hide_status, .. } = &mut app.config.mode {
+            *hide_status = false;
+        }
+        assert!(app.config.mode.shows_status_bar());
+    }
+
+    #[test]
+    fn native_window_status_off_suppresses_host_polls_without_changing_guest_letterbox() {
+        let mut app = ShellApp::with_window_preferences(
+            ShellConfig {
+                title: "Native preferences test".into(),
+                subtitle: String::new(),
+                mode: ShellMode::GuestScene {
+                    hide_status: false,
+                    scene: frame(1, Instant::now(), 1).scene,
+                    on_action: Arc::new(Mutex::new(|_: &str| None)),
+                    on_text: None,
+                    missing_imports: Vec::new(),
+                    last_stub: None,
+                },
+            },
+            WindowPreferences {
+                scale_percent: 150,
+                status_bar: false,
+                ..Default::default()
+            },
+        );
+        assert!(app.config.mode.shows_status_bar());
+        assert!(!app.shows_status_bar());
+        assert!(app.cached_time_str.is_empty());
+        assert!(app.cached_link.is_none());
+        assert!(
+            app.last_time_poll.is_none()
+                && app.last_battery_poll.is_none()
+                && app.last_link_poll.is_none()
+        );
+        assert_eq!(app.config.mode.dimensions(), (720., 405.));
+        assert_eq!(
+            app.window_preferences
+                .scaled_size(app.config.mode.dimensions()),
+            (1080., 607.5)
+        );
+
+        let egui = app.egui_ctx.clone();
+        app.skip_boot = true;
+        egui.begin_frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080., 800.),
+            )),
+            ..Default::default()
+        });
+        let timing = app.ui(&egui, true, &PointerEventTimes::default());
+        let _ = egui.end_frame();
+        let frame = app.phone_rect.unwrap();
+        assert_eq!(
+            (frame.width(), frame.height(), frame.min.y),
+            (1080., 607.5, 96.25)
+        );
+        assert_eq!(app.config.mode.dimensions(), (720., 405.));
+        assert!(
+            timing.status_polls.clock.is_none()
+                && timing.status_polls.battery.is_none()
+                && timing.status_polls.link.is_none()
+        );
+    }
+
+    #[test]
+    fn guest_rate_uses_production_clock_and_counts_frames_skipped_by_mailbox() {
+        let mut stats = GuestFrameStats::default();
+        let start = Instant::now();
+        assert!(stats.observe(&frame(10, start, 8)));
+        let first = stats.caption("Game", start, None, 0);
+        assert!(first.contains("sampling guest FPS") && first.contains("8 batches/frame"));
+        let next = start + Duration::from_millis(100);
+        assert!(stats.observe(&frame(14, next, 11)));
+        let live = stats.caption("Game", next, None, 0);
+        assert!(live.contains("40.0 guest FPS"));
+        assert!(live.contains("25.0 ms/frame"));
+        assert!(live.contains("11 batches/frame") && live.contains("7.0 ms callback"));
+        assert!(!stats.observe(&frame(13, next, 4)));
+        assert!(!stats.observe(&frame(15, start, 4)));
+        assert_eq!(stats.caption("Game", next, None, 0), live);
+    }
+
+    #[test]
+    fn stalled_guest_uses_age_and_never_advertises_stale_rate() {
+        let mut stats = GuestFrameStats::default();
+        let start = Instant::now();
+        assert!(stats.observe(&frame(1, start, 9)));
+        let next = start + Duration::from_millis(20);
+        assert!(stats.observe(&frame(2, next, 12)));
+        let stale = stats.caption("Game", next + Duration::from_millis(1200), None, 0);
+        assert!(stale.contains("0 guest FPS") && stale.contains("1.2s ago"));
+        assert!(stale.contains("12 batches/frame") && !stale.contains("ms/frame"));
+        let seed_only = GuestFrameStats::default().caption(
+            "Game",
+            start + Duration::from_secs(2),
+            Some(start),
+            9,
+        );
+        assert!(seed_only.contains("0 guest FPS") && seed_only.contains("9 batches/frame"));
+    }
+}
+
 pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
+    run_shell_with_frames(config, None)
+}
+
+pub fn run_shell_with_frames(
+    config: ShellConfig,
+    frames: Option<FrameMailbox>,
+) -> Result<(), ShellError> {
+    run_shell_with_input(config, frames, None)
+}
+
+pub fn run_shell_with_input(
+    config: ShellConfig,
+    frames: Option<FrameMailbox>,
+    pointer: Option<SurfacePointerSink>,
+) -> Result<(), ShellError> {
+    run_shell_with_input_and_foreground(config, frames, pointer, None)
+}
+
+pub fn run_shell_with_input_and_foreground(
+    config: ShellConfig,
+    frames: Option<FrameMailbox>,
+    pointer: Option<SurfacePointerSink>,
+    foreground: Option<ForegroundSink>,
+) -> Result<(), ShellError> {
+    run_shell_with_guest_lifecycle(config, frames, pointer, foreground, None)
+}
+
+pub fn run_shell_with_guest_lifecycle(
+    config: ShellConfig,
+    frames: Option<FrameMailbox>,
+    pointer: Option<SurfacePointerSink>,
+    foreground: Option<ForegroundSink>,
+    close: Option<WindowCloseSink>,
+) -> Result<(), ShellError> {
     use winit::event::{Event, WindowEvent};
-    use winit::event_loop::{ControlFlow, EventLoop};
+    use winit::event_loop::{ControlFlow, EventLoopBuilder};
     use winit::window::WindowBuilder;
 
-    let event_loop = EventLoop::new().map_err(|e| ShellError::Window(e.to_string()))?;
+    enum ShellEvent {
+        GuestFrameReady,
+        #[cfg(windows)]
+        LogConsoleClosed,
+    }
+    let event_loop = EventLoopBuilder::<ShellEvent>::with_user_event()
+        .build()
+        .map_err(|e| ShellError::Window(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let window_preferences = WindowPreferences::from_env();
     let mut dimensions = config.mode.dimensions();
+    let (window_width, window_height) = window_preferences.scaled_size(dimensions);
+    let (minimum_width, minimum_height) = window_preferences.minimum_size(dimensions);
+    let base_title = format!("iComputer — {}", config.title);
     let window = WindowBuilder::new()
-        .with_title(format!("iComputer — {}", config.title))
-        .with_inner_size(winit::dpi::LogicalSize::new(
-            dimensions.0 as f64,
-            dimensions.1 as f64,
-        ))
-        .with_min_inner_size(winit::dpi::LogicalSize::new(260.0, 260.0))
+        .with_maximized(std::env::var_os("WINEGLASS_WINDOW_MAXIMIZED").is_some())
+        .with_title(&base_title)
+        .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(minimum_width, minimum_height))
         .build(&event_loop)
         .map_err(|e| ShellError::Window(e.to_string()))?;
     // Leak the window so the wgpu surface can be 'static for the event loop.
     let window: &'static winit::window::Window = Box::leak(Box::new(window));
+    if let Some(frames) = &frames {
+        // Winit proxies are Send everywhere, but not Sync on Windows.
+        let proxy = Mutex::new(event_loop.create_proxy());
+        frames.set_waker(move || {
+            let _ = proxy
+                .lock()
+                .unwrap()
+                .send_event(ShellEvent::GuestFrameReady);
+        });
+    }
 
-    let mut app = ShellApp::new(config);
+    // Only the live guest shell has a graceful-close hook. Never mount this
+    // launcher-supplied signal on previews, startup-error, or other shells.
+    #[cfg(windows)]
+    let _log_close_waiter = close.as_ref().and_then(|_| {
+        let proxy = event_loop.create_proxy();
+        crate::log_close_event::subscribe_from_env(move || {
+            let _ = proxy.send_event(ShellEvent::LogConsoleClosed);
+        })
+    });
+
+    let mut app = ShellApp::with_window_preferences(config, window_preferences);
+    app.surface_pointer = pointer;
     let mut gpu: Option<InnerGpu> = None;
+    let mut pointer_event_times = PointerEventTimes::default();
     let mut egui_state: Option<egui_winit::State> = None;
+    let mut reported_guest_present = false;
+    let mut presented_native_frame = false;
+    let mut foreground = foreground;
+    let mut close = close;
+    let trace_host_timing = std::env::var_os("WINEGLASS_HOST_FRAME_TRACE").is_some();
+    let mut host_report_due = Instant::now();
+    let mut seed_submitted_at = None;
+    let mut guest_stats = GuestFrameStats::default();
+    let mut frame_profiler = frames
+        .as_ref()
+        .and_then(|_| frame_profile::HostProfiler::from_env(Instant::now()));
+    let mut title_update_due = Instant::now();
+    let mut shown_title = base_title.clone();
 
     event_loop
         .run(move |event, elwt| match event {
@@ -1461,7 +2308,10 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                         .copied()
                         .find(|f| f.is_srgb())
                         .unwrap_or(caps.formats[0]);
-                    let present = wgpu::PresentMode::Fifo;
+                    let present = window_preferences.present_mode(&caps.present_modes);
+                    if !window_preferences.vsync && present != wgpu::PresentMode::Immediate {
+                        eprintln!("[wineglass:settings] this surface does not support VSync off; using FIFO");
+                    }
                     let config = wgpu::SurfaceConfiguration {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         format,
@@ -1474,6 +2324,7 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                     };
                     surface.configure(&device, &config);
                     let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+                    app.native_guest_textures = Default::default();
                     gpu = Some(InnerGpu {
                         surface,
                         device,
@@ -1491,15 +2342,42 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                 }
                 window.request_redraw();
             }
+            Event::UserEvent(ShellEvent::GuestFrameReady) => {
+                if frames.as_ref().is_some_and(FrameMailbox::request_redraw_on_wake) {
+                    window.request_redraw();
+                }
+            }
+            #[cfg(windows)]
+            Event::UserEvent(ShellEvent::LogConsoleClosed) if !elwt.exiting() => {
+                app.request_guest_window_close(Instant::now(), &mut close);
+                elwt.exit();
+            }
             Event::WindowEvent { event, .. } => {
+                let received_at = Instant::now();
                 let _consumed = if let Some(st) = egui_state.as_mut() {
+                    let before = st.egui_input().events.len();
                     let out = st.on_window_event(window, &event);
+                    if app.surface_pointer.is_some() {
+                        pointer_event_times.append(before, &st.egui_input().events, received_at);
+                    }
                     out.consumed
                 } else {
                     false
                 };
                 match event {
-                    WindowEvent::CloseRequested => elwt.exit(),
+                    WindowEvent::CloseRequested => {
+                        app.request_guest_window_close(received_at, &mut close);
+                        elwt.exit();
+                    },
+                    WindowEvent::Focused(false) => { app.cancel_surface_pointer(received_at); window.request_redraw(); },
+                    WindowEvent::Focused(true) => {
+                        if presented_native_frame && window.has_focus() {
+                            if let Some(notify) = foreground.take() {
+                                notify();
+                            }
+                        }
+                        window.request_redraw();
+                    }
                     WindowEvent::Resized(new_size) => {
                         if new_size.width > 0 && new_size.height > 0 {
                             if let Some(g) = gpu.as_mut() {
@@ -1511,6 +2389,16 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                         window.request_redraw();
                     }
                     WindowEvent::RedrawRequested => {
+                        // Consume the newest frame at the actual redraw, not
+                        // when its wake is merely queued. This lets several
+                        // publications coalesce while the GPU/OS is busy.
+                        if let Some(frame) = frames.as_ref().and_then(FrameMailbox::take_for_redraw) {
+                            if let ShellMode::GuestScene { scene, .. } = &mut app.config.mode {
+                                if guest_stats.observe(&frame) {
+                                    *scene = frame.scene;
+                                }
+                            }
+                        }
                         let now = Instant::now();
                         let dt = now.duration_since(app.last_frame).as_secs_f32();
                         if dt > 0.0 && dt < 1.0 {
@@ -1529,21 +2417,38 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                             (s.width.max(1), s.height.max(1))
                         };
                         let ppp = window.scale_factor() as f32;
+                        if let Some(g) = gpu.as_mut() {
+                            app.prepare_guest_sampler_textures(&g.device, &g.queue, &mut g.renderer);
+                        }
+                        let phase_start = trace_start(trace_host_timing);
                         let raw_input = egui_state
                             .as_mut()
                             .map(|st| st.take_egui_input(window))
                             .unwrap_or_default();
                         app.egui_ctx.begin_frame(raw_input);
-                        app.ui(&app.egui_ctx.clone());
+                        let input_setup = trace_elapsed(phase_start);
+                        let ui_timing = app.ui(&app.egui_ctx.clone(), trace_host_timing, &pointer_event_times);
+                        pointer_event_times.clear();
+                        let phase_start = trace_start(trace_host_timing);
                         if dimensions!=app.config.mode.dimensions(){
                             dimensions=app.config.mode.dimensions();
-                            let _=window.request_inner_size(winit::dpi::LogicalSize::new(dimensions.0,dimensions.1));
+                            if let Some((width, height)) = window_preferences.size_after_guest_resize(
+                                dimensions, window.is_maximized(), window.fullscreen().is_some(),
+                            ) {
+                                let (min_w, min_h) = window_preferences.minimum_size(dimensions);
+                                window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+                                let _ = window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
+                            }
                         }
                         let full_output = app.egui_ctx.end_frame();
+                        let end_frame = trace_elapsed(phase_start);
+                        let phase_start = trace_start(trace_host_timing);
                         let clipped = app
                             .egui_ctx
                             .tessellate(full_output.shapes, full_output.pixels_per_point);
+                        let tessellate = trace_elapsed(phase_start);
                         if let Some(g) = gpu.as_mut() {
+                            let phase_start = trace_start(trace_host_timing);
                             for (id, image_delta) in &full_output.textures_delta.set {
                                 g.renderer
                                     .update_texture(&g.device, &g.queue, *id, image_delta);
@@ -1551,6 +2456,8 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                             for id in &full_output.textures_delta.free {
                                 g.renderer.free_texture(id);
                             }
+                            let textures = trace_elapsed(phase_start);
+                            let phase_start = trace_start(trace_host_timing);
                             let screen_descriptor = egui_wgpu::ScreenDescriptor {
                                 size_in_pixels: [w, h],
                                 pixels_per_point: ppp,
@@ -1567,6 +2474,8 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                                 &clipped,
                                 &screen_descriptor,
                             );
+                            let buffers = trace_elapsed(phase_start);
+                            let acquire_started = Instant::now();
                             let frame = match g.surface.get_current_texture() {
                                 Ok(f) => f,
                                 Err(wgpu::SurfaceError::Lost)
@@ -1579,6 +2488,7 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                                     return;
                                 }
                             };
+                            let acquired = trace_start(trace_host_timing);
                             let view = frame
                                 .texture
                                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1605,6 +2515,64 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                             }
                             g.queue.submit(std::iter::once(encoder.finish()));
                             frame.present();
+                            let presented = trace_start(trace_host_timing);
+                            if let (Some(profiler), Some(sample)) =
+                                (&mut frame_profiler, guest_stats.latest)
+                            {
+                                profiler.submitted(
+                                    Instant::now(),
+                                    sample.sequence,
+                                    sample.produced_at,
+                                );
+                            }
+                            presented_native_frame = true;
+                            if window.has_focus() {
+                                if let Some(notify) = foreground.take() {
+                                    notify();
+                                }
+                            }
+                            if trace_host_timing {
+                                let after = Instant::now();
+                                let redraw_ms = after.duration_since(now).as_secs_f64()*1000.0;
+                                if after >= host_report_due && (dt > 0.1 || redraw_ms > 40.0) {
+                                    let acquired = acquired.unwrap_or(after);
+                                    let presented = presented.unwrap_or(after);
+                                    eprintln!(
+                                        concat!(
+                                            "[wineglass:timing] host redraw={redraw_ms:.1} ms, interval={:.1} ms, acquire+submit={:.1} ms, texture updates={}; ",
+                                            "ms: input_setup={:.1} input_ui={:.1} status={:.1} (clock={} battery={} link={}) ",
+                                            "content={:.1} (pointer={:.1}) end_frame={:.1} tessellate={:.1} textures={:.1} buffers={:.1} ",
+                                            "acquire={:.1} render_submit_present={:.1} after_present={:.1}; clipped_meshes={}"
+                                        ),
+                                        f64::from(dt) * 1000.0,
+                                        millis(presented.duration_since(acquire_started)),
+                                        full_output.textures_delta.set.len(),
+                                        millis(input_setup),
+                                        millis(ui_timing.input),
+                                        millis(ui_timing.status),
+                                        poll_millis(ui_timing.status_polls.clock),
+                                        poll_millis(ui_timing.status_polls.battery),
+                                        poll_millis(ui_timing.status_polls.link),
+                                        millis(ui_timing.content),
+                                        millis(ui_timing.pointer),
+                                        millis(end_frame),
+                                        millis(tessellate),
+                                        millis(textures),
+                                        millis(buffers),
+                                        millis(acquired.duration_since(acquire_started)),
+                                        millis(presented.duration_since(acquired)),
+                                        millis(after.duration_since(presented)),
+                                        clipped.len(),
+                                        redraw_ms = redraw_ms,
+                                    );
+                                    host_report_due = after + std::time::Duration::from_secs(2);
+                                }
+                            }
+                            if !reported_guest_present && app.shows_game_surface() {
+                                eprintln!("[wineglass:graphics] native guest surface presented (frame={}x{}, window={w}x{h})", dimensions.0, dimensions.1);
+                                reported_guest_present = true;
+                                seed_submitted_at = Some(Instant::now());
+                            }
                         }
                         if app.is_booting() || app.show_debug {
                             window.request_redraw();
@@ -1616,6 +2584,32 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                 }
             }
             Event::AboutToWait => {
+                if frames.is_some() {
+                    let now = Instant::now();
+                    if let Some(profiler) = &mut frame_profiler {
+                        profiler.report_if_due(now);
+                    }
+                    if now >= title_update_due && app.shows_game_surface() {
+                        let seed_batches = match &app.config.mode {
+                            ShellMode::GuestScene { scene: SceneNode::Surface { draws, .. }, .. } => draws.len(),
+                            _ => 0,
+                        };
+                        let title = guest_stats.caption(&base_title, now, seed_submitted_at, seed_batches);
+                        if title != shown_title {
+                            window.set_title(&title);
+                            shown_title = title;
+                        }
+                        title_update_due = now + GUEST_TITLE_PERIOD;
+                    }
+                    // Frames provide their own wakes; only a low-frequency
+                    // title update needs a timer (e.g. to report a stall).
+                    let flow = if app.shows_game_surface() {
+                        ControlFlow::WaitUntil(title_update_due)
+                    } else {
+                        ControlFlow::Wait
+                    };
+                    elwt.set_control_flow(flow);
+                }
                 if app.is_booting() {
                     window.request_redraw();
                 }

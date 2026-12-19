@@ -1,6 +1,45 @@
+mod clock_extras;
+mod error_strings;
+mod extra_strings;
+mod guest_addrinfo;
+#[cfg(test)]
+mod guest_addrinfo_tests;
+mod guest_callback;
+mod guest_network_trace;
+mod guest_tcp;
+mod guest_wait;
+mod strdup;
+pub use guest_callback::{GuestCallback, GuestCallbackResult, GuestCallbackReturn};
+pub use guest_tcp::{install_guest_tcp, GuestTcp};
+pub use guest_wait::GuestWait;
+pub(crate) use guest_wait::GuestWaitResult;
+mod guest_crc32;
+mod guest_deflate;
+mod guest_zlib;
 mod libcxx;
+mod libcxx_threads;
+mod log_buffer;
+mod strto_int;
+pub use log_buffer::{LogSnapshot, StubLog};
+pub(crate) mod pthread_attrs;
+mod scanf;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
+
+// Use the host's established C math library rather than computing 2^n first:
+// a separately overflowed or underflowed power gives incorrect ldexp results.
+#[cfg_attr(all(unix, not(target_vendor = "apple")), link(name = "m"))]
+#[cfg_attr(all(windows, target_env = "msvc"), link(name = "ucrt"))]
+extern "C" {
+    #[link_name = "ldexp"]
+    fn host_ldexp(value: f64, exponent: i32) -> f64;
+    // On the supported IEEE binary-float hosts scalbnf and ldexpf are
+    // equivalent; the Windows UCRT exports scalbnf but not ldexpf.
+    #[link_name = "scalbnf"]
+    fn host_ldexpf(value: f32, exponent: i32) -> f32;
+    #[link_name = "frexp"]
+    fn host_frexp(value: f64, exponent: *mut i32) -> f64;
+}
 
 #[derive(Debug, Clone)]
 pub struct StubArgs {
@@ -11,6 +50,8 @@ pub struct StubArgs {
     /// Return address (x30) at stub entry — the call site.
     pub call_site: u64,
     pub guest_pc: u64,
+    /// Whether this import is running on the guest main CPU context.
+    pub on_main_thread: bool,
     /// Guest stack pointer at stub entry (Darwin variadic args live here).
     pub sp: u64,
     /// Full guest register file at stub entry (x0..x30) for libobjc
@@ -26,8 +67,21 @@ pub struct StubArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubOutcome {
     Sort,
+    Pthread,
+    CxxThreadKey,
+    TlvBootstrap,
+    TlvAtExit,
+    ErrnoAddress,
+    ReturnWithErrno {
+        value: u64,
+        errno: u32,
+    },
     Return(u64),
     ReturnFloat(u64),
+    ReturnFloatWithErrno {
+        bits: u64,
+        errno: u32,
+    },
     /// Return four scalar FP registers (d0..d3) — e.g. CGRect returns
     /// (origin.x, origin.y, width, height) as doubles.
     ReturnRect([u64; 4]),
@@ -43,6 +97,9 @@ pub enum StubOutcome {
     /// Tail-call a guest function with explicit x0..x7 register values
     /// (x30 still returns to the stub caller's continuation).
     CallGuestWithArgs(u64, [u64; 8]),
+    /// Call guest code, resume native logic, then return to the original caller.
+    GuestCallback(GuestCallback),
+    GuestWait(GuestWait),
     Exit(i64),
 }
 
@@ -78,10 +135,17 @@ pub struct ResolvedImport {
 /// library, call site) instead of jumping into the void.
 pub struct StubRegistry {
     handlers: HashMap<String, StubHandler>,
-    pub log: Vec<StubCall>,
+    data_words: HashMap<String, u32>,
+    pub(crate) on_main_thread: bool,
+    thread_startup_trace_remaining: u8,
+    guest_network_trace: guest_network_trace::Trace,
+    pub log: StubLog,
     pub stdout: Vec<u8>,
     addr_names: std::sync::Arc<HashMap<u64, String>>,
 }
+
+// A task name in the isolated guest Mach namespace, not a host process handle.
+pub(crate) const MACH_TASK_SELF_PORT: u32 = 0x103;
 
 impl Default for StubRegistry {
     fn default() -> Self {
@@ -93,7 +157,17 @@ impl StubRegistry {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
-            log: Vec::new(),
+            data_words: HashMap::new(),
+            on_main_thread: true,
+            thread_startup_trace_remaining: if std::env::var_os("WINEGLASS_TRACE_THREAD_STARTUP")
+                .is_some_and(|value| value == "1")
+            {
+                128
+            } else {
+                0
+            },
+            guest_network_trace: guest_network_trace::Trace::from_env(),
+            log: StubLog::default(),
             stdout: Vec::new(),
             addr_names: std::sync::Arc::new(HashMap::new()),
         }
@@ -124,6 +198,21 @@ impl StubRegistry {
         self.handlers.insert(name.to_string(), handler);
     }
 
+    /// Initial guest value of a registered 32-bit imported data symbol.
+    pub fn register_data_word_u32(&mut self, name: &str, value: u32) {
+        self.data_words.insert(name.to_string(), value);
+    }
+
+    pub fn data_word_u32(&self, name: &str) -> Option<u32> {
+        self.data_words
+            .get(name)
+            .or_else(|| {
+                name.strip_prefix('_')
+                    .and_then(|bare| self.data_words.get(bare))
+            })
+            .copied()
+    }
+
     pub fn has_handler(&self, name: &str) -> bool {
         if self.handlers.contains_key(name) {
             return true;
@@ -136,6 +225,11 @@ impl StubRegistry {
         self.handlers.contains_key(&underscored)
     }
 
+    /// Clone a registered import handler for a compatibility layer that needs
+    /// to wrap an existing scoped service (e.g. bundle descriptors and sockets).
+    pub fn registered_handler(&self, name: &str) -> Option<StubHandler> {
+        self.get_handler(name)
+    }
     fn get_handler(&self, name: &str) -> Option<StubHandler> {
         if let Some(h) = self.handlers.get(name) {
             return Some(h.clone());
@@ -146,6 +240,22 @@ impl StubRegistry {
         }
         let underscored = format!("_{stripped}");
         self.handlers.get(&underscored).cloned()
+    }
+
+    pub(crate) fn thread_startup_trace_enabled(&self) -> bool {
+        self.thread_startup_trace_remaining != 0
+    }
+
+    pub(crate) fn trace_thread_startup(&mut self, op: &str, status: Option<u64>) {
+        if self.thread_startup_trace_remaining == 0 {
+            return;
+        }
+        self.thread_startup_trace_remaining -= 1;
+        if let Some(status) = status {
+            eprintln!("[wineglass:thread-startup] {op} status={status}");
+        } else {
+            eprintln!("[wineglass:thread-startup] {op} parked");
+        }
     }
 
     pub fn dispatch(
@@ -171,14 +281,11 @@ impl StubRegistry {
         all_regs: [u64; 31],
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
-        self.log.push(StubCall {
-            name: name.to_string(),
-            args,
-            call_site,
-        });
+        self.log.record(name, args, call_site);
         let handler = self.get_handler(name)?;
         let stub_args = StubArgs {
             name: name.to_string(),
+            on_main_thread: self.on_main_thread,
             args,
             fp,
             call_site,
@@ -187,75 +294,202 @@ impl StubRegistry {
             all_regs,
             addr_names: self.addr_names.clone(),
         };
-        let outcome = handler.lock().unwrap()(&stub_args, memory, &mut self.stdout);
+        let mut outcome = handler.lock().unwrap()(&stub_args, memory, &mut self.stdout);
+        self.guest_network_trace
+            .observe(name, self.on_main_thread, &mut outcome);
+        if self.thread_startup_trace_enabled() {
+            let op = name.trim_start_matches('_');
+            if op.starts_with("pthread_attr_") {
+                if let StubOutcome::Return(status) = outcome {
+                    self.trace_thread_startup(op, Some(status));
+                }
+            }
+        }
         Some(outcome)
     }
 
+    /// Set once before guest execution. New registries install an offline resolver.
+    pub fn install_guest_addrinfo(
+        &mut self,
+        resolver: wineglass_host::net::bounded_dns::BoundedDns,
+    ) {
+        self.install_guest_addrinfo_with_observer(resolver, |_, _| {});
+    }
+
+    /// The observer receives only a named TCP endpoint with a nonzero port that
+    /// was successfully published to the guest. The name is the exact input,
+    /// not a claim about a canonical DNS name. This is not a connection gate.
+    pub fn install_guest_addrinfo_with_observer(
+        &mut self,
+        resolver: wineglass_host::net::bounded_dns::BoundedDns,
+        on_publish: impl Fn(&str, std::net::SocketAddr) + Send + Sync + 'static,
+    ) {
+        guest_addrinfo::install(
+            self,
+            move |name, port| resolver.resolve(name, port),
+            on_publish,
+        );
+    }
+
     pub fn install_builtins(&mut self) {
+        // Read once per registry; hot libc paths only branch on the captured flag.
+        let verbose_runtime_trace =
+            std::env::var_os("WINEGLASS_VERBOSE_RUNTIME_TRACE").is_some_and(|value| value == "1");
+        self.data_words
+            .insert("mach_task_self_".into(), MACH_TASK_SELF_PORT);
+        scanf::install(self);
+        // The current runtime has one guest thread. Each registry gets its own continuation.
+        let mut strtok_next = None::<u64>;
+        self.register(
+            "strtok",
+            stub_handler(move |a, mem, _| {
+                let input = if a.args[0] != 0 {
+                    Some(a.args[0])
+                } else {
+                    strtok_next.take()
+                };
+                // A new string always replaces the previous sequence, including empty input.
+                strtok_next = None;
+                let Some(input) = input else {
+                    return StubOutcome::Return(0);
+                };
+                let delim_ptr = a.args[1];
+                if delim_ptr == 0 {
+                    return StubOutcome::Return(0);
+                }
+
+                let result = (|| {
+                    let read = |mem: &GuestMemory, base: u64, i: u64| {
+                        let ptr = base.checked_add(i)?;
+                        Some((ptr, mem.read_bytes(ptr, 1).ok()?[0]))
+                    };
+                    let mut delimiters = [false; 256];
+                    let mut terminated = false;
+                    for i in 0..4096 {
+                        let (_, b) = read(mem, delim_ptr, i)?;
+                        if b == 0 {
+                            terminated = true;
+                            break;
+                        }
+                        delimiters[usize::from(b)] = true;
+                    }
+                    if !terminated {
+                        return None;
+                    }
+
+                    let mut start = None;
+                    for i in 0..262_144 {
+                        let (ptr, b) = read(mem, input, i)?;
+                        if b == 0 {
+                            return start;
+                        }
+                        if delimiters[usize::from(b)] {
+                            if start.is_some() {
+                                let next = ptr.checked_add(1)?;
+                                mem.write_bytes(ptr, &[0]).ok()?;
+                                strtok_next = Some(next);
+                                return start;
+                            }
+                        } else if start.is_none() {
+                            start = Some(ptr);
+                        }
+                    }
+                    None
+                })();
+                StubOutcome::Return(result.unwrap_or(0))
+            }),
+        );
+
         self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
-        // One guest thread. Track recursive mutex ownership and Darwin errors.
-        let locks = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<u64, (u32, u32)>::new()));
-        for name in [
+        self.register(
+            "_tlv_bootstrap",
+            stub_handler(|_, _, _| StubOutcome::TlvBootstrap),
+        );
+        self.register(
+            "_tlv_atexit",
+            stub_handler(|_, _, _| StubOutcome::TlvAtExit),
+        );
+        self.register("__error", stub_handler(|_, _, _| StubOutcome::ErrnoAddress));
+        self.register(
             "pthread_mutexattr_init",
+            stub_handler(|a, mem, _| {
+                StubOutcome::Return(if a.args[0] != 0 && mem.write_u32(a.args[0], 0).is_ok() {
+                    0
+                } else {
+                    22
+                })
+            }),
+        );
+        self.register(
             "pthread_mutexattr_settype",
+            stub_handler(|a, mem, _| {
+                StubOutcome::Return(
+                    if a.args[0] != 0
+                        && a.args[1] <= 3
+                        && mem.write_u32(a.args[0], a.args[1] as u32).is_ok()
+                    {
+                        0
+                    } else {
+                        22
+                    },
+                )
+            }),
+        );
+        // Synchronization and lifecycle run on Machine, which owns both
+        // the worker CPU contexts and shared guest memory.
+        for name in [
+            "semaphore_create",
+            "semaphore_destroy",
+            "semaphore_signal",
+            "semaphore_wait",
+            "usleep",
+            "pthread_create",
+            "pthread_join",
+            "pthread_detach",
+            "pthread_self",
+            "pthread_threadid_np",
+            "pthread_setname_np",
+            "pthread_key_create",
+            "pthread_key_delete",
+            "pthread_getspecific",
+            "pthread_setspecific",
+            "pthread_cond_init",
+            "pthread_cond_destroy",
+            "pthread_cond_wait",
+            "pthread_cond_signal",
+            "pthread_cond_broadcast",
             "pthread_mutex_init",
             "pthread_mutex_destroy",
             "pthread_mutex_lock",
             "pthread_mutex_trylock",
             "pthread_mutex_unlock",
         ] {
-            let locks = locks.clone();
-            self.register(
-                name,
-                stub_handler(move |a, mem, _| {
-                    let mut locks = locks.lock().unwrap();
-                    let [ptr, arg, ..] = a.args;
-                    if !mem.is_mapped(ptr, 4) {
-                        return StubOutcome::Return(22);
-                    }
-                    let (kind, depth) = locks.get(&ptr).copied().unwrap_or_default();
-                    let status = match name {
-                        "pthread_mutexattr_init" => {
-                            let _ = mem.write_u32(ptr, 0);
-                            0
-                        }
-                        "pthread_mutexattr_settype" if arg <= 3 => {
-                            let _ = mem.write_u32(ptr, arg as u32);
-                            0
-                        }
-                        "pthread_mutex_init" => {
-                            let ty = if arg == 0 {
-                                0
-                            } else {
-                                mem.read_u32(arg).unwrap_or(0)
-                            };
-                            locks.insert(ptr, (ty, 0));
-                            0
-                        }
-                        "pthread_mutex_destroy" if depth != 0 => 16,
-                        "pthread_mutex_destroy" => {
-                            locks.remove(&ptr);
-                            0
-                        }
-                        "pthread_mutex_unlock" if depth == 0 => 1,
-                        "pthread_mutex_unlock" => {
-                            locks.insert(ptr, (kind, depth - 1));
-                            0
-                        }
-                        "pthread_mutex_lock" | "pthread_mutex_trylock"
-                            if kind == 2 || depth == 0 =>
-                        {
-                            locks.insert(ptr, (kind, depth + 1));
-                            0
-                        }
-                        "pthread_mutex_trylock" => 16,
-                        "pthread_mutex_lock" => 11,
-                        _ => 22,
-                    };
-                    StubOutcome::Return(status)
-                }),
-            );
+            self.register(name, stub_handler(|_, _, _| StubOutcome::Pthread));
         }
+        self.register(
+            "pthread_equal",
+            stub_handler(|a, _, _| StubOutcome::Return(u64::from(a.args[0] == a.args[1]))),
+        );
+        self.register(
+            "pthread_mutexattr_destroy",
+            stub_handler(|a, mem, _| {
+                StubOutcome::Return(
+                    if a.args[0] != 0 && mem.write_u32(a.args[0], u32::MAX).is_ok() {
+                        0
+                    } else {
+                        22
+                    },
+                )
+            }),
+        );
+        pthread_attrs::install(self);
+        error_strings::install(self);
+        clock_extras::install(self);
+        guest_crc32::install(self);
+        guest_deflate::install(self);
+        guest_zlib::install(self);
+        extra_strings::install(self);
+        strto_int::install(self);
         // Per-process Park-Miller state for libc rand/srand.
         let seed = std::sync::Arc::new(std::sync::Mutex::new(1u32));
         let setter = seed.clone();
@@ -379,10 +613,12 @@ impl StubRegistry {
                             let _ = mem.write_bytes(dst, &text.as_bytes()[..n]);
                             let _ = mem.write_bytes(dst + n as u64, &[0]);
                         }
-                        eprintln!(
-                            "[wineglass:stub] snprintf -> {text:?} call_site=0x{:x}",
-                            a.call_site
-                        );
+                        if verbose_runtime_trace {
+                            eprintln!(
+                                "[wineglass:stub] snprintf -> {text:?} call_site=0x{:x}",
+                                a.call_site
+                            );
+                        }
                         StubOutcome::Return(text.len() as u64)
                     },
                 ),
@@ -588,6 +824,15 @@ impl StubRegistry {
             }),
         );
         self.register("atof", self.handlers["strtod"].clone());
+        // Darwin's two-double homogenous aggregate returns in d0 and d1.
+        self.register(
+            "__sincos_stret",
+            stub_handler(|a, _, _| {
+                let (s, c) = f64::from_bits(a.fp[0]).sin_cos();
+                StubOutcome::ReturnRect([s.to_bits(), c.to_bits(), 0, 0])
+            }),
+        );
+
         self.register(
             "__sincosf_stret",
             stub_handler(|a, _, _| {
@@ -612,6 +857,73 @@ impl StubRegistry {
                 }),
             );
         }
+        // Darwin assigns FP and integer argument registers independently:
+        // ldexp takes d0 (s0 for float) plus w0; frexp takes d0 plus x0.
+        self.register(
+            "ldexp",
+            stub_handler(|a, _, _| {
+                let x = f64::from_bits(a.fp[0]);
+                // SAFETY: standard host C ABI with only scalar arguments.
+                let y = if x.is_finite() && x != 0.0 {
+                    unsafe { host_ldexp(x, a.args[0] as i32) }
+                } else {
+                    x
+                };
+                if x.is_finite() && x != 0.0 && (y.is_infinite() || y == 0.0) {
+                    StubOutcome::ReturnFloatWithErrno {
+                        bits: y.to_bits(),
+                        errno: 34,
+                    }
+                } else {
+                    StubOutcome::ReturnFloat(y.to_bits())
+                }
+            }),
+        );
+        self.register(
+            "ldexpf",
+            stub_handler(|a, _, _| {
+                let x = f32::from_bits(a.fp[0] as u32);
+                // SAFETY: standard host C ABI with only scalar arguments.
+                let y = if x.is_finite() && x != 0.0 {
+                    unsafe { host_ldexpf(x, a.args[0] as i32) }
+                } else {
+                    x
+                };
+                let bits = u64::from(y.to_bits());
+                if x.is_finite() && x != 0.0 && (y.is_infinite() || y == 0.0) {
+                    StubOutcome::ReturnFloatWithErrno { bits, errno: 34 }
+                } else {
+                    StubOutcome::ReturnFloat(bits)
+                }
+            }),
+        );
+        self.register(
+            "frexp",
+            stub_handler(|a, mem, _| {
+                let dst = a.args[0];
+                if dst == 0 || !mem.is_mapped(dst, 4) {
+                    return StubOutcome::ReturnFloatWithErrno {
+                        bits: f64::NAN.to_bits(),
+                        errno: 14,
+                    };
+                }
+                let x = f64::from_bits(a.fp[0]);
+                let mut exponent = 0i32;
+                // SAFETY: the C out pointer targets our own stack, never guest memory.
+                let y = if x.is_finite() && x != 0.0 {
+                    unsafe { host_frexp(x, &mut exponent) }
+                } else {
+                    x
+                };
+                if mem.write_u32(dst, exponent as u32).is_err() {
+                    return StubOutcome::ReturnFloatWithErrno {
+                        bits: f64::NAN.to_bits(),
+                        errno: 14,
+                    };
+                }
+                StubOutcome::ReturnFloat(y.to_bits())
+            }),
+        );
         // Darwin scalar math calls pass their values in s0/s1 or d0/d1.
         for symbol in [
             "sinf", "cosf", "acosf", "tanf", "tanhf", "log10f", "logf", "powf", "fmodf", "sin",
@@ -779,7 +1091,10 @@ impl StubRegistry {
         );
         // ---- heap stubs (shared bump + free-list allocator) ----
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
+        let trace_allocations = std::env::var_os("WINEGLASS_ALLOCATIONS").is_some();
+        strdup::install(self, heap.clone());
         libcxx::install(self, heap.clone());
+        libcxx_threads::install(self, heap.clone());
         for symbol in ["malloc", "_Znwm", "_Znam"] {
             let h = heap.clone();
             self.register(
@@ -787,10 +1102,12 @@ impl StubRegistry {
                 stub_handler(move |a: &StubArgs, _m, _o| {
                     let mut g = h.lock().unwrap();
                     let p = g.alloc(a.args[0]);
-                    eprintln!(
-                        "[wineglass:stub] malloc({}) -> 0x{p:x} call_site=0x{:x}",
-                        a.args[0], a.call_site
-                    );
+                    if trace_allocations || (p == 0) {
+                        eprintln!(
+                            "[wineglass:stub] malloc({}) -> 0x{p:x} call_site=0x{:x}",
+                            a.args[0], a.call_site
+                        );
+                    }
                     StubOutcome::Return(p)
                 }),
             );
@@ -807,10 +1124,12 @@ impl StubRegistry {
                     if p != 0 {
                         let _ = mem.write_bytes(p, &vec![0u8; total as usize]);
                     }
-                    eprintln!(
-                        "[wineglass:stub] calloc({}, {}) -> 0x{p:x} call_site=0x{:x}",
-                        a.args[0], a.args[1], a.call_site
-                    );
+                    if trace_allocations || (p == 0) {
+                        eprintln!(
+                            "[wineglass:stub] calloc({}, {}) -> 0x{p:x} call_site=0x{:x}",
+                            a.args[0], a.args[1], a.call_site
+                        );
+                    }
                     StubOutcome::Return(p)
                 }),
             );
@@ -844,7 +1163,9 @@ impl StubRegistry {
                 }
                 let mut g = h.lock().unwrap();
                 g.free(ptr);
-                eprintln!("[wineglass:stub] realloc(0x{ptr:x}, {new_size}) -> 0x{new_ptr:x} call_site=0x{:x}", a.call_site);
+                if new_ptr == 0 || verbose_runtime_trace || trace_allocations {
+                    eprintln!("[wineglass:stub] realloc(0x{ptr:x}, {new_size}) -> 0x{new_ptr:x} call_site=0x{:x}", a.call_site);
+                }
                 StubOutcome::Return(new_ptr)
             }));
         }
@@ -890,6 +1211,26 @@ impl StubRegistry {
                 // Darwin CLOCKS_PER_SEC = 1_000_000 (microseconds)
                 let us = wineglass_host::monotonic_nanos() / 1_000;
                 StubOutcome::Return(us)
+            }),
+        );
+        self.register(
+            "ftime",
+            stub_handler(|a, mem, _| {
+                let t = wineglass_host::unix_time();
+                let minutes_west = (-wineglass_host::local_time().utc_offset_secs / 60) as i16;
+                // Darwin ARM64 timeb: time_t, unsigned short, short, short,
+                // followed by two padding bytes that are not written.
+                let mut record = [0; 14];
+                record[..8].copy_from_slice(&t.secs.to_le_bytes());
+                record[8..10].copy_from_slice(&((t.nanos / 1_000_000) as u16).to_le_bytes());
+                record[10..12].copy_from_slice(&minutes_west.to_le_bytes());
+                StubOutcome::Return(
+                    if a.args[0] != 0 && mem.write_bytes(a.args[0], &record).is_ok() {
+                        0
+                    } else {
+                        u64::MAX
+                    },
+                )
             }),
         );
         self.register(
@@ -1041,19 +1382,13 @@ impl StubRegistry {
         }
         self.register("setsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
         self.register("getsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
-        self.register(
-            "getaddrinfo",
-            stub_handler(|_, _, _| {
-                // EAI_FAIL (-1) placeholder until full addrinfo heap struct emission
-                StubOutcome::Return((-1i64) as u64)
-            }),
-        );
+        self.install_guest_addrinfo(wineglass_host::net::bounded_dns::BoundedDns::offline());
     }
 }
 
 /// Guest heap region (mapped by the loader; handlers only hand out pointers).
 pub const HEAP_BASE: u64 = 0x3000_0000;
-pub const HEAP_SIZE: u64 = 0x100_0000; // 16 MiB
+pub const HEAP_SIZE: u64 = 0x1000_0000; // 256 MiB of sparse guest address space
 
 pub struct HeapState {
     bump: u64,
@@ -1162,6 +1497,52 @@ fn stack_variadic_arg(a: &StubArgs, mem: &GuestMemory, idx: usize) -> u64 {
     a.args.get(idx + 1).copied().unwrap_or(0)
 }
 
+// Bound guest-controlled field sizes so formatting cannot request huge padding.
+const MAX_GUEST_FORMAT_FIELD: usize = 4096;
+
+fn guest_decimal_field(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> usize {
+    let mut value = 0usize;
+    while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
+        chars.next();
+        value = (10 * value + digit as usize).min(MAX_GUEST_FORMAT_FIELD);
+    }
+    value
+}
+
+struct GuestIntegerField {
+    width: usize,
+    precision: Option<usize>,
+    left: bool,
+    zero: bool,
+}
+
+impl GuestIntegerField {
+    fn append(&self, out: &mut String, prefix: &str, digits: &str, is_zero: bool) {
+        let digits = if is_zero && self.precision == Some(0) {
+            ""
+        } else {
+            digits
+        };
+        let precision_zeros = self.precision.unwrap_or(0).saturating_sub(digits.len());
+        let padding = self
+            .width
+            .saturating_sub(prefix.len() + digits.len() + precision_zeros);
+        let width_zeros = self.zero && !self.left && self.precision.is_none();
+        if !self.left && !width_zeros {
+            out.extend(std::iter::repeat_n(' ', padding));
+        }
+        out.push_str(prefix);
+        out.extend(std::iter::repeat_n(
+            '0',
+            precision_zeros + if width_zeros { padding } else { 0 },
+        ));
+        out.push_str(digits);
+        if self.left {
+            out.extend(std::iter::repeat_n(' ', padding));
+        }
+    }
+}
+
 /// Minimal C-format expansion shared by printf/snprintf.
 /// `next_arg` yields successive variadic argument values (raw 64-bit slots).
 fn format_guest(
@@ -1176,29 +1557,47 @@ fn format_guest(
             out.push(c);
             continue;
         }
-        // flags
-        while matches!(chars.peek(), Some('-' | '+' | ' ' | '#' | '0')) {
+        if chars.peek() == Some(&'%') {
             chars.next();
+            out.push('%');
+            continue;
         }
-        // width (digits or *)
-        if chars.peek() == Some(&'*') {
+        let mut left = false;
+        let mut zero = false;
+        let mut plus = false;
+        let mut space = false;
+        let mut alternate = false;
+        while let Some(flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.peek().copied() {
             chars.next();
-            let _ = next_arg(mem);
-        } else {
-            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
-                chars.next();
+            match flag {
+                '-' => left = true,
+                '+' => plus = true,
+                ' ' => space = true,
+                '#' => alternate = true,
+                '0' => zero = true,
+                _ => unreachable!(),
             }
         }
-        // precision
-        let mut precision: Option<usize> = None;
+        let width = if chars.peek() == Some(&'*') {
+            chars.next();
+            let requested = next_arg(mem) as i32;
+            left |= requested < 0;
+            (requested.unsigned_abs() as usize).min(MAX_GUEST_FORMAT_FIELD)
+        } else {
+            guest_decimal_field(&mut chars)
+        };
+        let mut precision = None;
         if chars.peek() == Some(&'.') {
             chars.next();
-            let mut p = String::new();
-            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
-                p.push(chars.next().unwrap());
-            }
-            precision = p.parse().ok();
+            precision = if chars.peek() == Some(&'*') {
+                chars.next();
+                let requested = next_arg(mem) as i32;
+                (requested >= 0).then(|| (requested as usize).min(MAX_GUEST_FORMAT_FIELD))
+            } else {
+                Some(guest_decimal_field(&mut chars))
+            };
         }
+
         // length modifiers
         let mut long: u32 = 0;
         loop {
@@ -1218,30 +1617,52 @@ fn format_guest(
             break;
         };
         let raw = next_arg(mem);
+        let field = GuestIntegerField {
+            width,
+            precision,
+            left,
+            zero,
+        };
         match spec {
             '%' => out.push('%'),
             's' => out.push_str(&mem.read_cstring(raw, 8192).unwrap_or_default()),
             'c' => out.push((raw as u8) as char),
             'd' | 'i' => {
-                let v: i64 = if long > 0 {
+                let v = if long > 0 {
                     raw as i64
                 } else {
-                    (raw as u32 as i32) as i64
+                    raw as i32 as i64
                 };
-                out.push_str(&format!("{v}"));
+                let prefix = if v < 0 {
+                    "-"
+                } else if plus {
+                    "+"
+                } else if space {
+                    " "
+                } else {
+                    ""
+                };
+                field.append(&mut out, prefix, &v.unsigned_abs().to_string(), v == 0);
             }
-            'u' => {
-                let v: u64 = if long > 0 { raw } else { (raw as u32) as u64 };
-                out.push_str(&format!("{v}"));
+            'u' | 'x' | 'X' => {
+                let v = if long > 0 { raw } else { raw as u32 as u64 };
+                let prefix = if alternate && v != 0 {
+                    match spec {
+                        'x' => "0x",
+                        'X' => "0X",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                let digits = match spec {
+                    'x' => format!("{v:x}"),
+                    'X' => format!("{v:X}"),
+                    _ => v.to_string(),
+                };
+                field.append(&mut out, prefix, &digits, v == 0);
             }
-            'x' => out.push_str(&format!(
-                "{:x}",
-                if long > 0 { raw } else { (raw as u32) as u64 }
-            )),
-            'X' => out.push_str(&format!(
-                "{:X}",
-                if long > 0 { raw } else { (raw as u32) as u64 }
-            )),
+
             'p' => out.push_str(&format!("0x{raw:x}")),
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                 let d = f64::from_bits(raw);
@@ -1297,6 +1718,93 @@ mod tests {
     }
 
     #[test]
+    fn heap_can_hold_a_large_surface_and_keep_boundaries() {
+        let mut heap = HeapState::new();
+        let image = heap.alloc(24 * 1024 * 1024);
+        assert!(image >= HEAP_BASE + 0x10_0000);
+        let object = heap.alloc(328);
+        assert!(object >= image + 24 * 1024 * 1024);
+        assert!(object + 328 < HEAP_BASE + HEAP_SIZE - 0x3000);
+        assert_eq!(heap.alloc(HEAP_SIZE), 0);
+    }
+
+    #[test]
+    fn strdup_owns_a_raw_byte_copy_and_can_be_freed_by_libc() {
+        let mut stubs = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.map_region(0x2000, 0x1000);
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        mem.write_bytes(0x1fff, &[0x80]).unwrap();
+        mem.write_bytes(0x2000, &[0xff, b'x', 0, b'!']).unwrap();
+        let duplicate = stubs.dispatch("_strdup", [0x1fff, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem);
+        let Some(StubOutcome::Return(pointer)) = duplicate else {
+            panic!("expected strdup to return a guest pointer, got {duplicate:?}");
+        };
+        assert_ne!(pointer, 0);
+        assert_ne!(pointer, 0x1fff);
+        assert_eq!(mem.read_bytes(pointer, 4).unwrap(), [0x80, 0xff, b'x', 0]);
+        mem.write_bytes(0x2000, b"z").unwrap();
+        assert_eq!(mem.read_bytes(pointer, 4).unwrap(), [0x80, 0xff, b'x', 0]);
+        let call = |r: &mut StubRegistry, m: &mut GuestMemory, name, x| {
+            r.dispatch(name, [x, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, m)
+        };
+        assert_eq!(
+            call(&mut stubs, &mut mem, "_free", pointer),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(
+            call(&mut stubs, &mut mem, "_malloc", 4),
+            Some(StubOutcome::Return(pointer))
+        );
+        let Some(StubOutcome::Return(empty)) = call(&mut stubs, &mut mem, "_strdup", 0x2100) else {
+            panic!("strdup of an empty string must still allocate");
+        };
+        assert_ne!(empty, 0);
+        assert_eq!(mem.read_bytes(empty, 1).unwrap(), [0]);
+    }
+
+    #[test]
+    fn strdup_reports_bad_memory_and_allocation_exhaustion_without_a_partial_copy() {
+        let mut stubs = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        mem.write_bytes(0x1fff, b"x").unwrap();
+        let call = |r: &mut StubRegistry, m: &mut GuestMemory, name, x| {
+            r.dispatch(name, [x, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, m)
+        };
+        for source in [0, 0x1fff] {
+            assert_eq!(
+                call(&mut stubs, &mut mem, "_strdup", source),
+                Some(StubOutcome::ReturnWithErrno {
+                    value: 0,
+                    errno: 14
+                })
+            );
+        }
+        let Some(StubOutcome::Return(last_allocation)) = call(
+            &mut stubs,
+            &mut mem,
+            "_malloc",
+            HEAP_SIZE - 0x10_0000 - 0x3000,
+        ) else {
+            panic!("malloc must exist")
+        };
+        assert_ne!(
+            last_allocation, 0,
+            "invalid source did not consume guest heap"
+        );
+        assert_eq!(
+            call(&mut stubs, &mut mem, "_strdup", 0x1000),
+            Some(StubOutcome::ReturnWithErrno {
+                value: 0,
+                errno: 12
+            })
+        );
+    }
+
+    #[test]
     fn string_and_heap_stubs() {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
@@ -1326,6 +1834,279 @@ mod tests {
     }
 
     #[test]
+    fn string_at_returns_checked_guest_character_references() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        let mut short = [0; 24];
+        short[..3].copy_from_slice(b"abc");
+        short[23] = 3;
+        mem.write_bytes(0x1000, &short).unwrap();
+        let mut long = [0; 24];
+        long[..8].copy_from_slice(&0x1800u64.to_le_bytes());
+        long[8..16].copy_from_slice(&32u64.to_le_bytes());
+        long[16..].copy_from_slice(&((1u64 << 63) | 48).to_le_bytes());
+        mem.write_bytes(0x1100, &long).unwrap();
+        mem.write_bytes(0x1800, &[b'x'; 32]).unwrap();
+        let mut at =
+            |sig, ptr, idx| reg.dispatch(sig, [ptr, idx, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem);
+        let mutable = "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm";
+        let constant = "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm";
+        assert_eq!(at(mutable, 0x1000, 1), Some(StubOutcome::Return(0x1001)));
+        assert_eq!(at(constant, 0x1100, 31), Some(StubOutcome::Return(0x181f)));
+        assert_eq!(at(mutable, 0x1000, 3), Some(StubOutcome::Exit(134)));
+        assert_eq!(at(constant, 0x1100, 32), Some(StubOutcome::Exit(134)));
+        assert_eq!(at(constant, 0x2000, 0), Some(StubOutcome::Exit(134)));
+    }
+
+    #[test]
+    fn strtok_updates_guest_bytes_and_resumes_with_current_delimiters() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut independent = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.write_bytes(0x1000, b",a,,b;c\0").unwrap();
+        mem.write_bytes(0x1100, b",\0").unwrap();
+        mem.write_bytes(0x1110, b",;\0").unwrap();
+        mem.write_bytes(0x1120, b"\0").unwrap();
+        let next = |reg: &mut StubRegistry, mem: &mut GuestMemory, p, delim| match reg.dispatch(
+            "_strtok",
+            [p, delim, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            mem,
+        ) {
+            Some(StubOutcome::Return(out)) => out,
+            result => panic!("missing strtok: {result:?}"),
+        };
+        assert_eq!(next(&mut reg, &mut mem, 0x1000, 0x1100), 0x1001);
+        assert_eq!(mem.read_bytes(0x1002, 1).unwrap(), [0]);
+        assert_eq!(next(&mut independent, &mut mem, 0, 0x1110), 0);
+        assert_eq!(next(&mut reg, &mut mem, 0, 0x1110), 0x1004);
+        assert_eq!(mem.read_bytes(0x1005, 1).unwrap(), [0]);
+        assert_eq!(next(&mut reg, &mut mem, 0, 0x1120), 0x1006);
+        assert_eq!(next(&mut reg, &mut mem, 0, 0x1100), 0);
+        mem.write_bytes(0x1200, &[0xff, b';', b'Z', 0]).unwrap();
+        assert_eq!(next(&mut reg, &mut mem, 0x1200, 0x1110), 0x1200);
+        assert_eq!(mem.read_bytes(0x1200, 2).unwrap(), [0xff, 0]);
+        assert_eq!(next(&mut reg, &mut mem, 0, 0x1110), 0x1202);
+        assert_eq!(next(&mut reg, &mut mem, 0, 0x1110), 0);
+    }
+
+    #[test]
+    fn sscanf_reads_bitmap_font_numbers_from_darwin_destinations() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.map_region(0x8000, 0x1000);
+        mem.write_bytes(0x1000, b"padding=1,-2,3,4\r\n\0").unwrap();
+        mem.write_bytes(0x1100, b" padding=%d,%d,%d,%d\0").unwrap();
+        for (i, dst) in [0x1800, 0x1804, 0x1808, 0x180c].into_iter().enumerate() {
+            mem.write_u64(0x8000 + i as u64 * 8, dst).unwrap();
+        }
+        let args = [0x1000, 0x1100, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(4))
+        );
+        assert_eq!(mem.read_u32(0x1804).unwrap() as i32, -2);
+        assert_eq!(mem.read_u32(0x180c).unwrap(), 4);
+
+        mem.write_bytes(0x1000, b"id=23 x=1.25e1 xoffset=-7\0")
+            .unwrap();
+        mem.write_bytes(0x1100, b"id=%u x=%f xoffset=%hd\0")
+            .unwrap();
+        mem.write_u32(0x1808, u32::MAX).unwrap();
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(3))
+        );
+        assert_eq!(mem.read_u32(0x1800).unwrap(), 23);
+        assert_eq!(f32::from_bits(mem.read_u32(0x1804).unwrap()), 12.5);
+        assert_eq!(mem.read_u32(0x1808).unwrap(), 0xffff_fff9);
+
+        mem.write_bytes(0x1000, b"id=24 !\0").unwrap();
+        mem.write_u32(0x1804, 0xdecafbad).unwrap();
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(1))
+        );
+        assert_eq!(mem.read_u32(0x1804).unwrap(), 0xdecafbad);
+
+        mem.write_bytes(0x1000, b" \t\0").unwrap();
+        mem.write_bytes(0x1100, b"%d\0").unwrap();
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(u32::MAX as u64))
+        );
+        mem.write_bytes(0x1000, b"x\0").unwrap();
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(0))
+        );
+    }
+
+    #[test]
+    fn hot_libc_success_trace_is_opt_in() {
+        // A subprocess lets this test inspect actual stderr without mutating
+        // process-wide environment or capturing unrelated parallel tests.
+        const CHILD: &str = "WINEGLASS_RUNTIME_TRACE_TEST_CHILD";
+        const VERBOSE: &str = "WINEGLASS_VERBOSE_RUNTIME_TRACE";
+        if let Ok(iterations) = std::env::var(CHILD) {
+            let count = iterations.parse::<usize>().unwrap().clamp(1, 10_000);
+            let mut reg = StubRegistry::with_builtins();
+            let mut mem = GuestMemory::new();
+            mem.map_region(0x1000, 0x1000);
+            mem.map_region(HEAP_BASE, HEAP_SIZE);
+            mem.write_bytes(0x1000, b"frame_%02d\0").unwrap();
+            mem.write_u64(0x1010, 7).unwrap();
+            let Some(StubOutcome::Return(mut p)) =
+                reg.dispatch("malloc", [16, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem)
+            else {
+                panic!("invalid malloc outcome");
+            };
+            assert_ne!(p, 0);
+            mem.write_u32(p, 0x1234_5678).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..count {
+                assert_eq!(
+                    reg.dispatch(
+                        "snprintf",
+                        [0x1040, 32, 0x1000, 0, 0, 0, 0, 0],
+                        0xcafe,
+                        0,
+                        0x1010,
+                        &mut mem
+                    ),
+                    Some(StubOutcome::Return(8))
+                );
+                let Some(StubOutcome::Return(new)) =
+                    reg.dispatch("realloc", [p, 32, 0, 0, 0, 0, 0, 0], 0xbeef, 0, 0, &mut mem)
+                else {
+                    panic!("invalid realloc outcome");
+                };
+                assert_ne!(new, 0);
+                p = new;
+            }
+            if count > 1 {
+                println!(
+                    "stub_trace_bench={count} pairs elapsed_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
+            assert_eq!(mem.read_cstring(0x1040, 32).unwrap(), "frame_07");
+            assert_eq!(mem.read_u32(p).unwrap(), 0x1234_5678);
+            assert_eq!(
+                reg.dispatch(
+                    "realloc",
+                    [p, HEAP_SIZE + 1, 0, 0, 0, 0, 0, 0],
+                    0xf00d,
+                    0,
+                    0,
+                    &mut mem
+                ),
+                Some(StubOutcome::Return(0))
+            );
+            return;
+        }
+
+        for (verbose, allocations, formatting_expected, allocations_expected) in [
+            (None, false, false, false),
+            (Some("0"), false, false, false),
+            (Some("1"), false, true, true),
+            (None, true, false, true),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "stubs::tests::hot_libc_success_trace_is_opt_in",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(VERBOSE)
+            .env_remove("WINEGLASS_ALLOCATIONS");
+            if let Some(value) = verbose {
+                cmd.env(VERBOSE, value);
+            }
+            if allocations {
+                cmd.env("WINEGLASS_ALLOCATIONS", "1");
+            }
+            let out = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "child test failed: {stderr}");
+            assert_eq!(
+                stderr.contains("snprintf -> \"frame_07\" call_site=0xcafe"),
+                formatting_expected,
+                "{stderr}"
+            );
+            assert_eq!(
+                stderr.contains("call_site=0xbeef"),
+                allocations_expected,
+                "{stderr}"
+            );
+            assert!(stderr.contains("-> 0x0 call_site=0xf00d"), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn snprintf_pads_guest_integer_fields() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.map_region(0x8000, 0x1000);
+        mem.write_bytes(0x1000, b"frame_%02d_%03i.png\0").unwrap();
+        mem.write_u64(0x8000, 1).unwrap();
+        mem.write_u64(0x8008, 1).unwrap();
+        let output = reg
+            .dispatch(
+                "snprintf",
+                [0x1800, 64, 0x1000, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0x8000,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(output, StubOutcome::Return(16));
+        assert_eq!(mem.read_cstring(0x1800, 64).unwrap(), "frame_01_001.png");
+        let truncated = reg
+            .dispatch(
+                "snprintf",
+                [0x1800, 9, 0x1000, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0x8000,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(truncated, StubOutcome::Return(16));
+        assert_eq!(mem.read_bytes(0x1800, 9).unwrap(), b"frame_01\0");
+
+        mem.write_bytes(0x1000, b"%+06d|%0*d|%-5u|%05.3x|%%|%d\0")
+            .unwrap();
+        for (i, slot) in [(-12i32) as u32 as u64, 4, 9, 3, 10, 7]
+            .into_iter()
+            .enumerate()
+        {
+            mem.write_u64(0x8000 + i as u64 * 8, slot).unwrap();
+        }
+        reg.dispatch(
+            "snprintf",
+            [0x1800, 64, 0x1000, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0x8000,
+            &mut mem,
+        )
+        .unwrap();
+        assert_eq!(
+            mem.read_cstring(0x1800, 64).unwrap(),
+            "-00012|0009|3    |  00a|%|7"
+        );
+    }
+
+    #[test]
     fn printf_reads_darwin_stack_variadics() {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
@@ -1346,6 +2127,163 @@ mod tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&reg.stdout), "n=42 s=stack\n");
+    }
+
+    #[test]
+    fn ftime_writes_darwin_timeb_and_preserves_padding() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.write_bytes(0x1100, &[0xa5; 16]).unwrap();
+        let before = wineglass_host::unix_time().secs;
+        let result = reg.dispatch("ftime", [0x1100, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem);
+        let after = wineglass_host::unix_time().secs;
+        assert_eq!(result, Some(StubOutcome::Return(0)));
+        let record = mem.read_bytes(0x1100, 16).unwrap();
+        let sec = i64::from_le_bytes(record[..8].try_into().unwrap());
+        assert!((before..=after).contains(&sec));
+        assert!(u16::from_le_bytes(record[8..10].try_into().unwrap()) < 1000);
+        assert_eq!(
+            i16::from_le_bytes(record[10..12].try_into().unwrap()),
+            (-wineglass_host::local_time().utc_offset_secs / 60) as i16
+        );
+        assert_eq!(&record[12..], &[0, 0, 0xa5, 0xa5]);
+        mem.write_bytes(0x1ff8, &[0xa5; 8]).unwrap();
+        for ptr in [0, 0x1ff8] {
+            assert_eq!(
+                reg.dispatch("ftime", [ptr, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem),
+                Some(StubOutcome::Return(u64::MAX))
+            );
+        }
+        assert_eq!(mem.read_bytes(0x1ff8, 8).unwrap(), [0xa5; 8]);
+    }
+
+    #[test]
+    fn double_sincos_stret_uses_two_fp_registers() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        let mut dispatch = |radians: f64| {
+            let Some(StubOutcome::ReturnRect([sin, cos, _, _])) = reg.dispatch_fp(
+                "___sincos_stret",
+                [2.0f64.to_bits(); 8],
+                [radians.to_bits(); 8],
+                0,
+                0,
+                0,
+                [0; 31],
+                &mut mem,
+            ) else {
+                panic!("expected Darwin double sine and cosine in d0 and d1");
+            };
+            (f64::from_bits(sin), f64::from_bits(cos))
+        };
+
+        let (sin, cos) = dispatch(std::f64::consts::FRAC_PI_6);
+        assert!((sin - 0.5).abs() < 1e-14);
+        assert!((cos - 0.866_025_403_784_438_6).abs() < 1e-14);
+        let (sin, cos) = dispatch(-std::f64::consts::FRAC_PI_2);
+        assert!((sin + 1.0).abs() < 1e-14 && cos.abs() < 1e-14);
+        let (sin, cos) = dispatch(-0.0);
+        assert_eq!((sin.to_bits(), cos), ((-0.0f64).to_bits(), 1.0));
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (sin, cos) = dispatch(invalid);
+            assert!(sin.is_nan() && cos.is_nan());
+        }
+    }
+
+    #[test]
+    fn scaling_math_uses_mixed_darwin_registers_and_checked_exponent_storage() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x100);
+        mem.write_bytes(0x1040, &[0xa5; 12]).unwrap();
+        let mut call = |name, arg, bits| {
+            reg.dispatch_fp(name, [arg; 8], [bits; 8], 0, 0, 0, [0; 31], &mut mem)
+                .unwrap_or_else(|| panic!("missing Darwin math import: {name}"))
+        };
+
+        assert_eq!(
+            call("_ldexp", u64::from((-6i32) as u32), 1.5f64.to_bits()),
+            StubOutcome::ReturnFloat((3.0f64 / 128.0).to_bits())
+        );
+        assert_eq!(
+            call("_ldexp", 1074, 1),
+            StubOutcome::ReturnFloat(1.0f64.to_bits())
+        );
+        assert_eq!(
+            call("_ldexp", u64::from((-1074i32) as u32), 1.0f64.to_bits()),
+            StubOutcome::ReturnFloat(1)
+        );
+        assert_eq!(
+            call("_ldexp", i32::MAX as u64, (-0.0f64).to_bits()),
+            StubOutcome::ReturnFloat((-0.0f64).to_bits())
+        );
+        assert_eq!(
+            call("_ldexp", i32::MAX as u64, (-1.0f64).to_bits()),
+            StubOutcome::ReturnFloatWithErrno {
+                bits: f64::NEG_INFINITY.to_bits(),
+                errno: 34
+            },
+        );
+        assert_eq!(
+            call("_ldexp", u64::from(i32::MIN as u32), (-1.0f64).to_bits()),
+            StubOutcome::ReturnFloatWithErrno {
+                bits: (-0.0f64).to_bits(),
+                errno: 34
+            },
+        );
+        assert_eq!(
+            call("_ldexpf", 128, u64::from(1f32.to_bits())),
+            StubOutcome::ReturnFloatWithErrno {
+                bits: u64::from(f32::INFINITY.to_bits()),
+                errno: 34
+            },
+        );
+        let StubOutcome::ReturnFloatWithErrno { bits, errno: 14 } =
+            call("_frexp", 0x10fe, 2.0f64.to_bits())
+        else {
+            panic!("invalid exponent storage must not write or panic");
+        };
+        assert!(f64::from_bits(bits).is_nan());
+        let min_subnormal = 1u64;
+        assert_eq!(
+            call("_ldexpf", 149, min_subnormal),
+            StubOutcome::ReturnFloat(u64::from(1f32.to_bits()))
+        );
+        assert_eq!(
+            call(
+                "_ldexpf",
+                u64::from((-149i32) as u32),
+                u64::from(1f32.to_bits())
+            ),
+            StubOutcome::ReturnFloat(min_subnormal)
+        );
+        let StubOutcome::ReturnFloat(nan) = call("_ldexp", 12, f64::NAN.to_bits()) else {
+            panic!("NaN should remain a float result");
+        };
+        assert!(f64::from_bits(nan).is_nan());
+        assert_eq!(
+            call("_frexp", 0x1044, (-12.0f64).to_bits()),
+            StubOutcome::ReturnFloat((-0.75f64).to_bits())
+        );
+        assert_eq!(mem.read_u32(0x1044).unwrap(), 4);
+        assert_eq!(mem.read_bytes(0x1040, 4).unwrap(), [0xa5; 4]);
+        assert_eq!(mem.read_bytes(0x1048, 4).unwrap(), [0xa5; 4]);
+
+        let args = [0x1044; 8];
+        let run = |mem: &mut GuestMemory, reg: &mut StubRegistry, raw: u64| {
+            reg.dispatch_fp("_frexp", args, [raw; 8], 0, 0, 0, [0; 31], mem)
+        };
+        assert_eq!(
+            run(&mut mem, &mut reg, 1),
+            Some(StubOutcome::ReturnFloat(0.5f64.to_bits()))
+        );
+        assert_eq!(mem.read_u32(0x1044).unwrap() as i32, -1073);
+        assert_eq!(
+            run(&mut mem, &mut reg, (-0.0f64).to_bits()),
+            Some(StubOutcome::ReturnFloat((-0.0f64).to_bits()))
+        );
+        assert_eq!(mem.read_u32(0x1044).unwrap(), 0);
     }
 
     #[test]

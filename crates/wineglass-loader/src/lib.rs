@@ -6,6 +6,10 @@
 //! those addresses and dispatches to registered handlers (or fails with the
 //! symbol name, library, and call site).
 
+#[cfg(test)]
+mod diagnostic_marker_tests;
+mod tlv;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use wineglass_macho::{ImportKind, MachO};
@@ -25,6 +29,7 @@ pub enum LoaderError {
     NoEntryPoint,
     NoSegments,
     ChainedFixupsUnsupported,
+    Tls(&'static str),
     Memory(wineglass_runtime::memory::MemoryError),
 }
 impl fmt::Display for LoaderError {
@@ -39,6 +44,7 @@ impl fmt::Display for LoaderError {
             Self::ChainedFixupsUnsupported => {
                 write!(f, "LC_DYLD_CHAINED_FIXUPS present without classic bind info; phase 1 loader needs bind opcodes or indirect symbol pointers")
             }
+            Self::Tls(reason) => write!(f, "Mach-O thread-local variables: {reason}"),
             Self::Memory(e) => write!(f, "{e}"),
         }
     }
@@ -135,7 +141,7 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
     let mut resolved = Vec::new();
     let mut missing = Vec::new();
     for (i, name) in names.into_iter().enumerate() {
-        let known = stubs.has_handler(&name);
+        let known = stubs.has_handler(&name) || stubs.data_word_u32(&name).is_some();
         if !known {
             missing.push(name.clone());
         }
@@ -195,6 +201,13 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
         let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
     }
 
+    // Data imports point at mapped guest bytes, not callable handlers.
+    for import in &plan.resolved_imports {
+        if let Some(value) = stubs.data_word_u32(&import.name) {
+            memory.write_u32(import.stub_addr, value)?;
+        }
+    }
+
     // A weak definition in the app wins over an unresolved external symbol.
     let local = defined_symbols(macho);
     let stub_by_name: BTreeMap<&str, u64> = plan
@@ -232,7 +245,22 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     cpu.x[3] = 0; // apple NULL
     cpu.x[30] = EXIT_SENTINEL; // `ret` from main exits the process
 
-    Ok(Machine::new(cpu, memory, stubs, plan.resolved_imports))
+    let bootstrap = stub_by_name.get("__tlv_bootstrap").copied();
+    let marker_imports = Machine::OPEN_GLES_DIAGNOSTIC_MARKERS
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                *stub_by_name.get(name)?,
+                macho.verified_eager_function_library(name)?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut machine = Machine::new(cpu, memory, stubs, plan.resolved_imports);
+    for (addr, library) in marker_imports {
+        machine.certify_opengles_diagnostic_marker(addr, library);
+    }
+    tlv::configure(macho, &mut machine, bootstrap)?;
+    Ok(machine)
 }
 
 /// Run S_MOD_INIT_FUNC_POINTERS in image order after binding and before main.
@@ -287,6 +315,175 @@ mod tests {
             .find(|r| r.name == "_write")
             .unwrap();
         assert!(w.known, "_write should resolve via the write builtin alias");
+    }
+
+    #[test]
+    fn mach_task_self_data_binding_is_readable_and_used_by_semaphore_create() {
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let slot = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32)
+            .unwrap()
+            .vmaddr;
+        macho.imports.push(wineglass_macho::Import {
+            name: "_mach_task_self_".into(),
+            library_ordinal: 0,
+            kind: ImportKind::Bind,
+            slot_vmaddr: Some(slot),
+            addend: 0,
+        });
+        macho.imports.push(wineglass_macho::Import {
+            name: "_semaphore_create".into(),
+            library_ordinal: 0,
+            kind: ImportKind::UndefinedSymbol,
+            slot_vmaddr: None,
+            addend: 0,
+        });
+        let stubs = StubRegistry::with_builtins();
+        let plan = build_plan(&macho, &stubs).unwrap();
+        assert!(!stubs.has_handler("_mach_task_self_"));
+        assert!(!plan
+            .missing_imports
+            .iter()
+            .any(|name| name == "_mach_task_self_"));
+        let create = plan
+            .resolved_imports
+            .iter()
+            .find(|import| import.name == "_semaphore_create")
+            .unwrap()
+            .stub_addr;
+        let mut m = load(&macho, &data, stubs).unwrap();
+        let guest_data = m.memory.read_u64(slot).unwrap();
+        let task = m.memory.read_u32(guest_data).unwrap();
+        assert_ne!(task, 0);
+        let out = slot + 8;
+        assert_eq!(
+            m.call_guest(create, &[u64::from(task), out, 0, 0], &[], 64)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_ne!(m.memory.read_u32(out).unwrap(), 0);
+    }
+
+    #[test]
+    fn darwin_tlv_copies_the_macho_template_separately_for_each_guest_thread() {
+        use wineglass_macho::{Import, Section, Segment};
+
+        const BASE: u64 = 0x1_0010_0000;
+        const DESC_DATA: u64 = BASE + 0x100;
+        const DESC_BSS: u64 = BASE + 0x118;
+        const HANDLE: u64 = BASE + 0x180;
+        const RESULT: u64 = BASE + 0x188;
+        let mut bytes = fixture();
+        let mut macho = parse(&bytes).unwrap();
+        let fileoff = bytes.len();
+        bytes.resize(fileoff + 0x1000, 0);
+        let code = [
+            0xa9bf_7bfdu32, // STP X29,X30,[SP,#-16]!
+            0xf940_0008,    // LDR X8,[X0] (descriptor thunk)
+            0xd63f_0100,    // BLR X8 (X0 is still the descriptor)
+            0xaa00_03e9,    // MOV X9,X0
+            0xb940_0120,    // LDR W0,[X9]
+            0x1100_0400,    // ADD W0,W0,#1
+            0xb900_0120,    // STR W0,[X9]
+            0xa8c1_7bfd,    // LDP X29,X30,[SP],#16
+            0xd65f_03c0,    // RET
+        ];
+        for (i, word) in code.into_iter().enumerate() {
+            bytes[fileoff + i * 4..fileoff + i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes[fileoff + 0x128..fileoff + 0x130].copy_from_slice(&0x10u64.to_le_bytes());
+        bytes[fileoff + 0x140..fileoff + 0x144].copy_from_slice(&7u32.to_le_bytes());
+        bytes[fileoff + 0x150..fileoff + 0x160].fill(0xff);
+        macho.segments.push(Segment {
+            name: "__TLS_TEST".into(),
+            vmaddr: BASE,
+            vmsize: 0x1000,
+            fileoff: fileoff as u64,
+            filesize: 0x1000,
+            maxprot: 7,
+            initprot: 7,
+        });
+        for (name, offset, size, kind) in [
+            ("__thread_vars", 0x100, 48, 0x13),
+            ("__thread_data", 0x140, 8, 0x11),
+            ("__thread_bss", 0x150, 16, 0x12),
+        ] {
+            macho.sections.push(Section {
+                name: name.into(),
+                segname: "__TLS_TEST".into(),
+                addr: BASE + offset,
+                size,
+                offset: if kind == 0x12 {
+                    0
+                } else {
+                    (fileoff as u64 + offset) as u32
+                },
+                align: if kind == 0x12 { 4 } else { 3 },
+                flags: kind,
+                reserved1: 0,
+                reserved2: 0,
+            });
+        }
+        for (name, slot) in [
+            ("__tlv_bootstrap", Some(DESC_DATA)),
+            ("__tlv_bootstrap", Some(DESC_BSS)),
+            ("_pthread_create", None),
+            ("_pthread_join", None),
+        ] {
+            macho.imports.push(Import {
+                name: name.into(),
+                library_ordinal: 0,
+                kind: if slot.is_some() {
+                    ImportKind::Bind
+                } else {
+                    ImportKind::UndefinedSymbol
+                },
+                slot_vmaddr: slot,
+                addend: 0,
+            });
+        }
+        let stubs = StubRegistry::with_builtins();
+        let plan = build_plan(&macho, &stubs).unwrap();
+        let address = |name| {
+            plan.resolved_imports
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .stub_addr
+        };
+        let mut m = load(&macho, &bytes, stubs).unwrap();
+        assert_eq!(m.call_guest_callback(BASE, &[DESC_DATA], &[], 64), Ok(8));
+        assert_eq!(m.call_guest_callback(BASE, &[DESC_DATA], &[], 64), Ok(9));
+        assert_eq!(m.call_guest_callback(BASE, &[DESC_BSS], &[], 64), Ok(1));
+
+        for (descriptor, expected) in [(DESC_DATA, 8), (DESC_BSS, 1)] {
+            assert_eq!(
+                m.call_guest_callback(
+                    address("_pthread_create"),
+                    &[HANDLE, 0, BASE, descriptor],
+                    &[],
+                    64
+                ),
+                Ok(0)
+            );
+            let handle = m.memory.read_u64(HANDLE).unwrap();
+            assert_eq!(
+                m.call_guest_callback(address("_pthread_join"), &[handle, RESULT], &[], 64),
+                Ok(0)
+            );
+            assert_eq!(m.memory.read_u64(RESULT).unwrap(), expected);
+        }
+        assert_eq!(m.call_guest_callback(BASE, &[DESC_DATA], &[], 64), Ok(10));
+        assert_eq!(m.call_guest_callback(BASE, &[DESC_BSS], &[], 64), Ok(2));
+        assert_eq!(
+            m.memory.read_u32(BASE + 0x140).unwrap(),
+            7,
+            "image template was not mutated"
+        );
     }
 
     #[test]
