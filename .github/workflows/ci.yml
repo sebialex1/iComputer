@@ -37,6 +37,19 @@ jobs:
             libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
             libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers pkg-config
 
+      - name: Cache compiled Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: icomputer-ci-v1
+          key: ${{ matrix.os }}
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+          cache-on-failure: 'false'
+          workspaces: |
+            . -> target
+            crates/wineglass-launcher -> target
+
       - name: rustfmt check
         run: cargo fmt --all -- --check
 

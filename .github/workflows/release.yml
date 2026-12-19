@@ -95,6 +95,19 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
+      - name: Cache compiled Rust dependencies
+        if: github.event_name == 'workflow_dispatch'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: icomputer-draft-v1
+          key: windows-2025
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+          cache-on-failure: 'false'
+          workspaces: |
+            . -> target
+            crates/wineglass-launcher -> target
+
       - name: Test and compile standalone executable
         shell: pwsh
         run: |
@@ -150,6 +163,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             desktop-file-utils libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
             libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers patchelf pkg-config
+
+      - name: Cache compiled Rust dependencies
+        if: github.event_name == 'workflow_dispatch'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: icomputer-draft-v1
+          key: ubuntu-22.04
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+          cache-on-failure: 'false'
+          workspaces: |
+            . -> target
+            crates/wineglass-launcher -> target
 
       - name: Test and compile AppImage components
         run: |
