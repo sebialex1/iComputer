@@ -1,11 +1,22 @@
 //! OpenGL ES 2 object state, scoped to the guest EAGLContext.
+mod pipeline;
 use super::*;
+use wineglass_graphics::scene::{Draw, Texture};
 
 const FRAMEBUFFER: u32 = 0x8d40;
 const RENDERBUFFER: u32 = 0x8d41;
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     next: u32,
+    pipeline: pipeline::Pipeline,
+    active: u32,
+    textures: HashMap<u32, Arc<Texture>>,
+    texture_units: HashMap<u32, u32>,
+    unpack: u32,
+    parameters: HashMap<(u32, u32), u32>,
+    back: Vec<Draw>,
+    background: [f32; 4],
+    pub front: Option<SceneNode>,
     caps: std::collections::HashSet<u32>,
     blend: (u32, u32),
     clear: [f32; 4],
@@ -19,6 +30,71 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn present(&mut self, screen: (f32, f32)) {
+        let (width, height) = screen;
+        let draws = std::mem::take(&mut self.back);
+        eprintln!("[gles] present {} batches on {width}x{height}", draws.len());
+        self.front = Some(SceneNode::Surface {
+            frame: Rect {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            },
+            clear: self.background,
+            draws: Arc::new(draws),
+        });
+    }
+
+    fn upload(&mut self, args: [u32; 8], ptr: u64, mem: &GuestMemory) {
+        let [_, level, _, w, h, _, format, ty] = args;
+        if level != 0 || w == 0 || h == 0 || w > 4096 || h > 4096 || ty != 0x1401 {
+            self.fail(0x501);
+            return;
+        }
+        let n = match format {
+            0x1908 | 0x80e1 => 4,
+            0x1907 => 3,
+            0x1906 => 1,
+            _ => {
+                self.fail(0x500);
+                return;
+            }
+        };
+        let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
+        let align = if self.unpack == 0 { 4 } else { self.unpack };
+        let stride = (w * n).div_ceil(align) * align;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let row = if ptr == 0 {
+                vec![0; (w * n) as usize]
+            } else {
+                let Ok(bytes) =
+                    mem.read_bytes(ptr.wrapping_add((stride * y) as u64), (w * n) as usize)
+                else {
+                    self.fail(0x502);
+                    return;
+                };
+                bytes
+            };
+            for p in row.chunks_exact(n as usize) {
+                match format {
+                    0x1908 => rgba.extend_from_slice(p),
+                    0x80e1 => rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]),
+                    0x1907 => rgba.extend_from_slice(&[p[0], p[1], p[2], 255]),
+                    _ => rgba.extend_from_slice(&[255, 255, 255, p[0]]),
+                }
+            }
+        }
+        self.textures.insert(
+            id,
+            Arc::new(Texture {
+                size: [w as usize, h as usize],
+                rgba,
+            }),
+        );
+        eprintln!("[gles] texture {id} uploaded {w}x{h}");
+    }
     fn fail(&mut self, code: u32) {
         if self.error == 0 {
             self.error = code;
@@ -44,6 +120,7 @@ impl Context {
 }
 
 pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    pipeline::install(reg, state.clone());
     for (name, target) in [
         ("glGenFramebuffers", FRAMEBUFFER),
         ("glGenRenderbuffers", RENDERBUFFER),
@@ -59,6 +136,14 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         ("glViewport", 0),
         ("glScissor", 0),
         ("glClearColor", 0),
+        ("glClear", 0),
+        ("glActiveTexture", 0),
+        ("glBindTexture", 0),
+        ("glTexImage2D", 0),
+        ("glTexParameteri", 0),
+        ("glGenTextures", 0),
+        ("glPixelStorei", 0),
+        ("glDeleteTextures", 0),
         ("glGetString", 0),
         ("glGetIntegerv", 0),
         ("glGetError", 0),
@@ -75,6 +160,34 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                 let ctx = g.gl.entry(id).or_default();
                 let arg = a.args.map(|v| v as u32);
                 match name {
+                    "glClear" if arg[0] & 0x4000 != 0 => {
+                        ctx.back.clear();
+                        ctx.background = ctx.clear;
+                    }
+                    "glClear" => {}
+                    "glActiveTexture" => ctx.active = arg[0].saturating_sub(0x84c0),
+                    "glBindTexture" => {
+                        ctx.texture_units.insert(ctx.active, arg[1]);
+                    }
+                    "glPixelStorei" => {
+                        if arg[0] == 0xcf5 && matches!(arg[1], 1 | 2 | 4 | 8) {
+                            ctx.unpack = arg[1]
+                        } else {
+                            ctx.fail(0x500)
+                        }
+                    }
+                    "glTexParameteri" => {
+                        let id = ctx.texture_units.get(&ctx.active).copied().unwrap_or(0);
+                        ctx.parameters.insert((id, arg[1]), arg[2]);
+                    }
+                    "glTexImage2D" => ctx.upload(arg, mem.read_u64(a.sp).unwrap_or(0), mem),
+                    "glDeleteTextures" => {
+                        for i in 0..arg[0].min(65536) {
+                            if let Ok(id) = mem.read_u32(a.args[1].wrapping_add(i as u64 * 4)) {
+                                ctx.textures.remove(&id);
+                            }
+                        }
+                    }
                     "glEnable" => {
                         ctx.caps.insert(arg[0]);
                     }
@@ -128,7 +241,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     "glGetError" => {
                         return StubOutcome::Return(std::mem::take(&mut ctx.error) as u64)
                     }
-                    "glGenFramebuffers" | "glGenRenderbuffers" => {
+                    "glGenTextures" | "glGenFramebuffers" | "glGenRenderbuffers" => {
                         ctx.generate(arg[0] as i32, a.args[1], mem)
                     }
                     _ if arg[0] != target => ctx.fail(0x500),

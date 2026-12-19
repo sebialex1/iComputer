@@ -130,6 +130,12 @@ pub fn probe_vulkan() -> Option<String> {
 }
 
 struct ShellApp {
+    textures: std::cell::RefCell<
+        std::collections::HashMap<
+            usize,
+            (std::sync::Weak<crate::scene::Texture>, egui::TextureHandle),
+        >,
+    >,
     config: ShellConfig,
     egui_ctx: egui::Context,
     started: Instant,
@@ -178,6 +184,7 @@ impl ShellApp {
         };
         Self {
             config,
+            textures: Default::default(),
             egui_ctx: egui::Context::default(),
             started: Instant::now(),
             skip_boot: false,
@@ -1032,6 +1039,60 @@ impl ShellApp {
                 }
                 if resp.clicked() {
                     *clicked_action = Some(action.clone());
+                }
+            }
+            SceneNode::Surface {
+                frame,
+                clear,
+                draws,
+            } => {
+                let r = to_rect(frame);
+                let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+                painter.rect_filled(
+                    r,
+                    0.,
+                    to_color(ColorRgba(clear[0], clear[1], clear[2], clear[3])),
+                );
+                let mut textures = self.textures.borrow_mut();
+                textures.retain(|_, (weak, _)| weak.strong_count() > 0);
+                for draw in draws.iter() {
+                    let mut mesh = egui::Mesh::default();
+                    if let Some(texture) = &draw.texture {
+                        let key = Arc::as_ptr(texture) as usize;
+                        let handle = &textures
+                            .entry(key)
+                            .or_insert_with(|| {
+                                let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                                    texture.size,
+                                    &texture.rgba,
+                                );
+                                (
+                                    Arc::downgrade(texture),
+                                    ui.ctx().load_texture(
+                                        format!("guest-{key}"),
+                                        pixels,
+                                        egui::TextureOptions::LINEAR,
+                                    ),
+                                )
+                            })
+                            .1;
+                        mesh.texture_id = handle.id();
+                    }
+                    for v in &draw.vertices {
+                        let pos = r.min + egui::vec2(v.pos[0] * r.width(), v.pos[1] * r.height());
+                        let [r, g, b, a] = v.color;
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos,
+                            uv: if draw.texture.is_some() {
+                                v.uv.into()
+                            } else {
+                                egui::epaint::WHITE_UV
+                            },
+                            color: egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+                        });
+                    }
+                    mesh.indices.extend(0..mesh.vertices.len() as u32);
+                    painter.add(mesh);
                 }
             }
             SceneNode::Image { frame, name } => {

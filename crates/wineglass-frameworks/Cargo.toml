@@ -10,3 +10,7 @@ wineglass-host = { path = "../wineglass-host" }
 wineglass-runtime = { path = "../wineglass-runtime" }
 wineglass-objc = { path = "../wineglass-objc" }
 wineglass-graphics = { path = "../wineglass-graphics" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+plist = "1.10.5"
+flate2 = "1.1.11"
+crc32fast = "1.5.6"

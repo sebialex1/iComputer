@@ -26,7 +26,31 @@ pub enum TextAlign {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Texture {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draw {
+    pub vertices: Vec<Vertex>,
+    pub texture: Option<std::sync::Arc<Texture>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum SceneNode {
+    Surface {
+        frame: Rect,
+        clear: [f32; 4],
+        draws: std::sync::Arc<Vec<Draw>>,
+    },
     View {
         frame: Rect,
         background: ColorRgba,
@@ -62,7 +86,7 @@ impl SceneNode {
             Self::View { frame, .. } => frame,
             Self::Label { frame, .. } => frame,
             Self::Button { frame, .. } => frame,
-            Self::Image { frame, .. } => frame,
+            Self::Surface { frame, .. } | Self::Image { frame, .. } => frame,
         }
     }
     /// Depth-first hit test for buttons (touch target resolution).

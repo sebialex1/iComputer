@@ -10,7 +10,9 @@
 //! retained `wineglass_graphics::SceneNode` tree that the Vulkan shell renders
 //! directly — and button taps invoke the guest's REAL ARM64 `IMP` callback!
 
+mod bitmap;
 mod gles;
+mod streams;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use wineglass_graphics::{ColorRgba, Rect, SceneNode, TextAlign};
@@ -248,6 +250,9 @@ pub struct FrameworkState {
     /// The current runtime executes guest code on a single thread.
     pub eagl_contexts: HashMap<u64, u64>,
     pub current_context: u64,
+    pub dictionaries: HashMap<u64, Vec<(u64, u64)>>,
+    pub decoded: HashMap<u64, Arc<image::RgbaImage>>,
+    pub bitmaps: HashMap<u64, bitmap::Bitmap>,
     pub gl: HashMap<u64, gles::Context>,
     pub destructors: Vec<(u64, u64, u64)>,
     pub guest_classes: HashMap<String, u64>,
@@ -270,6 +275,31 @@ impl FrameworkState {
             if !name.is_empty() && ro != 0 {
                 self.guest_classes.insert(name, mask48(ptr));
             }
+        }
+    }
+
+    fn plist_object(&mut self, v: &plist::Value) -> u64 {
+        match v {
+            plist::Value::Dictionary(d) => {
+                let obj = self.objc.alloc_object("NSDictionary");
+                let pairs = d
+                    .iter()
+                    .map(|(k, v)| (self.ns_string(k.clone()), self.plist_object(v)))
+                    .collect();
+                self.dictionaries.insert(obj, pairs);
+                obj
+            }
+            plist::Value::Array(a) => {
+                let obj = self.objc.alloc_object("NSArray");
+                let values = a.iter().map(|v| self.plist_object(v)).collect();
+                self.arrays.insert(obj, values);
+                obj
+            }
+            plist::Value::String(s) => self.ns_string(s.clone()),
+            plist::Value::Boolean(v) => self.ns_string(if *v { "1" } else { "0" }.into()),
+            plist::Value::Integer(v) => self.ns_string(v.to_string()),
+            plist::Value::Real(v) => self.ns_string(v.to_string()),
+            _ => 0,
         }
     }
 
@@ -331,6 +361,13 @@ impl FrameworkState {
     pub fn to_scene_and_actions(&self) -> Option<(SceneNode, HashMap<String, ButtonAction>)> {
         let win_id = self.key_window?;
         let mut actions = HashMap::new();
+        if let Some(surface) = self
+            .gl
+            .get(&self.current_context)
+            .and_then(|gl| gl.front.clone())
+        {
+            return Some((surface, actions));
+        }
         let root = self.build_node(win_id, &mut actions)?;
         Some((root, actions))
     }
@@ -585,6 +622,8 @@ impl FrameworkState {
 
 /// Install Foundation / UIKit / ObjC stubs into a registry.
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    streams::install(registry, state.clone());
+    bitmap::install(registry, state.clone());
     gles::install(registry, state.clone());
     let dirs = state.clone();
     registry.register(
@@ -1067,7 +1106,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 };
 
-                if std::env::var_os("WINEGLASS_TRACE").is_some(){eprintln!("[wineglass:message] {receiver:#x} {sel_name}");}
+                if std::env::var_os("WINEGLASS_MESSAGES").is_some(){eprintln!("[wineglass:message] {receiver:#x} {sel_name}");}
                 if receiver == 0 {
                     return StubOutcome::Return(0);
                 }
@@ -1207,7 +1246,29 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(1);
                         }
                         "currentContext" if cls_name=="EAGLContext" => return StubOutcome::Return(g.current_context),
+                        "class"=>return StubOutcome::Return(receiver),
                         "mainBundle" => return StubOutcome::Return(g.objc.alloc_object("NSBundle")),
+                        "dictionaryWithContentsOfFile:"=>{
+                            let path=g.resolve_string_arg(a.args[2],mem);
+                            let name=path.strip_prefix("/app/").unwrap_or(&path);
+                            let value=g.container.as_ref().and_then(|c|c.files.get(name)).and_then(|d|plist::Value::from_reader(std::io::Cursor::new(d)).ok());
+                            eprintln!("[bundle] plist {name:?} loaded={}",value.is_some());
+                            return StubOutcome::Return(value.map_or(0,|v|g.plist_object(&v)));
+                        }
+                        "dataWithBytes:length:"=>{
+                            if a.args[3]>64*1024*1024{return StubOutcome::Return(0)}
+                            let Ok(data)=mem.read_bytes(a.args[2],a.args[3]as usize)else{return StubOutcome::Return(0)};
+                            let obj=g.objc.alloc_object("NSData");
+                            g.data_blobs.insert(obj,data);
+                            return StubOutcome::Return(obj);
+                        }
+                        "imageWithData:"=>{
+                            let Some(img)=g.data_blobs.get(&a.args[2]).and_then(|b|bitmap::decode(b))else{return StubOutcome::Return(0)};
+                            eprintln!("[wineglass:image] decoded {}x{}",img.width(),img.height());
+                            let obj=g.objc.alloc_object("UIImage");
+                            g.decoded.insert(obj,Arc::new(img));
+                            return StubOutcome::Return(obj);
+                        }
                         "dataWithContentsOfFile:" => {
                             let path=g.resolve_string_arg(a.args[2],mem);
                             let data=g.container.as_ref().and_then(|c| match path.strip_prefix("/app/"){
@@ -1306,6 +1367,42 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(receiver)
                     }
                     "API" if g.eagl_contexts.contains_key(&receiver)=> StubOutcome::Return(g.eagl_contexts[&receiver]),
+                    "countByEnumeratingWithState:objects:count:"=>{
+                        let [_,_,state,buf,limit,..]=a.args;
+                        let start=mem.read_u64(state).unwrap_or(0)as usize;
+                        let Some(items)=g.arrays.get(&receiver)else{return StubOutcome::Return(0)};
+                        let mut n=0;
+                        for item in items.iter().skip(start).take(limit as usize){
+                            if mem.write_u64(buf.wrapping_add(n*8),*item).is_err(){break}
+                            n+=1;
+                        }
+                        let _=mem.write_u64(state,start as u64+n);
+                        let _=mem.write_u64(state.wrapping_add(8),buf);
+                        let _=mem.write_u64(state.wrapping_add(16),state.wrapping_add(24));
+                        StubOutcome::Return(n)
+                    }
+                    "isKindOfClass:"|"isMemberOfClass:"=>{
+                        let target=resolve_class_name_from_value(&g.objc,mem,&a.addr_names,a.args[2]);
+                        let class=g.objc.object_class(receiver);
+                        StubOutcome::Return(class.zip(target.as_deref()).is_some_and(|(c,t)|if sel_name=="isMemberOfClass:"{c==t}else{g.objc.is_subclass_of(c,t)}) as u64)
+                    }
+                    "objectForKey:"|"objectForKeyedSubscript:" if g.dictionaries.contains_key(&receiver)=>{
+                        let key=g.resolve_string_arg(a.args[2],mem);
+                        StubOutcome::Return(g.dictionaries[&receiver].iter().find(|(k,_)|g.strings.get(k)==Some(&key)).map_or(0,|(_,v)|*v))
+                    }
+                    "count" if g.dictionaries.contains_key(&receiver)=>StubOutcome::Return(g.dictionaries[&receiver].len()as u64),
+                    "allKeys" if g.dictionaries.contains_key(&receiver)=>{
+                        let keys=g.dictionaries[&receiver].iter().map(|p|p.0).collect();
+                        let array=g.objc.alloc_object("NSArray");
+                        g.arrays.insert(array,keys);
+                        StubOutcome::Return(array)
+                    }
+                    "presentRenderbuffer:" if receiver==g.current_context=>{
+                        let screen=g.screen();
+                        g.gl.entry(receiver).or_default().present(screen);
+                        StubOutcome::Return(1)
+                    }
+                    "CGImage" if g.decoded.contains_key(&receiver)=>StubOutcome::Return(receiver),
                     "objectAtIndex:"|"objectAtIndexedSubscript:"|"firstObject"|"lastObject" if g.arrays.contains_key(&receiver)=>{
                         let items=&g.arrays[&receiver];
                         StubOutcome::Return(match sel_name.as_str(){
