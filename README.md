@@ -1,118 +1,59 @@
 # iComputer
 
-**iComputer** (code name **Wineglass**) is a clean-room, open-source translation
-layer that runs iOS apps in native desktop windows on **Linux first, Windows
-second**. It is *not* an emulator and *not* a VM: an app running under
-iComputer thinks it is on iOS, while the layer translates Mach-O loading,
-ARM64 execution, Darwin syscalls, the Objective-C/Swift runtime, and
-Foundation/UIKit APIs to the host OS — the way Wine works for Windows apps.
+**iComputer is an experimental iOS compatibility and translation layer for desktop computers, codenamed Wineglass.** Its launcher opens supported ARM64 iPhoneOS apps in native windows. iComputer interprets app instructions, implements selected iOS APIs, and draws through Vulkan without booting iOS.
 
-> **Status: experimental, phase 3.** No third-party Swift/iOS IPAs run yet
-> and no Apple software is included, required, or redistributed. Wineglass
-> now executes our own clean-room ARM64 Mach-O UIKit guest app
-> (`fixtures/calc_guest.macho`): it builds a live `UIWindow` + `UILabel` +
-> 19 `UIButton`s through `objc_msgSend` and runs real guest ARM64 callbacks
-> on every click inside the Vulkan window. See `docs/ROADMAP.md` for what
-> is done and what remains for external Swift apps (`everettjf/copyapp`).
+[Planned downloads](#planned-downloads) · [Quickstart](#quickstart) · [Compatibility](docs/COMPATIBILITY.md) · [Build from source](#build-from-source)
 
-## Launch an iOS bundle
+## Planned downloads
 
-Open **icomputer** to select an IPA or the Info.plist inside an .app folder.
-Windows also accepts an IPA dropped onto icomputer.exe. From a terminal run
+iComputer targets **Windows and Linux x86-64**. These are the planned [GitHub Releases](https://github.com/sebialex1/iComputer/releases) assets, not published downloads:
 
-```sh
-wineglass run ./Calculator.ipa
-wineglass run ./Calculator.app
-```
+| Platform | Release asset | Verification |
+|---|---|---|
+| Windows x86-64 | `Wineglass-Windows-x86_64.exe` | Local one-file bundle passed `--verify-bundle`; 13 launcher tests passed |
+| Linux x86-64 | `Wineglass-Linux-x86_64.AppImage` | Staging fixture passed; a clean Linux AppImage launch and live gameplay still need hosted/native testing |
 
-Use trusted, self-built or authorized unencrypted arm64 iPhoneOS samples.
-The calculator target works on Windows. Other apps can stop at unsupported
-instructions, framework calls, dynamic libraries or resource types. Bundle
-contents are limited to 512 MiB in memory. Guest file mapping is partial
-and does not provide a security boundary for untrusted apps.
+The Windows file includes the launcher and the Wineglass translation runtime. You do not need to download Wineglass separately. A Vulkan-capable graphics driver and Windows system libraries are still required. If `VCRUNTIME140.dll` is missing, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
 
-Each bundle launch writes a local log. On Windows look under
-`%LOCALAPPDATA%\Wineglass\Wineglass\data\logs`. On Linux use
-`$XDG_DATA_HOME/wineglass/logs` (normally `~/.local/share/wineglass/logs`).
-Containers live alongside logs under `containers/app-<bundle-id>`.
-Logs can contain input, paths and guest strings. Review before sharing.
+## Quickstart
 
-## The product is a window, not a console
+1. Once your platform's asset is released, open the Windows executable or make the Linux AppImage executable (`chmod +x Wineglass-Linux-x86_64.AppImage`) and run it.
+2. In the launcher, select a trusted, authorized, unencrypted ARM64 iPhoneOS `.ipa`. You can also paste its file path if the picker is unavailable. The source-built runtime accepts supported `.app` bundles as well.
+3. Launch the app. It opens in a separate native window; the pointer acts as touch for supported apps. Keep it offline for the first test.
 
-Console output is debug logging only. The user-facing experience is a real
-desktop window showing only the phone-sized app surface (390×844 logical
-points, resizable with aspect preserved), mouse-as-touch input, keyboard
-routing, a boot screen, and an off-by-default debug overlay (toggle with `F2`).
+iComputer does not supply apps or Apple system files. It does not open encrypted app binaries and is not a security sandbox for untrusted apps.
 
-```sh
-cargo run -p wineglass-cli -- doctor
-cargo run -p wineglass-cli -- inspect fixtures/calc_guest.macho
-cargo run -p wineglass-cli -- run fixtures/calc_guest.macho       # REAL guest ARM64 Mach-O UIKit Calculator!
-cargo run -p wineglass-cli -- run fixtures/hello.macho            # opens the app window: "hello from iOS"
-cargo run -p wineglass-cli -- run fixtures/hello.macho --headless # CI/tests: guest stdout only
-cargo run -p wineglass-cli -- run fixtures/cfixture.macho --headless
-cargo run -p wineglass-cli -- run --demo-calculator               # native shell preview (legacy)
-```
+## What has been tested
 
-## Compatibility Goal 001: StandardCalculator
-
-The first real-app target is **StandardCalculator** from
-[`everettjf/copyapp`](https://github.com/everettjf/copyapp) — an independently
-built, clean-room rebuild of iOS Calculator behaviour (programmatic UIKit:
-`UIWindow`, root `CalculatorViewController`, display label, digit buttons).
-It is *not* Apple's Calculator binary (which is a private staged system app
-with private entitlements and is explicitly not a target).
-
-Goal: iComputer opens StandardCalculator in a native desktop window, renders
-the UI through Vulkan, accepts mouse-as-touch input, and correctly handles
-digits, clear, sign toggle, percent, decimal, `+ − × ÷`, and equals.
-
-Today the shell includes a native calculator preview that already proves the
-rendering/input/arithmetic path; the guest app itself arrives in phases 3–4
-when the ObjC/Swift + UIKit runtime can execute it. We do not claim otherwise.
-
-## Architecture (phase 1)
-
-| Crate | Role |
+| App | Observed on Windows |
 |---|---|
-| `wineglass-cli` | `wineglass` / `icomputer` binaries: `doctor`, `inspect`, `run` |
-| `wineglass-macho` | 64-bit + fat Mach-O parsing, load commands, dyld bind opcodes, encryption rejection |
-| `wineglass-loader` | Segment mapping into isolated guest memory, import-resolution plan, entry point |
-| `wineglass-runtime` | Bounds-checked guest memory, CPU state, ARM64 interpreter spike, explicit stub dispatch |
-| `wineglass-objc` | Objective-C class/selector registry skeleton |
-| `wineglass-frameworks` | Foundation/UIKit/Darwin stub registry (`NSLog`, `UIApplicationMain`, `objc_msgSend`, …) |
-| `wineglass-graphics` | Retained scene graph (future UIView/CALayer), calculator core, Vulkan/wgpu + egui app shell |
-| `wineglass-tests` | Integration tests and fixture helpers |
+| [StandardCalculator](https://github.com/everettjf/copyapp) | The independently built unsigned ARM64 Release bundle opens, accepts keypad input, and performs calculator operations. It is not Apple's Calculator binary. |
+| Geometry Dash 2.208 | The menu and local gameplay render, and audio output works in tested runs. A playtest reached the end of Stereo Madness. The post-clear fix has not been verified in a complete replay; progress was retained in a Windows save-and-reopen test. Online Featured remains blank, and some audio behavior remains unverified. |
 
-See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/COMPATIBILITY.md`, and
-`docs/PERFORMANCE.md`.
+An app that opens is not necessarily fully compatible. See [Compatibility](docs/COMPATIBILITY.md) for missing features and test scope, and [Launcher settings](docs/LAUNCHER-SETTINGS.md) for display, input, and log options.
 
-## Engineering rules
+## Build from source
 
-- Rust first; C++ only where Dynarmic/Vulkan integration requires it.
-- No Electron, no webview UI, no VM, no full iOS emulation.
-- **Clean room only**: public documentation, observed behaviour, and our own
-  test programs. No Apple binaries, IPAs, SDK files, private headers,
-  decrypted apps, or Apple assets in this repository. Encrypted Mach-O
-  binaries are rejected with a precise error — there is no DRM bypass.
-- Linux first; Windows builds/tests run in CI and must not break by design.
-- Hardware floor (design target): Intel i3-8100 + NVIDIA RTX 2060 6 GB.
-  Comfortable target: Ryzen 7 5700X + RX 6700 XT. Graphics baseline:
-  Vulkan 1.3 common features only.
-
-## Building the fixture
-
-`fixtures/hello.s` is our own minimal AArch64 assembly program (calls the
-`_write` import once, returns 0). Rebuild it with clang + `ld64.lld`:
+Use stable Rust on a supported build host. A working Vulkan driver is needed for a native window.
 
 ```sh
-fixtures/build_hello.sh
+cargo build --locked --release -p wineglass-cli --bins
+cargo test --locked --workspace
+cargo run --locked -p wineglass-cli -- doctor
+cargo run --locked -p wineglass-cli -- inspect fixtures/calc_guest.macho
+cargo run --locked -p wineglass-cli -- run fixtures/calc_guest.macho
 ```
 
-No Apple SDK is involved. Parser tests also use synthetic Mach-O data built
-in Rust, so `cargo test` works without any cross toolchain.
+The self-built fixtures do not require Apple SDK files. On Windows, the build outputs are `wineglass.exe` (CLI) and `icomputer.exe` (desktop entry point). The CLI also accepts `wineglass run ./Sample.ipa` or `wineglass run ./Sample.app`. See the [CI workflow](.github/workflows/ci.yml) for Linux build dependencies.
 
-## License
+| Developer guides | |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | Loader, interpreter, frameworks, and rendering |
+| [Performance](docs/PERFORMANCE.md) | How to measure frame, input, and loading delays |
+| [Roadmap](docs/ROADMAP.md) | Tested milestones and remaining work |
+| [Reuse and licensing notes](docs/REUSE.md) | Clean-room workflow and third-party reference audits |
+| [StandardCalculator import audit](docs/targets/standardcalculator-imports.md) | Historical Debug build findings and the Release regression |
 
-Dual-licensed under MIT OR Apache-2.0. (Dynarmic, when integrated in a later
-phase, is 0BSD — see `docs/ARCHITECTURE.md`.)
+When reporting a problem, include the iComputer build, host OS, app version, a short reproduction, and the relevant log lines. Remove private paths and app data. Do not attach the IPA, saves, credentials, or an unreviewed full log. Contributions should include a self-built reproduction or a focused test when possible.
+
+The Rust workspace declares `MIT OR Apache-2.0` in [Cargo.toml](Cargo.toml). See [Reuse and licensing notes](docs/REUSE.md) for scope.
