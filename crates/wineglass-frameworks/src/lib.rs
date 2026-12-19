@@ -142,8 +142,41 @@ pub struct ButtonAction {
     pub imp: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AppContainer {
+    pub id: String,
+    pub root: std::path::PathBuf,
+    pub files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl AppContainer {
+    // Guest paths never supply the host root or an arbitrary parent directory.
+    pub fn file(&self, path: &str) -> Option<std::path::PathBuf> {
+        let (dir, leaf) = path.strip_prefix("/home/")?.rsplit_once('/')?;
+        if !matches!(dir, "Documents" | "Library" | "Library/Preferences" | "tmp")
+            || leaf.is_empty()
+            || leaf.ends_with(['.', ' '])
+            || leaf.contains(['\\', ':', '\0'])
+        {
+            return None;
+        }
+        let parent = self.root.join(dir);
+        let target = parent.join(leaf);
+        if !parent
+            .canonicalize()
+            .ok()?
+            .starts_with(self.root.canonicalize().ok()?)
+            || target.is_symlink()
+        {
+            return None;
+        }
+        Some(target)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct FrameworkState {
+    pub container: Option<AppContainer>,
     pub objc: ObjcRuntime,
     pub log: Vec<String>,
     pub app_launched: bool,
@@ -216,6 +249,12 @@ impl FrameworkState {
             objc: ObjcRuntime::new(),
             ..Default::default()
         }
+    }
+
+    fn ns_string(&mut self, text: String) -> u64 {
+        let id = self.objc.alloc_object("NSString");
+        self.strings.insert(id, text);
+        id
     }
 
     pub fn get_string(&self, id: u64) -> Option<&str> {
@@ -507,6 +546,23 @@ impl FrameworkState {
 
 /// Install Foundation / UIKit / ObjC stubs into a registry.
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    for (name, path) in [
+        ("NSHomeDirectory", "/home"),
+        ("NSTemporaryDirectory", "/home/tmp/"),
+    ] {
+        let st = state.clone();
+        registry.register(
+            name,
+            stub_handler(move |_, _, _| {
+                let mut g = st.lock().unwrap();
+                StubOutcome::Return(if g.container.is_some() {
+                    g.ns_string(path.into())
+                } else {
+                    0
+                })
+            }),
+        );
+    }
     // ---- NSLog -----------------------------------------------------------
     {
         let st = state.clone();
@@ -957,6 +1013,18 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             }
                             return StubOutcome::Return(obj);
                         }
+                        "mainBundle" => return StubOutcome::Return(g.objc.alloc_object("NSBundle")),
+                        "dataWithContentsOfFile:" => {
+                            let path=g.resolve_string_arg(a.args[2],mem);
+                            let data=g.container.as_ref().and_then(|c| match path.strip_prefix("/app/"){
+                                Some(rel)=>c.files.get(rel).cloned(),
+                                None=>std::fs::read(c.file(&path)?).ok()
+                            });
+                            let Some(data)=data else{return StubOutcome::Return(0)};
+                            let obj=g.objc.alloc_object("NSData");
+                            g.data_blobs.insert(obj,data);
+                            return StubOutcome::Return(obj);
+                        }
                         "mainScreen" => {
                             let scr = g.objc.alloc_object("UIScreen");
                             return StubOutcome::Return(scr);
@@ -1038,6 +1106,26 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
 
                 // Built-in UIKit / Foundation instance methods.
                 match sel_name.as_str() {
+                    "bundleIdentifier" => {
+                        let id=g.container.as_ref().map(|c|c.id.clone());
+                        StubOutcome::Return(id.map_or(0,|id|g.ns_string(id)))
+                    }
+                    "bundlePath" => StubOutcome::Return(g.ns_string("/app".into())),
+                    "pathForResource:ofType:" => {
+                        let mut name=g.resolve_string_arg(a.args[2],mem);
+                        if a.args[3]!=0{
+                            let ext=g.resolve_string_arg(a.args[3],mem);
+                            if !ext.is_empty(){name.push('.');name.push_str(&ext);}
+                        }
+                        StubOutcome::Return(if g.container.as_ref().is_some_and(|c|c.files.contains_key(&name)){
+                            g.ns_string(format!("/app/{name}"))
+                        }else{0})
+                    }
+                    "writeToFile:atomically:" if g.data_blobs.contains_key(&receiver) && a.args[3]==0 => {
+                        let path=g.resolve_string_arg(a.args[2],mem);
+                        let ok=g.container.as_ref().and_then(|c|c.file(&path)).is_some_and(|p|std::fs::write(p,&g.data_blobs[&receiver]).is_ok());
+                        StubOutcome::Return(ok as u64)
+                    }
                     "initWithNibName:bundle:" => StubOutcome::Return(receiver),
                     "initWithWhite:alpha:" => {
                         let w = f64::from_bits(a.fp[0]) as f32;

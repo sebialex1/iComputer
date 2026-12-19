@@ -122,6 +122,16 @@ impl ObjcRuntime {
                 vec!["actionWithTitle:image:identifier:handler:"],
             ),
             (
+                "NSBundle",
+                Some("NSObject"),
+                vec![
+                    "mainBundle",
+                    "bundleIdentifier",
+                    "bundlePath",
+                    "pathForResource:ofType:",
+                ],
+            ),
+            (
                 "NSDecimalNumber",
                 Some("NSNumber"),
                 vec!["decimalNumberWithString:", "stringValue"],

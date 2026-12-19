@@ -3,6 +3,7 @@
 //! The user-facing product is the graphical app window (`run` without
 //! `--headless`). Terminal output is debug logging only.
 
+mod bundle;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,9 @@ fn find_button_by_title(
 ) -> Option<String> {
     let g = fw_state.lock().unwrap();
     for v in g.views.values() {
-        if v.kind == wineglass_frameworks::ViewKind::Button && v.text == title {
+        if v.kind == wineglass_frameworks::ViewKind::Button
+            && (v.text == title || (title == "AC" && v.text == "C"))
+        {
             return Some(format!("btn:0x{:x}", v.id));
         }
     }
@@ -32,7 +35,7 @@ fn print_help() {
 USAGE:\n\
   wineglass doctor\n\
   wineglass inspect <binary>\n\
-  wineglass run <binary> [--headless] [--allow-local-network]\n\
+  wineglass run <binary|App.app|App.ipa> [--headless] [--allow-local-network]\n\
   wineglass run --demo-calculator          native shell calculator preview (not guest code)\n\
 \n\
 COMMANDS:\n\
@@ -180,13 +183,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
         .find(|a| !a.starts_with('-'))
         .map(|s| PathBuf::from(s))
     else {
-        eprintln!("usage: wineglass run <binary> [--headless]");
+        eprintln!("usage: wineglass run <binary|App.app|App.ipa> [--headless]");
         return ExitCode::from(2);
     };
-    let data = match std::fs::read(&path) {
-        Ok(d) => d,
+    let (data, container) = match bundle::load(&path) {
+        Ok(input) => input,
         Err(e) => {
-            eprintln!("run: cannot read {}: {e}", path.display());
+            eprintln!("[compatibility] {} blocked: {e:#}", path.display());
             return ExitCode::from(2);
         }
     };
@@ -216,6 +219,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     };
 
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
+    fw_state.lock().unwrap().container = container;
     fw_state.lock().unwrap().network_policy.allow_local_network = allow_local_network;
     let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
     wineglass_frameworks::install_framework_stubs(&mut stubs, fw_state.clone());
@@ -258,6 +262,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
             );
             if headless {
                 print!("{}", out.stdout);
+                // A UIKit delegate returns BOOL for didFinishLaunching, not a process status.
+                if fw_state.lock().unwrap().key_window.is_some() {
+                    return ExitCode::SUCCESS;
+                }
                 return if out.exit_code == 0 {
                     ExitCode::SUCCESS
                 } else {
@@ -334,12 +342,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                             if act.selector == 0 {
                                                 machine.cpu.x[20] = act.target;
                                             }
-                                            let _ = machine.call_guest(
+                                            if let Err(err) = machine.call_guest(
                                                 act.imp,
                                                 &[act.target, act.selector, act.sender],
                                                 &[],
                                                 1_000_000,
-                                            );
+                                            ) {
+                                                eprintln!(
+                                                    "[compatibility] keyboard callback: {err}"
+                                                );
+                                            }
                                             triggered = true;
                                         }
                                     }
@@ -418,7 +430,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("[wineglass:runtime] {e}");
+            eprintln!("[compatibility] launch blocker: {e}");
+            for imp in &macho.imports {
+                if plan.missing_imports.contains(&imp.name) {
+                    eprintln!(
+                        "[compatibility] unresolved API {} in {}",
+                        imp.name,
+                        macho
+                            .library_for_ordinal(imp.library_ordinal)
+                            .unwrap_or("unknown image")
+                    );
+                }
+            }
             if headless {
                 return ExitCode::from(1);
             }

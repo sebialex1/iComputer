@@ -20,3 +20,8 @@ wineglass-runtime = { path = "../wineglass-runtime" }
 wineglass-loader = { path = "../wineglass-loader" }
 wineglass-frameworks = { path = "../wineglass-frameworks" }
 wineglass-graphics = { path = "../wineglass-graphics" }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+plist = "1.10.5"
+directories = "6.0.0"
+anyhow = "1.0.105"
+rfd = "0.15"

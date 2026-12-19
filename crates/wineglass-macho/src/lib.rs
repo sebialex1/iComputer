@@ -192,6 +192,7 @@ pub struct MachO {
     pub encryption: Option<EncryptionInfo>,
     pub has_chained_fixups: bool,
     pub has_dyld_info: bool,
+    pub platform: Option<u32>,
     pub load_command_count: usize,
 }
 
@@ -439,6 +440,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     let mut sections: Vec<Section> = Vec::new();
     let mut libraries: Vec<String> = Vec::new();
     let mut entry_point: Option<u64> = None;
+    let mut platform = None;
     let mut encryption: Option<EncryptionInfo> = None;
     let mut has_chained_fixups = false;
     let mut chained_fixups_range: Option<(usize, usize)> = None;
@@ -558,8 +560,25 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                     lazy_bind: (get(32), get(36)),
                 });
             }
-            LC_ENCRYPTION_INFO_64 => {
-                r.need(cursor, 24, "encryption_info_command_64")?;
+            // LC_BUILD_VERSION and legacy LC_VERSION_MIN_IPHONEOS.
+            0x32 | 0x25 => {
+                if cmdsize < if cmd == 0x32 { 24 } else { 16 } || platform.is_some() {
+                    return Err(MachoError::BadLoadCommand {
+                        index: idx,
+                        cmd,
+                        cmdsize: cmdsize as u32,
+                    });
+                }
+                platform = Some(if cmd == 0x25 { 2 } else { r.u32le(cursor + 8) });
+            }
+            LC_ENCRYPTION_INFO_64 | 0x21 => {
+                if cmdsize < if cmd == 0x21 { 20 } else { 24 } || encryption.is_some() {
+                    return Err(MachoError::BadLoadCommand {
+                        index: idx,
+                        cmd,
+                        cmdsize: cmdsize as u32,
+                    });
+                }
                 encryption = Some(EncryptionInfo {
                     cryptoff: r.u32le(cursor + 8),
                     cryptsize: r.u32le(cursor + 12),
@@ -745,6 +764,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
         encryption,
         has_chained_fixups,
         has_dyld_info: dyld.is_some(),
+        platform,
         load_command_count: ncmds,
     })
 }
