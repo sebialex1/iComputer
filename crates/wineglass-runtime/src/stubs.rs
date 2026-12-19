@@ -1,3 +1,4 @@
+mod libcxx;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
 
@@ -24,6 +25,7 @@ pub struct StubArgs {
 /// Outcome a stub handler may request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubOutcome {
+    Sort,
     Return(u64),
     ReturnFloat(u64),
     /// Return four scalar FP registers (d0..d3) — e.g. CGRect returns
@@ -190,6 +192,26 @@ impl StubRegistry {
     }
 
     pub fn install_builtins(&mut self) {
+        self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
+        // Per-process Park-Miller state for libc rand/srand.
+        let seed = std::sync::Arc::new(std::sync::Mutex::new(1u32));
+        let setter = seed.clone();
+        self.register(
+            "srand",
+            stub_handler(move |a, _, _| {
+                *setter.lock().unwrap() = a.args[0] as u32;
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "rand",
+            stub_handler(move |_, _, _| {
+                let mut s = seed.lock().unwrap();
+                let x = if *s == 0 { 123459876 } else { *s };
+                *s = ((x as u64 * 16807) % 2147483647) as u32;
+                StubOutcome::Return(*s as u64)
+            }),
+        );
         // write(fd, buf, len) — Darwin/BSD semantics, capture = guest stdout.
         self.register(
             "write",
@@ -267,29 +289,38 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
-        self.register(
-            "snprintf",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
-                let (dst, cap, fmt_ptr) = (a.args[0], a.args[1] as usize, a.args[2]);
-                let fmt = mem.read_cstring(fmt_ptr, 8192).unwrap_or_default();
-                let mut idx = 0usize;
-                let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
-                    let v = stack_variadic_arg(a, m, idx);
-                    idx += 1;
-                    v
-                });
-                if cap > 0 && dst != 0 {
-                    let n = text.len().min(cap - 1);
-                    let _ = mem.write_bytes(dst, &text.as_bytes()[..n]);
-                    let _ = mem.write_bytes(dst + n as u64, &[0]);
-                }
-                eprintln!(
-                    "[wineglass:stub] snprintf -> {text:?} call_site=0x{:x}",
-                    a.call_site
-                );
-                StubOutcome::Return(text.len() as u64)
-            }),
-        );
+        for symbol in ["snprintf", "vsnprintf"] {
+            self.register(
+                symbol,
+                stub_handler(
+                    move |a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
+                        let (dst, cap, fmt_ptr) = (a.args[0], a.args[1] as usize, a.args[2]);
+                        let fmt = mem.read_cstring(fmt_ptr, 8192).unwrap_or_default();
+                        let mut idx = 0usize;
+                        let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
+                            let v = if symbol == "vsnprintf" {
+                                m.read_u64(a.args[3].wrapping_add(idx as u64 * 8))
+                                    .unwrap_or(0)
+                            } else {
+                                stack_variadic_arg(a, m, idx)
+                            };
+                            idx += 1;
+                            v
+                        });
+                        if cap > 0 && dst != 0 {
+                            let n = text.len().min(cap - 1);
+                            let _ = mem.write_bytes(dst, &text.as_bytes()[..n]);
+                            let _ = mem.write_bytes(dst + n as u64, &[0]);
+                        }
+                        eprintln!(
+                            "[wineglass:stub] snprintf -> {text:?} call_site=0x{:x}",
+                            a.call_site
+                        );
+                        StubOutcome::Return(text.len() as u64)
+                    },
+                ),
+            );
+        }
         // ---- string / memory stubs (phase 2) ----
         self.register(
             "strlen",
@@ -380,10 +411,26 @@ impl StubRegistry {
             }),
         );
         self.register(
+            "bzero",
+            stub_handler(|a, mem, _| {
+                let [dst, n, ..] = a.args;
+                if mem.is_mapped(dst, n) {
+                    for i in (0..n).step_by(4096) {
+                        let _ = mem.write_bytes(dst + i, &[0; 4096][..(n - i).min(4096) as usize]);
+                    }
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
             "memset",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, c, n) = (a.args[0], a.args[1] as u8, a.args[2] as usize);
-                let _ = mem.write_bytes(dst, &vec![c; n]);
+                if mem.is_mapped(dst, n as u64) {
+                    for i in (0..n).step_by(4096) {
+                        let _ = mem.write_bytes(dst + i as u64, &[c; 4096][..(n - i).min(4096)]);
+                    }
+                }
                 StubOutcome::Return(dst)
             }),
         );
@@ -415,6 +462,25 @@ impl StubRegistry {
             }),
         );
         self.register(
+            "atoi",
+            stub_handler(|a, mem, _| {
+                let s = mem.read_cstring(a.args[0], 128).unwrap_or_default();
+                let text = s.trim_start();
+                let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+                let val = digits
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .fold(0u32, |n, b| {
+                        n.wrapping_mul(10).wrapping_add((b - b'0') as u32)
+                    });
+                StubOutcome::Return(if text.starts_with('-') {
+                    val.wrapping_neg()
+                } else {
+                    val
+                } as u64)
+            }),
+        );
+        self.register(
             "strtod",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let s = mem.read_cstring(a.args[0], 128).unwrap_or_default();
@@ -422,6 +488,7 @@ impl StubRegistry {
                 StubOutcome::ReturnFloat(v.to_bits())
             }),
         );
+        self.register("atof", self.handlers["strtod"].clone());
         self.register(
             "fabs",
             stub_handler(|a: &StubArgs, _m, _o| {
@@ -543,10 +610,11 @@ impl StubRegistry {
         );
         // ---- heap stubs (shared bump + free-list allocator) ----
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
-        {
+        libcxx::install(self, heap.clone());
+        for symbol in ["malloc", "_Znwm", "_Znam"] {
             let h = heap.clone();
             self.register(
-                "malloc",
+                symbol,
                 stub_handler(move |a: &StubArgs, _m, _o| {
                     let mut g = h.lock().unwrap();
                     let p = g.alloc(a.args[0]);
@@ -611,10 +679,10 @@ impl StubRegistry {
                 StubOutcome::Return(new_ptr)
             }));
         }
-        {
+        for symbol in ["free", "_ZdlPv", "_ZdaPv"] {
             let h = heap.clone();
             self.register(
-                "free",
+                symbol,
                 stub_handler(move |a: &StubArgs, _m, _o| {
                     if a.args[0] != 0 {
                         let mut g = h.lock().unwrap();
@@ -815,7 +883,8 @@ pub struct HeapState {
 impl HeapState {
     pub fn new() -> Self {
         Self {
-            bump: HEAP_BASE,
+            // Keep general allocations clear of framework metadata and objects.
+            bump: HEAP_BASE + 0x10_0000,
             freed: Vec::new(),
             live: std::collections::HashMap::new(),
         }
@@ -824,6 +893,9 @@ impl HeapState {
         ((n.max(1)) + 15) & !15u64
     }
     pub fn alloc(&mut self, size: u64) -> u64 {
+        if size > HEAP_SIZE {
+            return 0;
+        }
         let want = Self::round16(size);
         if let Some(pos) = self.freed.iter().position(|(_, sz)| *sz >= want) {
             let (ptr, sz) = self.freed.remove(pos);
@@ -836,7 +908,7 @@ impl HeapState {
         let ptr = self.bump;
         if ptr
             .checked_add(want)
-            .map_or(true, |end| end > HEAP_BASE + HEAP_SIZE)
+            .map_or(true, |end| end > HEAP_BASE + HEAP_SIZE - 0x3000)
         {
             return 0;
         }

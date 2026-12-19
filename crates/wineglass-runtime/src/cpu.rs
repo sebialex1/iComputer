@@ -9,6 +9,12 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
+    GuestAssertion {
+        function: String,
+        file: String,
+        line: u32,
+        expression: String,
+    },
     Memory(MemoryError),
     UnknownImport {
         name: String,
@@ -29,6 +35,7 @@ pub enum ExecError {
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::GuestAssertion{function,file,line,expression}=>write!(f,"guest assertion failed in {function} ({file}:{line}): {expression}"),
             Self::Memory(e) => write!(f, "{e}"),
             Self::UnknownImport { name, library, call_site } => write!(
                 f,
@@ -172,6 +179,7 @@ pub struct Machine {
     pub steps: u64,
     /// When true, log every executed instruction (debugging aid).
     pub trace: bool,
+    sorting: bool,
 }
 
 impl Machine {
@@ -189,6 +197,7 @@ impl Machine {
             stub_map,
             steps: 0,
             trace: false,
+            sorting: false,
         }
     }
 
@@ -249,6 +258,65 @@ impl Machine {
                 });
             }
         }
+    }
+
+    // Sort indices first so the guest comparator always sees valid element pointers.
+    fn guest_sort(&mut self, base: u64, n: u64, size: u64, cmp: u64) -> Result<(), ExecError> {
+        if n < 2 || size == 0 {
+            return Ok(());
+        }
+        let len = n
+            .checked_mul(size)
+            .filter(|v| *v <= 0x1000000 && n <= 1_000_000)
+            .ok_or(MemoryError::Overflow { addr: base })?;
+        let source = self.memory.read_bytes(base, len as usize)?;
+        let mut order: Vec<u64> = (0..n).map(|i| i * size).collect();
+        let mut temp = order.clone();
+        let mut width = 1;
+        let end = self.steps.saturating_add(5_000_000);
+        let saved = self.cpu.clone();
+        while width < order.len() {
+            for (input, output) in order.chunks(width * 2).zip(temp.chunks_mut(width * 2)) {
+                let (mut left, mut right) = input.split_at(width.min(input.len()));
+                for slot in output {
+                    let take_left = if right.is_empty() {
+                        true
+                    } else if left.is_empty() {
+                        false
+                    } else {
+                        self.cpu = saved.clone();
+                        self.cpu.pc = cmp;
+                        self.cpu.x[30] = EXIT_SENTINEL;
+                        self.cpu.x[0] = base + left[0];
+                        self.cpu.x[1] = base + right[0];
+                        loop {
+                            if self.steps >= end {
+                                return Err(ExecError::StepLimit { max_steps: end });
+                            }
+                            if let Some(code) = self.step()? {
+                                break code as i32 <= 0;
+                            }
+                        }
+                    };
+                    if take_left {
+                        *slot = left[0];
+                        left = &left[1..]
+                    } else {
+                        *slot = right[0];
+                        right = &right[1..]
+                    }
+                }
+            }
+            std::mem::swap(&mut order, &mut temp);
+            width *= 2;
+        }
+        for (i, offset) in order.into_iter().enumerate() {
+            self.memory.write_bytes(
+                base + i as u64 * size,
+                &source[offset as usize..(offset + size) as usize],
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns Some(exit_code) when the guest exits, None to continue.
@@ -313,7 +381,35 @@ impl Machine {
                     self.cpu.pc = addr;
                     return Ok(None);
                 }
+                Some(StubOutcome::Sort) => {
+                    if self.sorting {
+                        return Err(ExecError::StepLimit {
+                            max_steps: self.steps,
+                        });
+                    }
+                    let saved = self.cpu.clone();
+                    self.sorting = true;
+                    let result = self.guest_sort(args[0], args[1], args[2], args[3]);
+                    self.sorting = false;
+                    self.cpu = saved;
+                    result?;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
                 Some(StubOutcome::Exit(code)) => return Ok(Some(code)),
+                None if res.name == "___assert_rtn" => {
+                    let string = |i: usize| {
+                        self.memory
+                            .read_cstring(self.cpu.x[i], 1024)
+                            .unwrap_or_default()
+                    };
+                    return Err(ExecError::GuestAssertion {
+                        function: string(0),
+                        file: string(1),
+                        line: self.cpu.x[2] as u32,
+                        expression: string(3),
+                    });
+                }
                 None => {
                     return Err(ExecError::UnknownImport {
                         name: res.name.clone(),
@@ -1258,6 +1354,159 @@ impl Machine {
         if ((w >> 24) & 0x1F) == 0x1E {
             return self.execute_fp(w, pc);
         }
+        // FMOV vector immediate.
+        if w & 0x9ff8_fc00 == 0x0f00_f400 && (w & (1 << 29) == 0 || w & (1 << 30) != 0) {
+            let imm = (((w >> 16) & 7) << 5 | ((w >> 5) & 31)) as u8;
+            let f = decode_fp_imm8(imm);
+            let value = if w & (1 << 29) != 0 {
+                f.to_bits()
+            } else {
+                ((f as f32).to_bits() as u64) * 0x100000001
+            };
+            let rd = (w & 31) as usize;
+            self.cpu.fp[rd] = value;
+            self.cpu.fp_hi[rd] = if w & (1 << 30) != 0 { value } else { 0 };
+            return Ok(());
+        }
+        // MOVI/MVNI 16-bit and 32-bit lanes with a byte shift.
+        if w & 0x9ff8_1c00 == 0x0f00_0400 && (w >> 12) & 15 < 12 {
+            let cmode = (w >> 12) & 15;
+            let imm = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
+            let lane = imm << ((cmode >> 1 & 3) * 8);
+            let mut value = if cmode & 8 != 0 {
+                (lane as u64) * 0x0001_0001_0001_0001
+            } else {
+                (lane as u64) * 0x0000_0001_0000_0001
+            };
+            if w & (1 << 29) != 0 {
+                value = !value;
+            }
+            let rd = (w & 31) as usize;
+            self.cpu.fp[rd] = value;
+            self.cpu.fp_hi[rd] = if w & (1 << 30) != 0 { value } else { 0 };
+            return Ok(());
+        }
+        // MOVI Dd / Vd.2D expands each immediate bit to a full byte.
+        if w & 0xbff8_fc00 == 0x2f00_e400 {
+            let mask = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
+            let rd = (w & 31) as usize;
+            self.cpu.fp[rd] = u64::from_le_bytes(std::array::from_fn(|i| {
+                if mask & (1 << i) != 0 {
+                    255
+                } else {
+                    0
+                }
+            }));
+            self.cpu.fp_hi[rd] = if w & (1 << 30) != 0 {
+                self.cpu.fp[rd]
+            } else {
+                0
+            };
+            return Ok(());
+        }
+        // MOVI Vd.8B/16B, #imm8 (abc:defgh).
+        if w & 0xbff8_fc00 == 0x0f00_e400 {
+            let byte = (((w >> 16) & 7) << 5 | ((w >> 5) & 31)) as u8;
+            let rd = (w & 31) as usize;
+            self.cpu.fp[rd] = u64::from_le_bytes([byte; 8]);
+            self.cpu.fp_hi[rd] = if w & (1 << 30) != 0 {
+                self.cpu.fp[rd]
+            } else {
+                0
+            };
+            return Ok(());
+        }
+        // Integer vector ADD/SUB, wrapping each lane independently.
+        if w & 0x9f20_fc00 == 0x0e20_8400 {
+            let width = 8 << ((w >> 22) & 3);
+            let bits = if w & (1 << 30) != 0 { 128 } else { 64 };
+            if width == 64 && bits == 64 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let mask = (1u128 << width) - 1;
+            let a = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let b = self.cpu.get_q(((w >> 16) & 31) as usize);
+            let mut result = 0;
+            for shift in (0..bits).step_by(width) {
+                let x = a >> shift;
+                let y = b >> shift;
+                let sum = if w & (1 << 29) == 0 {
+                    x.wrapping_add(y)
+                } else {
+                    x.wrapping_sub(y)
+                };
+                result |= (sum & mask) << shift;
+            }
+            self.cpu.set_q((w & 31) as usize, result);
+            return Ok(());
+        }
+        // INS (element), with element size encoded by the lowest set bit.
+        if w & 0xffe0_8400 == 0x6e00_0400 {
+            let imm5 = (w >> 16) & 31;
+            let size = imm5.trailing_zeros();
+            if size > 3 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let width = 8 << size;
+            let dst = (imm5 >> (size + 1)) * width;
+            let src = (((w >> 11) & 15) >> size) * width;
+            let mask = (1u128 << width) - 1;
+            let rd = (w & 31) as usize;
+            let lane = (self.cpu.get_q(((w >> 5) & 31) as usize) >> src) & mask;
+            self.cpu
+                .set_q(rd, (self.cpu.get_q(rd) & !(mask << dst)) | (lane << dst));
+            return Ok(());
+        }
+        // Count leading zeros, W or X form.
+        if w & 0x7fff_fc00 == 0x5ac0_1000 {
+            let value = self.cpu.read((w >> 5) & 31);
+            let n = if w >> 31 == 0 {
+                (value as u32).leading_zeros()
+            } else {
+                value.leading_zeros()
+            };
+            let rd = (w & 31) as usize;
+            if rd != 31 {
+                self.cpu.x[rd] = n as u64;
+            }
+            return Ok(());
+        }
+        // CNT byte population counts and ADDV byte reduction.
+        if matches!(w & 0xbfff_fc00, 0x0e20_5800 | 0x0e31_b800) {
+            let mut bytes = self.cpu.get_q(((w >> 5) & 31) as usize).to_le_bytes();
+            if w & (1 << 30) == 0 {
+                bytes[8..].fill(0);
+            }
+            let value = if w & 0x0010_0000 == 0 {
+                u128::from_le_bytes(bytes.map(|v| v.count_ones() as u8))
+            } else {
+                bytes.into_iter().fold(0u8, u8::wrapping_add) as u128
+            };
+            self.cpu.set_q((w & 31) as usize, value);
+            return Ok(());
+        }
+        // UADDLV across unsigned byte lanes.
+        if w & 0xbfff_fc00 == 0x2e30_3800 {
+            let bytes = self.cpu.get_q(((w >> 5) & 31) as usize).to_le_bytes();
+            let n = if w & (1 << 30) == 0 { 8 } else { 16 };
+            let sum = bytes[..n].iter().map(|&v| v as u128).sum();
+            self.cpu.set_q((w & 31) as usize, sum);
+            return Ok(());
+        }
+        // UMOV from a byte, halfword, word or doubleword lane.
+        if w & 0xbfe0_fc00 == 0x0e00_3c00 {
+            let imm = (w >> 16) & 31;
+            let size = imm.trailing_zeros();
+            if size > 3 || (size == 3) != (w & (1 << 30) != 0) {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let width = 8 << size;
+            let shift = (imm >> (size + 1)) * width;
+            let value = self.cpu.get_q(((w >> 5) & 31) as usize) >> shift;
+            self.cpu
+                .write(w & 31, (value & ((1u128 << width) - 1)) as u64);
+            return Ok(());
+        }
         // NEON ORR/MOV vector register (clang emits `mov v0.16b, v11.16b` to copy D regs)
         if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
             let rm = ((w >> 16) & 0x1F) as usize;
@@ -1326,6 +1575,28 @@ impl Machine {
             }
         };
 
+        // Fixed-point SCVTF/UCVTF. scale encodes 64 minus the fraction bits.
+        if w & 0x7fbe_0000 == 0x1e02_0000 {
+            let frac = 64 - ((w >> 10) & 63);
+            if sf == 0 && frac > 32 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let raw = self.cpu.read(rn as u32);
+            let val = match (sf, (w >> 16) & 1) {
+                (0, 0) => raw as i32 as f64,
+                (0, _) => raw as u32 as f64,
+                (_, 0) => raw as i64 as f64,
+                _ => raw as f64,
+            };
+            write_fp(
+                &mut self.cpu,
+                rd,
+                is_double,
+                val * 2f64.powi(-(frac as i32)),
+            );
+            self.cpu.fp_hi[rd] = 0;
+            return Ok(());
+        }
         // FP <-> integer conversion & FMOV GPR: bit21 = 1, bits 15..10 = 000000
         if ((w >> 21) & 1) == 1 && ((w >> 10) & 0x3F) == 0 {
             let rmode = (w >> 19) & 0x3;
@@ -1351,24 +1622,20 @@ impl Machine {
                     write_fp(&mut self.cpu, rd, is_double, val);
                     return Ok(());
                 }
-                (0b11, 0b000) => {
-                    // FCVTZS w/x, d/s
-                    let val = read_fp(&self.cpu, rn, is_double);
-                    let out = if sf == 1 {
-                        val as i64 as u64
-                    } else {
-                        val as i32 as u32 as u64
+                (_, 0 | 1) => {
+                    // FCVTN/P/M/Z (signed or unsigned), saturating on overflow.
+                    let v = read_fp(&self.cpu, rn, is_double);
+                    let rounded = match rmode {
+                        0 => v.round_ties_even(),
+                        1 => v.ceil(),
+                        2 => v.floor(),
+                        _ => v.trunc(),
                     };
-                    self.cpu.write(rd as u32, out);
-                    return Ok(());
-                }
-                (0b11, 0b001) => {
-                    // FCVTZU w/x, d/s
-                    let val = read_fp(&self.cpu, rn, is_double);
-                    let out = if sf == 1 {
-                        val as u64
-                    } else {
-                        val as u32 as u64
+                    let out = match (sf, opcode) {
+                        (0, 0) => rounded as i32 as u32 as u64,
+                        (0, _) => rounded as u32 as u64,
+                        (_, 0) => rounded as i64 as u64,
+                        _ => rounded as u64,
                     };
                     self.cpu.write(rd as u32, out);
                     return Ok(());
@@ -1703,6 +1970,27 @@ mod tests {
         let mut cpu = CpuState::new(base, 0x7FFF_F000);
         cpu.x[30] = EXIT_SENTINEL;
         Machine::new(cpu, mem, StubRegistry::with_builtins(), vec![])
+    }
+
+    #[test]
+    fn sort_calls_arm64_comparator() {
+        // ldr w0,[x0]; ldr w1,[x1]; sub w0,w0,w1; ret
+        let mut m = machine_with_code(&[0xb9400000, 0xb9400021, 0x4b010000, 0xd65f03c0], 0x1000);
+        for (i, v) in [5, 1, 3].into_iter().enumerate() {
+            m.memory.write_u32(0x2000 + i as u64 * 4, v).unwrap();
+        }
+        m.guest_sort(0x2000, 3, 4, 0x1000).unwrap();
+        assert_eq!(m.memory.read_u32(0x2000).unwrap(), 1);
+        assert_eq!(m.memory.read_u32(0x2008).unwrap(), 5);
+    }
+
+    #[test]
+    fn movi_byte_lanes() {
+        let mut m = machine_with_code(&[0x4f05_e545, 0x0f00_e405, 0xd65f03c0], 0x1000);
+        m.step().unwrap();
+        assert_eq!(m.cpu.fp_hi[5], u64::from_le_bytes([0xaa; 8]));
+        m.step().unwrap();
+        assert_eq!((m.cpu.fp[5], m.cpu.fp_hi[5]), (0, 0));
     }
 
     #[test]
