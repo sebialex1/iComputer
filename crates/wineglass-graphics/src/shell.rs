@@ -36,6 +36,7 @@ pub enum ShellMode {
     /// A real guest binary built a live UIKit view hierarchy via `objc_msgSend`
     /// and `UIApplicationMain`. Every tap invokes the guest ARM64 callback IMP!
     GuestScene {
+        hide_status: bool,
         scene: SceneNode,
         on_action: SceneActionCb,
         on_text: Option<SceneTextCb>,
@@ -46,6 +47,17 @@ pub enum ShellMode {
     /// Compatibility Target 001. This is NOT guest Swift code running —
     /// use `wineglass run fixtures/calc_guest.macho` for the real guest app!
     CalculatorPreview,
+}
+
+impl ShellMode {
+    fn dimensions(&self) -> (f32, f32) {
+        if let Self::GuestScene { scene, .. } = self {
+            if scene.frame().width > scene.frame().height {
+                return (PHONE_HEIGHT, PHONE_WIDTH);
+            }
+        }
+        (PHONE_WIDTH, PHONE_HEIGHT)
+    }
 }
 
 impl fmt::Debug for ShellMode {
@@ -210,7 +222,7 @@ impl ShellApp {
                             if rect.contains(*pos) {
                                 let lx = (*pos - rect.min).x / self.phone_scale.max(0.01);
                                 let ly = (*pos - rect.min).y / self.phone_scale.max(0.01);
-                                let msg = format!("touch ({lx:.0}, {ly:.0}) in 390x844 surface");
+                                let msg = format!("touch ({lx:.0}, {ly:.0}) in guest surface");
                                 eprintln!("[wineglass:touch] {msg}");
                                 self.debug.last_touch = Some(msg);
                             }
@@ -247,6 +259,16 @@ impl ShellApp {
                     if *pressed {
                         self.debug.last_key = Some(format!("{key:?}"));
                         eprintln!("[wineglass:input] key {key:?} routed to app shell");
+                        if *key == egui::Key::F3 {
+                            if let ShellMode::GuestScene {
+                                scene, on_action, ..
+                            } = &mut self.config.mode
+                            {
+                                if let Some(next) = on_action.lock().unwrap()("shell:rotate") {
+                                    *scene = next;
+                                }
+                            }
+                        }
                         if *key == egui::Key::F2 {
                             self.show_debug = !self.show_debug;
                         }
@@ -297,12 +319,13 @@ impl ShellApp {
             .frame(egui::Frame::none().fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
-                let scale = (avail.width() / PHONE_WIDTH)
-                    .min(avail.height() / PHONE_HEIGHT)
+                let (width, height) = self.config.mode.dimensions();
+                let scale = (avail.width() / width)
+                    .min(avail.height() / height)
                     .max(0.1);
                 self.phone_scale = scale;
-                let pw = PHONE_WIDTH * scale;
-                let ph = PHONE_HEIGHT * scale;
+                let pw = width * scale;
+                let ph = height * scale;
                 let min = egui::pos2(
                     avail.min.x + (avail.width() - pw) * 0.5,
                     avail.min.y + (avail.height() - ph) * 0.5,
@@ -842,7 +865,15 @@ impl ShellApp {
     ) -> Option<SceneNode> {
         let mut clicked_action: Option<String> = None;
         self.render_scene_node(ui, origin_rect.min, scale, root, &mut clicked_action);
-        self.draw_status_bar(ui.painter(), origin_rect, scale);
+        if !matches!(
+            self.config.mode,
+            ShellMode::GuestScene {
+                hide_status: true,
+                ..
+            }
+        ) {
+            self.draw_status_bar(ui.painter(), origin_rect, scale);
+        }
         if let Some(action_id) = clicked_action {
             self.taps += 1;
             self.debug.last_stub = Some(format!("action {action_id}"));
@@ -1295,13 +1326,14 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
 
     let event_loop = EventLoop::new().map_err(|e| ShellError::Window(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let mut dimensions = config.mode.dimensions();
     let window = WindowBuilder::new()
         .with_title(format!("iComputer — {}", config.title))
         .with_inner_size(winit::dpi::LogicalSize::new(
-            PHONE_WIDTH as f64,
-            PHONE_HEIGHT as f64,
+            dimensions.0 as f64,
+            dimensions.1 as f64,
         ))
-        .with_min_inner_size(winit::dpi::LogicalSize::new(260.0, 560.0))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(260.0, 260.0))
         .build(&event_loop)
         .map_err(|e| ShellError::Window(e.to_string()))?;
     // Leak the window so the wgpu surface can be 'static for the event loop.
@@ -1442,6 +1474,10 @@ pub fn run_shell(config: ShellConfig) -> Result<(), ShellError> {
                             .unwrap_or_default();
                         app.egui_ctx.begin_frame(raw_input);
                         app.ui(&app.egui_ctx.clone());
+                        if dimensions!=app.config.mode.dimensions(){
+                            dimensions=app.config.mode.dimensions();
+                            let _=window.request_inner_size(winit::dpi::LogicalSize::new(dimensions.0,dimensions.1));
+                        }
                         let full_output = app.egui_ctx.end_frame();
                         let clipped = app
                             .egui_ctx

@@ -72,6 +72,7 @@ fn main() {
             title: "calc_guest.macho".into(),
             subtitle: "live UIKit guest".into(),
             mode: ShellMode::GuestScene {
+                hide_status: false,
                 scene,
                 on_action: noop,
                 on_text: None,

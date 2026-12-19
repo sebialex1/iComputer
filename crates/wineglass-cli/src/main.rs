@@ -224,6 +224,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
 
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
     let bundled = container.is_some();
+    let hidden = container.as_ref().is_some_and(|c| c.hidden);
+    let landscape =
+        container.as_ref().is_some_and(|c| c.landscape) || args.iter().any(|a| a == "--landscape");
+    eprintln!("[screen] landscape={landscape} status_bar_hidden={hidden}");
+    fw_state.lock().unwrap().landscape = landscape;
     fw_state.lock().unwrap().container = container;
     fw_state.lock().unwrap().network_policy.allow_local_network = allow_local_network;
     let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
@@ -322,7 +327,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     while let Ok(ev) = cmd_rx.recv() {
                         match ev {
                             GuestUiEvent::Action(action_id) => {
-                                if let Some(act) = actions.get(&action_id).copied() {
+                                if action_id == "shell:rotate" {
+                                    let mut g = fw_worker.lock().unwrap();
+                                    g.landscape = !g.landscape;
+                                    g.prepare_scene_layout();
+                                } else if let Some(act) = actions.get(&action_id).copied() {
                                     eprintln!(
                                         "[wineglass:uikit] invoking guest ARM64 IMP 0x{:x} for {action_id}",
                                         act.imp
@@ -417,6 +426,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     title,
                     subtitle: "live UIKit guest".to_string(),
                     mode: wineglass_graphics::ShellMode::GuestScene {
+                        hide_status: hidden,
                         scene: initial_scene,
                         on_action,
                         on_text: Some(on_text),

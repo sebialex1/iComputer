@@ -106,7 +106,7 @@ fn image(bytes: &[u8], kind: u32) -> Result<wineglass_macho::MachO> {
     Ok(m)
 }
 
-fn info(bytes: &[u8]) -> Result<(String, String)> {
+fn info(bytes: &[u8]) -> Result<(String, String, bool, bool)> {
     let plist = plist::Value::from_reader(Cursor::new(bytes))?;
     let d = plist
         .as_dictionary()
@@ -133,7 +133,21 @@ fn info(bytes: &[u8]) -> Result<(String, String)> {
             "Info.plist does not support iPhoneOS"
         );
     }
-    Ok((id, exe))
+    let first = d
+        .get("UIInterfaceOrientation")
+        .and_then(|v| v.as_string())
+        .or_else(|| {
+            d.get("UISupportedInterfaceOrientations")?
+                .as_array()?
+                .first()?
+                .as_string()
+        });
+    let landscape = first.is_some_and(|s| s.starts_with("UIInterfaceOrientationLandscape"));
+    let hidden = d
+        .get("UIStatusBarHidden")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+    Ok((id, exe, landscape, hidden))
 }
 
 pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
@@ -148,7 +162,8 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
         "app" => directory(path)?,
         _ => return Ok((fs::read(path)?, None)),
     };
-    let (id, exe) = info(files.get("Info.plist").context("missing Info.plist")?)?;
+    let (id, exe, landscape, hidden) =
+        info(files.get("Info.plist").context("missing Info.plist")?)?;
     let bytes = files
         .remove(&exe)
         .with_context(|| format!("missing executable {exe}"))?;
@@ -209,7 +224,16 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
         files.len(),
         root.display()
     );
-    Ok((bytes, Some(AppContainer { id, root, files })))
+    Ok((
+        bytes,
+        Some(AppContainer {
+            id,
+            root,
+            files,
+            landscape,
+            hidden,
+        }),
+    ))
 }
 
 #[cfg(test)]

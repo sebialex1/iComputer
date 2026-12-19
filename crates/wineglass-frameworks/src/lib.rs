@@ -145,6 +145,8 @@ pub struct ButtonAction {
 
 #[derive(Debug, Clone)]
 pub struct AppContainer {
+    pub landscape: bool,
+    pub hidden: bool,
     pub id: String,
     pub root: std::path::PathBuf,
     pub files: std::collections::BTreeMap<String, Vec<u8>>,
@@ -177,6 +179,7 @@ impl AppContainer {
 
 #[derive(Debug, Default, Clone)]
 pub struct FrameworkState {
+    pub landscape: bool,
     pub container: Option<AppContainer>,
     pub objc: ObjcRuntime,
     pub log: Vec<String>,
@@ -304,7 +307,24 @@ impl FrameworkState {
 
     /// Compile the live UIKit view hierarchy into a retained `SceneNode` tree
     /// plus a map of button action IDs to real guest ARM64 callbacks.
+    pub fn screen(&self) -> (f32, f32) {
+        if self.landscape {
+            (844., 390.)
+        } else {
+            (390., 844.)
+        }
+    }
     pub fn prepare_scene_layout(&mut self) {
+        let (width, height) = self.screen();
+        let root = self
+            .root_view_controller
+            .and_then(|id| self.vc_views.get(&id).copied());
+        for id in [self.key_window, root].into_iter().flatten() {
+            if let Some(view) = self.views.get_mut(&id) {
+                view.frame.width = width;
+                view.frame.height = height;
+            }
+        }
         self.solve_layout();
     }
 
@@ -318,7 +338,7 @@ impl FrameworkState {
     /// Apply active `NSLayoutConstraint` entries (constant and anchor-relative)
     /// and distribute `UIStackView` arranged subviews so real frames are computed.
     pub fn solve_layout(&mut self) {
-        const SAFE_TOP: f32 = 47.0;
+        let safe_top = if self.landscape { 0. } else { 47. };
         const SAFE_BOTTOM: f32 = 34.0;
 
         let mut active: Vec<LayoutConstraintInfo> = self
@@ -353,7 +373,7 @@ impl FrameworkState {
                         let Some(sv) = self.views.get(&sec.owner_id).map(|v| v.frame) else {
                             continue;
                         };
-                        let inset_top = if sec.is_safe_area { SAFE_TOP } else { 0.0 };
+                        let inset_top = if sec.is_safe_area { safe_top } else { 0.0 };
                         let inset_bot = if sec.is_safe_area { SAFE_BOTTOM } else { 0.0 };
                         let base = match sec.attr {
                             LayoutAnchorAttr::Leading => sv.x,
@@ -1348,11 +1368,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "bounds" => {
                         let cls = g.objc.object_class(receiver).unwrap_or("").to_string();
                         let (w, h) = if cls == "UIScreen" {
-                            (390.0_f32, 844.0_f32)
+                            g.screen()
                         } else if let Some(v) = g.views.get(&receiver) {
                             (v.frame.width, v.frame.height)
                         } else {
-                            (390.0, 844.0)
+                            g.screen()
                         };
                         StubOutcome::ReturnRect([
                             0.0_f64.to_bits(),
@@ -1847,6 +1867,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         if let Some(&vid) = g.vc_views.get(&receiver) {
                             return StubOutcome::Return(vid);
                         }
+                        StubOutcome::Return(0)
+                    }
+                    "setView:" if g.views.contains_key(&a.args[2])=>{
+                        g.vc_views.insert(receiver,a.args[2]);
                         StubOutcome::Return(0)
                     }
                     "setRootViewController:" => {
