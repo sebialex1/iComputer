@@ -39,7 +39,7 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./Wineglass-Linux-x86_64.AppImage --verify-bundle
 
 The AppImage bundles the matching runtime and its relocatable libraries. The host still needs a compatible desktop and graphics driver, including Vulkan for the guest runtime. The smoke check runs only the bundled runtime's help command; no game, graphics window, or account is involved. If FUSE isn't available, current AppImage runtimes can use `APPIMAGE_EXTRACT_AND_RUN=1`.
 
-Use **Paste IPA path** for local IPAs on Linux. On-disk game logs are available on both platforms. The separate Windows game console and native file-picker UI are currently Windows-only.
+Use **Paste IPA path** for local IPAs on Linux. On-disk game logs are available on both platforms. The game log opens as a Windows console or a separate Linux viewer; closing the Linux viewer leaves the game running. The native file-picker UI is currently Windows-only.
 
 The launcher keeps its preferences in the platform's per-user Wineglass Launcher configuration directory. The runtime keeps its game data and game logs in the separate platform's per-user Wineglass data directory, with logs under `logs`. Those paths do not depend on the executable's location or release version.
 

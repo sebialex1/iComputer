@@ -50,6 +50,7 @@ The self-built fixtures do not require Apple SDK files. On Windows, the build ou
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | Loader, interpreter, frameworks, and rendering |
 | [Performance](docs/PERFORMANCE.md) | How to measure frame, input, and loading delays |
+| [Wineglass diagnostics MCP](tools/wineglass-mcp/README.md) | Connect a local AI client for crash summaries, troubleshooting and optional offline checks |
 | [Roadmap](docs/ROADMAP.md) | Tested milestones and remaining work |
 | [Reuse and licensing notes](docs/REUSE.md) | Clean-room workflow and third-party reference audits |
 | [StandardCalculator import audit](docs/targets/standardcalculator-imports.md) | Historical Debug build findings and the Release regression |

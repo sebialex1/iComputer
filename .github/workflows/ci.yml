@@ -35,7 +35,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
-            libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers pkg-config
+            libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers pkg-config libxkbcommon-x11-0 python3-xlib xauth xvfb
 
       - name: Cache compiled Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -61,6 +61,37 @@ jobs:
         run: |
           cargo test --locked --workspace
           cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
+
+      - name: Test the MCP server and its offline runtime fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/wineglass-mcp-venv"
+          mcp_python="$RUNNER_TEMP/wineglass-mcp-venv/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            mcp_python="$RUNNER_TEMP/wineglass-mcp-venv/Scripts/python.exe"
+          fi
+          "$mcp_python" -m pip --disable-pip-version-check install -r tools/wineglass-mcp/requirements.txt
+          WINEGLASS_TEST_RUNTIME=$("$mcp_python" -c 'from pathlib import Path; import os; print((Path("target/debug") / ("wineglass.exe" if os.name == "nt" else "wineglass")).resolve(strict=True))')
+          export WINEGLASS_TEST_RUNTIME
+          "$mcp_python" -B -m unittest discover -s tools/wineglass-mcp -v
+
+      - name: Check Linux launcher icon renders and live log window
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path crates/wineglass-launcher/Cargo.toml
+          launcher="$GITHUB_WORKSPACE/crates/wineglass-launcher/target/debug/wineglass-launcher"
+          capture="$RUNNER_TEMP/wineglass-launcher-capture"
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          "$launcher" --capture "$capture"
+          for image in library info folders appearance; do
+            test -s "$capture/$image.png"
+          done
+          xvfb-run -a -s '-screen 0 1280x720x24' /usr/bin/python3 \
+            crates/wineglass-launcher/tests/linux_log_window_smoke.py "$launcher"
 
       - name: Test AppImage staging without FUSE or packaging downloads
         if: runner.os == 'Linux'
