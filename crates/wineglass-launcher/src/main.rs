@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod console_close;
 mod distribution;
+mod icons;
 mod log_console;
 mod native;
 mod settings;

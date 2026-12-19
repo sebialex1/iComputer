@@ -1,4 +1,5 @@
-use crate::ui::{bare, display_path, elide, row, toggle, Launcher, Page, ACCENTS, PAGES};
+use crate::icons::Icon;
+use crate::ui::{display_path, elide, row, toggle, Launcher, Page, ACCENTS, PAGES};
 use egui::*;
 use wineglass_launcher::{NetworkMode, PickKind, Theme};
 
@@ -19,13 +20,7 @@ pub fn settings(app: &mut Launcher, ui: &mut Ui) {
                         if app.page == page || res.hovered() {
                             ui.painter().rect_filled(r, 4., p.hover);
                         }
-                        ui.painter().text(
-                            pos2(r.left() + 6., r.center().y),
-                            Align2::LEFT_CENTER,
-                            icon,
-                            FontId::proportional(12.),
-                            p.muted,
-                        );
+                        icon.at(ui, pos2(r.left() + 11., r.center().y), 13., p.muted);
                         ui.painter().text(
                             pos2(r.left() + 24., r.center().y),
                             Align2::LEFT_CENTER,
@@ -146,7 +141,8 @@ fn folders(app: &mut Launcher, ui: &mut Ui) {
     for (i, f) in app.prefs.folders.iter().enumerate() {
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("▰").size(17.).color(p.muted));
+            let (r, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
+            Icon::Folder.at(ui, r.center(), 16., p.muted);
             ui.vertical(|ui| {
                 ui.label(RichText::new(&f.name).size(11.));
                 ui.label(
@@ -157,7 +153,7 @@ fn folders(app: &mut Launcher, ui: &mut Ui) {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(bare("×"))
+                    .add(Icon::Close.button("Stop indexing this folder"))
                     .on_hover_text("Stop indexing this folder")
                     .clicked()
                 {

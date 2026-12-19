@@ -1,3 +1,4 @@
+use crate::icons::Icon;
 use egui::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,15 +24,15 @@ pub enum Page {
     Developer,
     About,
 }
-pub const PAGES: [(Page, &str, &str); 8] = [
-    (Page::Appearance, "◉", "Appearance"),
-    (Page::Display, "▣", "Display"),
-    (Page::Input, "⌨", "Input"),
-    (Page::Performance, "ϟ", "Performance"),
-    (Page::Folders, "▰", "Folders"),
-    (Page::Networking, "◈", "Networking"),
-    (Page::Developer, "⚒", "Developer"),
-    (Page::About, "ⓘ", "About"),
+pub(crate) const PAGES: [(Page, Icon, &str); 8] = [
+    (Page::Appearance, Icon::Appearance, "Appearance"),
+    (Page::Display, Icon::Display, "Display"),
+    (Page::Input, Icon::Input, "Input"),
+    (Page::Performance, Icon::Performance, "Performance"),
+    (Page::Folders, Icon::Folder, "Folders"),
+    (Page::Networking, Icon::Networking, "Networking"),
+    (Page::Developer, Icon::Developer, "Developer"),
+    (Page::About, Icon::Info, "About"),
 ];
 pub const ACCENTS: [Color32; 7] = [
     Color32::from_rgb(59, 190, 219),
@@ -453,14 +454,14 @@ impl Launcher {
                 .show(ctx, |ui| {
                     Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(105.);
-                        for (title, c) in [
-                            ("↗  Open", p.text),
-                            ("▰  Open file location", p.text),
-                            ("ⓘ  Info", p.text),
-                            ("     Clear data", p.muted),
-                            ("     Hide app", p.red),
+                        for (icon, title, color, enabled) in [
+                            (Icon::Open, "Open", p.text, true),
+                            (Icon::Folder, "Open file location", p.text, true),
+                            (Icon::Info, "Info", p.text, true),
+                            (Icon::Trash, "Clear data", p.muted, false),
+                            (Icon::Hide, "Hide app", p.red, true),
                         ] {
-                            ui.label(RichText::new(title).size(10.).color(c));
+                            icon.menu(ui, title, color, enabled);
                         }
                     });
                 });
@@ -492,21 +493,21 @@ impl Launcher {
         let control =
             |x: f32| Rect::from_min_size(pos2(r.right() - x, r.top() + 8.), vec2(23., 23.));
         a.close = ui
-            .put(control(34.), bare("×"))
+            .put(control(34.), Icon::Close.button("Close"))
             .on_hover_text("Close")
             .clicked();
         a.toggle_max = ui
-            .put(control(60.), bare("□"))
+            .put(control(60.), Icon::Maximize.button("Maximize"))
             .on_hover_text("Maximize or restore")
             .clicked();
         a.minimize = ui
-            .put(control(86.), bare("−"))
+            .put(control(86.), Icon::Minimize.button("Minimize"))
             .on_hover_text("Minimize")
             .clicked();
         let library = self.page == Page::Library;
         let (left, right) = if library {
             if ui
-                .put(control(122.), bare("⚙"))
+                .put(control(122.), Icon::Settings.button("Settings"))
                 .on_hover_text("Settings")
                 .clicked()
             {
@@ -520,9 +521,20 @@ impl Launcher {
             ui.put(
                 search,
                 TextEdit::singleline(&mut self.search)
-                    .hint_text("⌕  Search apps…")
+                    .hint_text("Search apps...")
                     .font(FontId::proportional(11.))
-                    .margin(Margin::symmetric(8., 4.)),
+                    .margin(Margin {
+                        left: 23.,
+                        right: 8.,
+                        top: 4.,
+                        bottom: 4.,
+                    }),
+            );
+            Icon::Search.at(
+                ui,
+                pos2(search.left() + 12., search.center().y),
+                11.,
+                p.muted,
             );
             glass(ui, pos2(r.left() + 17., r.top() + 11.), p.text);
             (r.left() + 36., search.left())
@@ -530,7 +542,7 @@ impl Launcher {
             if ui
                 .put(
                     Rect::from_min_size(pos2(r.left() + 8., r.top() + 8.), vec2(23., 23.)),
-                    bare("←"),
+                    Icon::Back.button("Back to library"),
                 )
                 .on_hover_text("Back to library")
                 .clicked()
@@ -630,25 +642,26 @@ impl Launcher {
                                     }
                                     res.context_menu(|ui| {
                                         ui.set_min_width(116.);
-                                        if ui.button("↗  Open").clicked() {
+                                        if Icon::Open.menu(ui, "Open", p.text, true).clicked() {
                                             call = Some(app.path.clone());
                                             ui.close_menu();
                                         }
-                                        if ui.button("▰  Open file location").clicked() {
+                                        if Icon::Folder
+                                            .menu(ui, "Open file location", p.text, true)
+                                            .clicked()
+                                        {
                                             folder = app.path.parent().map(Path::to_owned);
                                             ui.close_menu();
                                         }
-                                        if ui.button("ⓘ  Info").clicked() {
+                                        if Icon::Info.menu(ui, "Info", p.text, true).clicked() {
                                             info = Some(app.path.clone());
                                             ui.close_menu();
                                         }
                                         ui.separator();
-                                        ui.add_enabled(false, Button::new("     Clear data"))
+                                        Icon::Trash
+                                            .menu(ui, "Clear data", p.muted, false)
                                             .on_disabled_hover_text("Not supported in this build");
-                                        if ui
-                                            .button(RichText::new("     Hide app").color(p.red))
-                                            .clicked()
-                                        {
+                                        if Icon::Hide.menu(ui, "Hide app", p.red, true).clicked() {
                                             hide = Some(app.path.clone());
                                             ui.close_menu();
                                         }
@@ -839,7 +852,7 @@ impl Launcher {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                if ui.add(bare("×")).clicked() {
+                                if ui.add(Icon::Close.button("Close information")).clicked() {
                                     close = true;
                                 }
                             });
@@ -943,9 +956,6 @@ fn collect_index(prefs: &Preferences, cache: &BTreeMap<PathBuf, Arc<AppInfo>>) -
         }
     }
     (apps, warning)
-}
-pub fn bare(s: &str) -> Button<'_> {
-    Button::new(RichText::new(s).size(13.)).frame(false)
 }
 pub fn row(ui: &mut Ui, p: Colors, label: &str, content: impl FnOnce(&mut Ui)) {
     row_h(ui, p, label, 32., content);
