@@ -152,8 +152,45 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
             }),
         );
     }
+    for op in ["4findEcm", "5rfindEcm", "7compareEPKc", "7compareEmmPKc"] {
+        let name = format!("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE{op}");
+        reg.register(
+            &name,
+            stub_handler(move |a, mem, _| {
+                let [obj, x, y, z, ..] = a.args;
+                let data = read(mem, obj).unwrap_or_default();
+                if op.contains("compare") {
+                    let (slice, ptr) = if op == "7compareEPKc" {
+                        (&data[..], x)
+                    } else {
+                        (data.get(x as usize..).unwrap_or_default(), z)
+                    };
+                    let slice = if op == "7compareEPKc" {
+                        slice
+                    } else {
+                        &slice[..slice.len().min(y as usize)]
+                    };
+                    let other = mem.read_cstring(ptr, 1 << 20).unwrap_or_default();
+                    return StubOutcome::Return(slice.cmp(other.as_bytes()) as i32 as u32 as u64);
+                }
+                let pos = if op == "4findEcm" {
+                    data.iter()
+                        .enumerate()
+                        .skip(y as usize)
+                        .find(|(_, b)| **b == x as u8)
+                        .map(|(i, _)| i)
+                } else {
+                    data[..data.len().min(y.saturating_add(1) as usize)]
+                        .iter()
+                        .rposition(|b| *b == x as u8)
+                };
+                StubOutcome::Return(pos.map_or(u64::MAX, |i| i as u64))
+            }),
+        );
+    }
     for op in [
         "aSERKS5_",
+        "C2ERKS5_mmRKS4_",
         "D1Ev",
         "6assignEPKc",
         "6assignEPKcm",
@@ -199,6 +236,11 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                         };
                         data.splice(pos..end, addition);
                         Some(data)
+                    }),
+                    "C2ERKS5_mmRKS4_" => read(mem, src).and_then(|v| {
+                        let suffix = v.get(n as usize..)?;
+                        mem.write_bytes(dst, &[0; 24]).ok()?;
+                        Some(suffix[..suffix.len().min(a.args[3] as usize)].to_vec())
                     }),
                     "D1Ev" => Some(Vec::new()),
                     "aSERKS5_" => read(mem, src),

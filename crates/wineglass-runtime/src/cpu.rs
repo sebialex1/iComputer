@@ -1382,6 +1382,16 @@ impl Machine {
             };
             return Ok(());
         }
+        if w & 0xffbf_fc00 == 0x7e21_d800 {
+            let x = self.cpu.fp[((w >> 5) & 31) as usize];
+            let out = if w & (1 << 22) == 0 {
+                (x as u32 as f32).to_bits() as u64
+            } else {
+                (x as f64).to_bits()
+            };
+            self.cpu.set_q((w & 31) as usize, out as u128);
+            return Ok(());
+        }
         // FABD scalar.
         if w & 0xffa0_fc00 == 0x7ea0_d400 {
             let a = self.cpu.fp[((w >> 5) & 31) as usize];
