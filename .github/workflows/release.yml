@@ -3,14 +3,22 @@ name: Wineglass release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version for the draft, for example v0.1.0'
+        required: true
+        default: 'v0.1.0'
+        type: string
 
 # Maintainers must configure a tag ruleset that restricts creation, updates and
-# deletion of v* tags. Unprotected tags are not a release authorization.
+# deletion of v* tags. Unprotected tags do not trigger automatic publishing.
+# Manual runs from the default branch create drafts only.
 permissions:
   contents: read
 
 concurrency:
-  group: wineglass-release-${{ github.ref }}
+  group: wineglass-release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -18,8 +26,11 @@ env:
 
 jobs:
   validate:
-    name: Validate protected version tag
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && !github.event.deleted && !github.event.repository.fork
+    name: Validate release source and version
+    if: >-
+      ${{ !github.event.repository.fork &&
+      ((github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && !github.event.deleted) ||
+       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -32,26 +43,41 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require a stable tag on default-branch history
+      - name: Require a stable version and default-branch history
         id: tag
         shell: bash
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_PROTECTED" = true
           version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          [[ "$GITHUB_REF_NAME" =~ $version_re && ${#GITHUB_REF_NAME} -le 40 ]] || {
+          event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test "$GITHUB_REF_PROTECTED" = true
+              version="$GITHUB_REF_NAME"
+              test "$GITHUB_REF" = "refs/tags/$version"
+              commit=$(git rev-parse --verify "refs/tags/${version}^{commit}")
+              test "$commit" = "$event_commit"
+              ;;
+            workflow_dispatch)
+              test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+              version="$REQUESTED_VERSION"
+              commit="$event_commit"
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
+          [[ "$version" =~ $version_re && ${#version} -le 40 ]] || {
             echo "Expected a stable version tag of the form vMAJOR.MINOR.PATCH" >&2
             exit 1
           }
-          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
-          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
-          commit=$(git rev-parse --verify "refs/tags/${GITHUB_REF_NAME}^{commit}")
-          event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
-          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" = "$event_commit" ]]
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"
-          printf 'commit=%s\ntag=%s\n' "$commit" "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\ntag=%s\n' "$commit" "$version" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Test and build Windows single executable
@@ -179,9 +205,11 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish both verified Wineglass distributions
+    name: Attach both verified Wineglass distributions
     needs: [validate, windows, linux]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -212,7 +240,8 @@ jobs:
           [[ -f "$win" && -s "$win" && ! -L "$win" && -f "$linux" && -s "$linux" && ! -L "$linux" ]]
           printf '%s  %s\n%s  %s\n' "$WINDOWS_SHA" "$win" "$LINUX_SHA" "$linux" | sha256sum -c -
 
-      - name: Create GitHub Release without creating or changing the tag
+      - name: Publish the protected-tag release
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -235,4 +264,40 @@ jobs:
           cd "$RUNNER_TEMP/release-assets"
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Wineglass $RELEASE_TAG" --generate-notes "$RELEASE_TAG" \
+            windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage
+
+      - name: Create a draft release for review
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          [[ "$EXPECTED_COMMIT" = "$GITHUB_SHA" && "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $version_re && ${#RELEASE_TAG} -le 40 ]]
+
+          # Never move an existing tag or overwrite anyone's release.
+          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$RELEASE_TAG\") | .ref")
+          existing_release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
+          if [[ -n "$existing_tag" || -n "$existing_release" ]]; then
+            echo "A tag or release already exists for $RELEASE_TAG; choose another version." >&2
+            exit 1
+          fi
+
+          cd "$RUNNER_TEMP/release-assets"
+          notes="$RUNNER_TEMP/wineglass-release-notes.md"
+          cat > "$notes" <<'NOTES'
+          Windows x86-64 executable and Linux x86-64 AppImage. Both packages contain the launcher and Wineglass translation layer, not any games. Supply your own compatible iOS apps.
+
+          Compatibility is still limited. Geometry Dash Featured is a known issue.
+          NOTES
+          gh release create --repo "$GITHUB_REPOSITORY" --draft --target "$EXPECTED_COMMIT" \
+            --title "Wineglass $RELEASE_TAG" --notes-file "$notes" "$RELEASE_TAG" \
             windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage

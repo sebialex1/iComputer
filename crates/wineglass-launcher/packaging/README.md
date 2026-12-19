@@ -2,6 +2,12 @@
 
 The packages contain the launcher and the matching Wineglass runtime only. Supply your own local, compatible IPA in the launcher. No games, user files, or logs are included.
 
+## Build a draft on GitHub
+
+In **Actions → Wineglass release**, select **Run workflow** on the default branch and enter an unused version such as **v0.1.0**. GitHub builds and verifies the Windows executable and Linux AppImage, then attaches both to a draft release. Review its files and notes in **Releases** before publishing. The manual workflow does not create or move a tag.
+
+Pushing a protected version tag remains the separate automatic publishing path.
+
 ## Windows x86-64
 
 From the repository root:
