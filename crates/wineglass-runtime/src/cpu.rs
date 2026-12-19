@@ -65,6 +65,8 @@ pub struct CpuState {
     /// Scalar FP/SIMD registers d0..d31 (raw IEEE-754 bits; single-precision
     /// ops store the 32-bit value in the low half with upper bits zeroed).
     pub fp: [u64; 32],
+    /// Upper 64 bits of q0..q31 (128-bit registers are fp[lo] | fp_hi[hi]).
+    pub fp_hi: [u64; 32],
     pub sp: u64,
     pub pc: u64,
     pub n: bool,
@@ -104,6 +106,13 @@ impl CpuState {
         } else {
             self.x[n as usize] = v;
         }
+    }
+    fn get_q(&self, idx: usize) -> u128 {
+        ((self.fp_hi[idx] as u128) << 64) | (self.fp[idx] as u128)
+    }
+    fn set_q(&mut self, idx: usize, v: u128) {
+        self.fp[idx] = v as u64;
+        self.fp_hi[idx] = (v >> 64) as u64;
     }
     fn set_flags_sub(&mut self, a: u64, b: u64, r: u64, width: u32) {
         let mask: u64 = if width == 64 { u64::MAX } else { 0xFFFF_FFFF };
@@ -259,6 +268,7 @@ impl Machine {
                 call_site,
                 pc,
                 self.cpu.sp,
+                self.cpu.x,
                 &mut self.memory,
             ) {
                 Some(StubOutcome::Return(v)) => {
@@ -266,9 +276,28 @@ impl Machine {
                     self.cpu.pc = call_site;
                     return Ok(None);
                 }
+                Some(StubOutcome::Return2(v0, v1)) => {
+                    self.cpu.x[0] = v0;
+                    self.cpu.x[1] = v1;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                Some(StubOutcome::ReturnRect(bits)) => {
+                    for i in 0..4 {
+                        self.cpu.fp[i] = bits[i];
+                        self.cpu.fp_hi[i] = 0;
+                    }
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
                 Some(StubOutcome::ReturnFloat(bits)) => {
                     self.cpu.fp[0] = bits;
                     self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                Some(StubOutcome::CallGuestWithArgs(addr, args)) => {
+                    self.cpu.x[0..8].copy_from_slice(&args);
+                    self.cpu.pc = addr;
                     return Ok(None);
                 }
                 Some(StubOutcome::CallGuest(addr)) => {
@@ -748,6 +777,48 @@ impl Machine {
                 .write(rd, if sf == 1 { r } else { (r as u32) as u64 });
             return Ok(());
         }
+        // ADC / SBC (add/subtract with carry, incl. ADCS/SBCS/NGC aliases):
+        // bits 28..21 = 11010000, shift bits 23..22 = 00
+        if ((w >> 21) & 0xFF) == 0xD0 && ((w >> 22) & 0x3) == 0 {
+            let sf = (w >> 31) & 1;
+            let sub = ((w >> 30) & 1) == 1;
+            let setflags = ((w >> 29) & 1) == 1;
+            let rm = (w >> 16) & 0x1F;
+            let rn = (w >> 5) & 0x1F;
+            let rd = w & 0x1F;
+            let a = self.cpu.read(rn);
+            let b = self.cpu.read(rm);
+            let carry = self.cpu.c as u64;
+            let width = if sf == 1 { 64 } else { 32 };
+            let mask: u64 = if width == 64 { u64::MAX } else { 0xFFFF_FFFF };
+            let r_full: u128 = if sub {
+                (a as u128)
+                    .wrapping_sub(b as u128)
+                    .wrapping_sub((1 - carry) as u128)
+            } else {
+                (a as u128) + (b as u128) + (carry as u128)
+            };
+            let r = (r_full as u64) & mask;
+            if setflags {
+                self.cpu.c = if sub {
+                    (a as u128) >= (b as u128) + ((1 - carry) as u128)
+                } else {
+                    r_full > (mask as u128)
+                };
+                self.cpu.z = r == 0;
+                self.cpu.n = (r >> (width - 1)) & 1 == 1;
+                let sa = (a >> (width - 1)) & 1;
+                let sb = (b >> (width - 1)) & 1;
+                let sr = (r >> (width - 1)) & 1;
+                self.cpu.v = if sub {
+                    sa != sb && sr != sa
+                } else {
+                    sa == sb && sr != sa
+                };
+            }
+            self.cpu.write(rd, r);
+            return Ok(());
+        }
         // Conditional select: CSEL/CSINC/CSINV/CSNEG
         if (w & 0x7FE0_0000) == 0x1A80_0000 {
             let sf = (w >> 31) & 1;
@@ -873,6 +944,32 @@ impl Machine {
             self.load_or_store(addr, width_bytes, opc, rt)?;
             return Ok(());
         }
+        // LDAR / STLR single register (load-acquire / store-release):
+        // size 0010001 L Rs=11111 o3=111111 Rn Rt
+        if ((w >> 23) & 0x7F) == 0b001_0001
+            && ((w >> 16) & 0x1F) == 0x1F
+            && ((w >> 10) & 0x3F) == 0x3F
+        {
+            let size_bits = (w >> 30) & 0x3;
+            let load = ((w >> 22) & 1) == 1;
+            let rn = (w >> 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = self.cpu.read_sp(rn);
+            let width = 1usize << size_bits;
+            if load {
+                let bytes = self.memory.read_bytes(addr, width)?;
+                let mut v: u64 = 0;
+                for (i, b) in bytes.iter().enumerate() {
+                    v |= (*b as u64) << (8 * i);
+                }
+                self.cpu.write(rt, v);
+            } else {
+                let v = self.cpu.read(rt);
+                let bytes: Vec<u8> = (0..width).map(|i| (v >> (8 * i)) as u8).collect();
+                self.memory.write_bytes(addr, &bytes)?;
+            }
+            return Ok(());
+        }
         // STP / LDP (pair): bits 29..25 = 10100
         if ((w >> 25) & 0x1F) == 0b10100 {
             let opc = (w >> 30) & 0x3; // 00 = 32-bit, 10 = 64-bit
@@ -939,11 +1036,17 @@ impl Machine {
             let imm19 = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
             let rt = (w & 0x1F) as usize;
             let addr = pc.wrapping_add(imm19 as u64);
-            self.cpu.fp[rt] = match opc {
-                0b00 => self.memory.read_u32(addr)? as u64,
-                0b01 => self.memory.read_u64(addr)?,
+            match opc {
+                0b00 => self.cpu.fp[rt] = self.memory.read_u32(addr)? as u64,
+                0b01 => self.cpu.fp[rt] = self.memory.read_u64(addr)?,
+                0b10 => {
+                    let b = self.memory.read_bytes(addr, 16)?;
+                    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                    self.cpu.set_q(rt, ((hi as u128) << 64) | (lo as u128));
+                }
                 _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
-            };
+            }
             return Ok(());
         }
         // LDR/STR FP/SIMD unsigned immediate (B/H/S/D): bits 29..24 = 111101
@@ -961,6 +1064,18 @@ impl Machine {
             let shift = if width_bytes == 16 { 4 } else { size_bits };
             let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << shift);
             let load = (opc & 1) == 1;
+            if width_bytes == 16 {
+                if load {
+                    let b = self.memory.read_bytes(addr, 16)?;
+                    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                    self.cpu.set_q(rt, ((hi as u128) << 64) | (lo as u128));
+                } else {
+                    let v = self.cpu.get_q(rt);
+                    self.memory.write_bytes(addr, &v.to_le_bytes())?;
+                }
+                return Ok(());
+            }
             let read_len = width_bytes.min(8);
             if load {
                 let bytes = self.memory.read_bytes(addr, read_len)?;
@@ -1004,6 +1119,25 @@ impl Machine {
                 }
             };
             let load = (opc & 1) == 1;
+            if width_bytes == 16 {
+                if load {
+                    let b = self.memory.read_bytes(addr, 16)?;
+                    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                    self.cpu.set_q(rt, ((hi as u128) << 64) | (lo as u128));
+                } else {
+                    let v = self.cpu.get_q(rt);
+                    self.memory.write_bytes(addr, &v.to_le_bytes())?;
+                }
+                if ((w >> 21) & 1) == 0 {
+                    let mode = (w >> 10) & 0x3;
+                    if mode == 0b01 || mode == 0b11 {
+                        let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                        self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
+                    }
+                }
+                return Ok(());
+            }
             let read_len = width_bytes.min(8);
             if load {
                 let bytes = self.memory.read_bytes(addr, read_len)?;
@@ -1038,6 +1172,7 @@ impl Machine {
             let scale: i64 = match opc {
                 0b00 => 4,
                 0b01 => 8,
+                0b10 => 16,
                 _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
             };
             let offset = imm7 * scale;
@@ -1047,7 +1182,21 @@ impl Machine {
             } else {
                 base.wrapping_add(offset as u64)
             };
-            if load {
+            if opc == 0b10 {
+                if load {
+                    for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
+                        let b = self.memory.read_bytes(a, 16)?;
+                        let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                        let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                        self.cpu.set_q(reg, ((hi as u128) << 64) | (lo as u128));
+                    }
+                } else {
+                    for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
+                        let v = self.cpu.get_q(reg);
+                        self.memory.write_bytes(a, &v.to_le_bytes())?;
+                    }
+                }
+            } else if load {
                 self.cpu.fp[rt] = self.read_pair(addr, scale)?;
                 self.cpu.fp[rt2] = self.read_pair(addr.wrapping_add(scale as u64), scale)?;
             } else {

@@ -12,6 +12,13 @@ pub struct StubArgs {
     pub guest_pc: u64,
     /// Guest stack pointer at stub entry (Darwin variadic args live here).
     pub sp: u64,
+    /// Full guest register file at stub entry (x0..x30) for libobjc
+    /// `*_xN` specialized symbols whose operand lives in register N.
+    pub all_regs: [u64; 31],
+    /// Stub-address -> import symbol name map (for resolving data-symbol
+    /// values such as `_OBJC_CLASS_$_UIWindow` that the loader points at
+    /// stub addresses).
+    pub addr_names: std::sync::Arc<std::collections::HashMap<u64, String>>,
 }
 
 /// Outcome a stub handler may request.
@@ -19,9 +26,18 @@ pub struct StubArgs {
 pub enum StubOutcome {
     Return(u64),
     ReturnFloat(u64),
+    /// Return four scalar FP registers (d0..d3) — e.g. CGRect returns
+    /// (origin.x, origin.y, width, height) as doubles.
+    ReturnRect([u64; 4]),
+    /// Return a register pair (x0, x1) — e.g. Swift Optional<T> results
+    /// (payload in x0, tag in x1) and two-word struct returns.
+    Return2(u64, u64),
     /// Tail-call into a guest function address (e.g. guest-registered ObjC IMP),
     /// keeping `x0..x7`, `d0..d7`, and `x30` intact so `ret` returns to caller.
     CallGuest(u64),
+    /// Tail-call a guest function with explicit x0..x7 register values
+    /// (x30 still returns to the stub caller's continuation).
+    CallGuestWithArgs(u64, [u64; 8]),
     Exit(i64),
 }
 
@@ -59,6 +75,7 @@ pub struct StubRegistry {
     handlers: HashMap<String, StubHandler>,
     pub log: Vec<StubCall>,
     pub stdout: Vec<u8>,
+    addr_names: std::sync::Arc<HashMap<u64, String>>,
 }
 
 impl Default for StubRegistry {
@@ -73,6 +90,7 @@ impl StubRegistry {
             handlers: HashMap::new(),
             log: Vec::new(),
             stdout: Vec::new(),
+            addr_names: std::sync::Arc::new(HashMap::new()),
         }
     }
 
@@ -80,6 +98,18 @@ impl StubRegistry {
         let mut r = Self::new();
         r.install_builtins();
         r
+    }
+
+    /// Record stub-address -> symbol mappings (called by the loader with
+    /// the resolved import plan) so handlers can resolve data-symbol
+    /// class pointers (`_OBJC_CLASS_$_*`) back to names.
+    pub fn set_resolved_imports(&mut self, resolved: &[ResolvedImport]) {
+        self.addr_names = std::sync::Arc::new(
+            resolved
+                .iter()
+                .map(|r| (r.stub_addr, r.name.clone()))
+                .collect(),
+        );
     }
 
     /// Register under every alias (with and without the Mach-O leading `_`).
@@ -122,7 +152,7 @@ impl StubRegistry {
         sp: u64,
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
-        self.dispatch_fp(name, args, [0; 8], call_site, guest_pc, sp, memory)
+        self.dispatch_fp(name, args, [0; 8], call_site, guest_pc, sp, [0; 31], memory)
     }
 
     pub fn dispatch_fp(
@@ -133,6 +163,7 @@ impl StubRegistry {
         call_site: u64,
         guest_pc: u64,
         sp: u64,
+        all_regs: [u64; 31],
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
         self.log.push(StubCall {
@@ -148,6 +179,8 @@ impl StubRegistry {
             call_site,
             guest_pc,
             sp,
+            all_regs,
+            addr_names: self.addr_names.clone(),
         };
         let outcome = handler.lock().unwrap()(&stub_args, memory, &mut self.stdout);
         Some(outcome)

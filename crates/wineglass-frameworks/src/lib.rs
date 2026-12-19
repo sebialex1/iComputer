@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use wineglass_graphics::{ColorRgba, Rect, SceneNode, TextAlign};
 use wineglass_objc::ObjcRuntime;
+use wineglass_runtime::memory::GuestMemory;
 use wineglass_runtime::stubs::{stub_handler, StubOutcome, StubRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +166,8 @@ pub struct FrameworkState {
     pub title_labels: HashMap<u64, u64>,
     /// `UIAction` object id -> handler pointer (block/closure).
     pub ui_actions: HashMap<u64, u64>,
+    /// `UIAction` object id -> block invoke function address.
+    pub ui_action_invokes: HashMap<u64, u64>,
     /// `NSDecimalNumber` object id -> string representation.
     pub decimals: HashMap<u64, String>,
     /// `NSDate` object id -> Unix timestamp seconds (f64).
@@ -188,6 +191,21 @@ pub struct FrameworkState {
     pub root_view_controller: Option<u64>,
     pub vc_views: HashMap<u64, u64>,
     pub pending_alloc_class: HashMap<u64, String>,
+    /// `NSArray` object id -> element object ids (from Array bridging).
+    pub arrays: HashMap<u64, Vec<u64>>,
+    /// Guest Swift/ObjC class metadata address -> class name (from
+    /// `swift_getObjCClassFromMetadata` reading the guest class_ro).
+    pub class_metadata: HashMap<u64, String>,
+    /// Last class name resolved via metadata / NSStringFromClass.
+    pub last_class_name: Option<String>,
+    /// Guest-memory instance bump allocator for Swift-class instances
+    /// (0 = uninitialized; starts at HEAP_BASE+0x2000).
+    pub guest_instance_bump: u64,
+    /// `swift_initStaticObject` cache: metadata -> stable singleton addr.
+    pub static_objects: HashMap<u64, u64>,
+    /// Metadata + class_ro of the app delegate (for lifecycle dispatch).
+    pub delegate_metadata: Option<u64>,
+    pub delegate_ro: Option<u64>,
 }
 
 impl FrameworkState {
@@ -383,6 +401,23 @@ impl FrameworkState {
                             imp: v.action_imp,
                         },
                     );
+                } else if let Some(act_id) = v.ui_action {
+                    if let (Some(&block_ptr), Some(&invoke)) = (
+                        self.ui_actions.get(&act_id),
+                        self.ui_action_invokes.get(&act_id),
+                    ) {
+                        if invoke != 0 {
+                            actions.insert(
+                                action_id.clone(),
+                                ButtonAction {
+                                    sender: v.id,
+                                    target: block_ptr,
+                                    selector: 0,
+                                    imp: invoke,
+                                },
+                            );
+                        }
+                    }
                 }
                 // iOS Calculator '0' pill is wider than tall and left-aligned
                 // inside its left circle.
@@ -508,6 +543,59 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     {
         let st = state.clone();
         registry.register(
+            "objc_allocWithZone",
+            stub_handler(move |a, mem, _o| {
+                let mut g = st.lock().unwrap();
+                let Some(cls_name) =
+                    resolve_class_name_from_value(&g.objc, mem, &a.addr_names, a.args[0])
+                else {
+                    eprintln!(
+                        "[wineglass:objc] objc_allocWithZone(0x{:x}) -> nil (unresolvable class) call_site=0x{:x}",
+                        a.args[0], a.call_site
+                    );
+                    return StubOutcome::Return(0);
+                };
+                // Swift-defined classes (mangled `_TtC…` names) access
+                // ivars directly in guest code, so their instances get
+                // real zeroed guest-memory storage; host-modelled UIKit
+                // classes keep opaque host ids.
+                let obj = if cls_name.starts_with("_TtC") {
+                    if g.guest_instance_bump == 0 {
+                        g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+                    }
+                    let addr = g.guest_instance_bump;
+                    g.guest_instance_bump += 512;
+                    let _ = mem.write_bytes(addr, &vec![0u8; 512]);
+                    let _ = g.objc.alloc_object_at(addr, &cls_name);
+                    addr
+                } else {
+                    g.objc.alloc_object(&cls_name)
+                };
+                let _ = g.ensure_view(obj);
+                if g.objc.is_subclass_of(&cls_name, "UIViewController") {
+                    let view = g.objc.alloc_object("UIView");
+                    if let Some(vs) = g.ensure_view(view) {
+                        vs.frame = Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 390.0,
+                            height: 844.0,
+                        };
+                        vs.background = ColorRgba(0.0, 0.0, 0.0, 1.0);
+                    }
+                    g.vc_views.insert(obj, view);
+                }
+                eprintln!(
+                    "[wineglass:objc] objc_allocWithZone({cls_name:?}) -> 0x{obj:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(obj)
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
             "objc_registerClassPair",
             stub_handler(move |a, _mem, _out| {
                 let mut g = st.lock().unwrap();
@@ -580,6 +668,24 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         "objc_release",
         stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
     );
+    // libobjc specialized retain variants (`objc_retain_x0`..`x28`):
+    // retain the object held in register N and return it in x0.
+    for i in 0..=28u32 {
+        let idx = i as usize;
+        registry.register(
+            &format!("objc_retain_x{i}"),
+            stub_handler(move |a, _m, _o| StubOutcome::Return(a.all_regs[idx])),
+        );
+    }
+    // libobjc specialized release variants (`objc_release_x0`..`x28`):
+    // release the object in the named register (Swift compiler emits these
+    // as tail calls throughout generated code).
+    for i in 0..=28u32 {
+        registry.register(
+            &format!("objc_release_x{i}"),
+            stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+        );
+    }
     registry.register(
         "objc_storeStrong",
         stub_handler(|a, mem, _o| {
@@ -587,6 +693,83 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             StubOutcome::Return(0)
         }),
     );
+
+    // ---- objc_msgSendSuper2 ----------------------------------------------
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_msgSendSuper2",
+            stub_handler(move |a, mem, _o| {
+                let super_ptr = a.args[0];
+                let receiver = mem.read_u64(super_ptr).unwrap_or(0);
+                let super_val = mem.read_u64(super_ptr + 8).unwrap_or(0);
+                let mut g = st.lock().unwrap();
+                let sel_name = g
+                    .objc
+                    .selector_name(a.args[1])
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        let s = mem.read_cstring(a.args[1], 256).unwrap_or_default();
+                        if !s.is_empty()
+                            && s.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                        {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| format!("<sel 0x{:x}>", a.args[1]));
+                let defining_class =
+                    resolve_class_name_from_value(&g.objc, mem, &a.addr_names, super_val);
+                // Swift super calls pass the *defining* class's metadata in
+                // super.superclass (result of swift_getObjectType(self));
+                // lookup must start at that class's superclass. Plain ObjC
+                // super calls pass the superclass itself.
+                let super_class = if g.class_metadata.contains_key(&super_val) {
+                    defining_class.as_deref().and_then(|c| {
+                        g.objc
+                            .class_info(c)
+                            .and_then(|info| info.superclass.clone())
+                    })
+                } else {
+                    defining_class.clone()
+                };
+                eprintln!(
+                    "[wineglass:objc] objc_msgSendSuper2(recv=0x{receiver:x}, super={super_class:?} (defining={defining_class:?}), sel={sel_name:?}) call_site=0x{:x}",
+                    a.call_site
+                );
+                if let Some(sc) = &super_class {
+                    if let Some(imp) = g.objc.lookup_guest_imp(sc, &sel_name) {
+                        let sid = g.objc.intern_selector(&sel_name);
+                        let mut args = [0u64; 8];
+                        args[0] = receiver;
+                        args[1] = sid;
+                        args[2..].copy_from_slice(&a.args[2..]);
+                        return StubOutcome::CallGuestWithArgs(imp, args);
+                    }
+                }
+                match sel_name.as_str() {
+                    "viewDidLoad" => {
+                        if !g.vc_views.contains_key(&receiver) {
+                            let view = g.objc.alloc_object("UIView");
+                            if let Some(vs) = g.ensure_view(view) {
+                                vs.frame = Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: 390.0,
+                                    height: 844.0,
+                                };
+                                vs.background = ColorRgba(0.0, 0.0, 0.0, 1.0);
+                            }
+                            g.vc_views.insert(receiver, view);
+                        }
+                        StubOutcome::Return(receiver)
+                    }
+                    _ => StubOutcome::Return(receiver),
+                }
+            }),
+        );
+    }
 
     // ---- objc_msgSend ----------------------------------------------------
     {
@@ -613,12 +796,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return StubOutcome::Return(0);
                 }
 
-                // Is the receiver a Class handle?
-                if let Some(cls_name) = g
+                // Is the receiver a Class handle (or a loader stub address
+                // standing in for a `_OBJC_CLASS_$_*` data symbol)?
+                let cls_name_opt = g
                     .objc
                     .class_name_for_handle(receiver)
                     .map(|s| s.to_string())
-                {
+                    .or_else(|| {
+                        resolve_class_name_from_value(&g.objc, mem, &a.addr_names, receiver)
+                    });
+                if let Some(cls_name) = cls_name_opt {
                     match sel_name.as_str() {
                         "alloc" => {
                             let obj = g.objc.alloc_object(&cls_name);
@@ -722,6 +909,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         "actionWithTitle:image:identifier:handler:" => {
                             let obj = g.objc.alloc_object("UIAction");
                             g.ui_actions.insert(obj, a.args[5]);
+                            if let Ok(invoke) = mem.read_u64(a.args[5] + 24) {
+                                g.ui_action_invokes.insert(obj, invoke);
+                            }
                             return StubOutcome::Return(obj);
                         }
                         "mainScreen" => {
@@ -729,6 +919,13 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(scr);
                         }
                         "activateConstraints:" => {
+                            if let Some(elems) = g.arrays.get(&a.args[2]).cloned() {
+                                for e in elems {
+                                    if let Some(c) = g.constraints.get_mut(&e) {
+                                        c.active = true;
+                                    }
+                                }
+                            }
                             g.solve_layout();
                             return StubOutcome::Return(0);
                         }
@@ -811,6 +1008,40 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             v.frame = rect;
                         }
                         StubOutcome::Return(receiver)
+                    }
+                    "bounds" => {
+                        let cls = g.objc.object_class(receiver).unwrap_or("").to_string();
+                        let (w, h) = if cls == "UIScreen" {
+                            (390.0_f32, 844.0_f32)
+                        } else if let Some(v) = g.views.get(&receiver) {
+                            (v.frame.width, v.frame.height)
+                        } else {
+                            (390.0, 844.0)
+                        };
+                        StubOutcome::ReturnRect([
+                            0.0_f64.to_bits(),
+                            0.0_f64.to_bits(),
+                            (w as f64).to_bits(),
+                            (h as f64).to_bits(),
+                        ])
+                    }
+                    "frame" => {
+                        let f = g
+                            .views
+                            .get(&receiver)
+                            .map(|v| v.frame)
+                            .unwrap_or(Rect {
+                                x: 0.0,
+                                y: 0.0,
+                                width: 390.0,
+                                height: 844.0,
+                            });
+                        StubOutcome::ReturnRect([
+                            (f.x as f64).to_bits(),
+                            (f.y as f64).to_bits(),
+                            (f.width as f64).to_bits(),
+                            (f.height as f64).to_bits(),
+                        ])
                     }
                     "setFrame:" => {
                         let rect = Rect {
@@ -1284,6 +1515,22 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                                 }
                             }
                         }
+                        // Drive the root VC's guest viewDidLoad (UIKit loads
+                        // the view when the VC becomes root).
+                        let vc_class = g.objc.object_class(vc).map(|s| s.to_string());
+                        let imp = vc_class
+                            .as_deref()
+                            .and_then(|c| g.objc.lookup_guest_imp(c, "viewDidLoad"));
+                        if let Some(imp) = imp {
+                            let sid = g.objc.intern_selector("viewDidLoad");
+                            eprintln!(
+                                "[wineglass:uikit] setRootViewController: driving guest viewDidLoad IMP 0x{imp:x} on 0x{vc:x}"
+                            );
+                            return StubOutcome::CallGuestWithArgs(
+                                imp,
+                                [vc, sid, 0, 0, 0, 0, 0, 0],
+                            );
+                        }
                         StubOutcome::Return(0)
                     }
                     "makeKeyAndVisible" => {
@@ -1348,6 +1595,749 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         }),
     );
 
+    // Swift `CommandLine.unsafeArgv` getter: the generated Swift entry
+    // point calls this first and treats the return value as `char**`.
+    // Materialize a one-element argv array ([ "app", NULL ]) in guest heap
+    // scratch space and return its address.
+    registry.register(
+        "$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ",
+        stub_handler(|a, mem, _o| {
+            const ARGV_ARRAY: u64 = wineglass_runtime::HEAP_BASE + 0x200;
+            const ARGV0: u64 = wineglass_runtime::HEAP_BASE + 0x300;
+            let _ = mem.write_bytes(ARGV0, b"app\0");
+            let _ = mem.write_u64(ARGV_ARRAY, ARGV0);
+            let _ = mem.write_u64(ARGV_ARRAY + 8, 0);
+            eprintln!(
+                "[wineglass:swift] CommandLine.unsafeArgv -> 0x{ARGV_ARRAY:x} ([\"app\", NULL]) call_site=0x{:x}",
+                a.call_site
+            );
+            StubOutcome::Return(ARGV_ARRAY)
+        }),
+    );
+
+    // Swift `CommandLine.argc` getter (called right after unsafeArgv by the
+    // generated entry point).
+    registry.register(
+        "$ss11CommandLineO4argcs5Int32VvgZ",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:swift] CommandLine.argc -> 1 call_site=0x{:x}",
+                a.call_site
+            );
+            StubOutcome::Return(1)
+        }),
+    );
+
+    // `swift_getObjCClassFromMetadata(metadata) -> Class`: read the ObjC
+    // class name out of the guest class_ro (data field at +32, name at
+    // class_ro+24) and return our registry handle for it.
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_getObjCClassFromMetadata",
+            stub_handler(move |a, mem, _o| {
+                let metadata = a.args[0];
+                let (name, ro) = guest_objc_class_name(mem, metadata);
+                let super_raw = mem.read_u64(metadata + 8).unwrap_or(0);
+                let mut super_name = guest_objc_class_name(mem, mask48(super_raw)).0;
+                if super_name.is_empty() {
+                    // Superclass field may hold a loader stub address for
+                    // `_OBJC_CLASS_$_<Super>`; resolve via the import map.
+                    if let Some(sym) = a.addr_names.get(&mask48(super_raw)) {
+                        if let Some(n) = class_name_from_data_symbol(sym) {
+                            super_name = n;
+                        }
+                    }
+                }
+                // Register this class's guest IMPs (parsed from its
+                // class_ro method list) so lifecycle methods such as
+                // viewDidLoad can be tail-called into guest code.
+                let guest_methods = parse_guest_method_list(mem, ro);
+                let mut g = st.lock().unwrap();
+                if name.is_empty() {
+                    let raw_data = mem.read_u64(metadata + 32).unwrap_or(0);
+                    let raw_super = mem.read_u64(metadata + 8).unwrap_or(0);
+                    let raw_name = if ro != 0 {
+                        mem.read_u64(ro + 24).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[wineglass:swift] swift_getObjCClassFromMetadata(0x{metadata:x}) -> nil (raw data=0x{raw_data:x} ro=0x{ro:x} name_ptr_raw=0x{raw_name:x} super_raw=0x{raw_super:x})"
+                    );
+                    return StubOutcome::Return(0);
+                }
+                let sup = if super_name.is_empty() || super_name == name {
+                    "NSObject"
+                } else {
+                    // Register the superclass first so the chain resolves.
+                    let sname = super_name.clone();
+                    g.objc.register_class(&sname, Some("NSObject"), Vec::new());
+                    // Leak-free path: use the name string via a second lookup below.
+                    ""
+                };
+                let handle = if sup.is_empty() {
+                    // superclass already registered above under super_name
+                    let sn = super_name.clone();
+                    g.objc.register_class(&name, Some(&sn), Vec::new())
+                } else {
+                    g.objc.register_class(&name, Some(sup), Vec::new())
+                };
+                for (sel, imp) in &guest_methods {
+                    let sid = g.objc.intern_selector(sel);
+                    g.objc.add_method(handle, sid, *imp);
+                }
+                if !guest_methods.is_empty() {
+                    eprintln!(
+                        "[wineglass:swift] registered {} guest IMPs for {name:?}: {:?}",
+                        guest_methods.len(),
+                        guest_methods
+                            .iter()
+                            .map(|(s2, imp)| format!("{s2}@0x{imp:x}"))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                g.class_metadata.insert(metadata, name.clone());
+                g.last_class_name = Some(name.clone());
+                if name.contains("AppDelegate") {
+                    g.delegate_metadata = Some(metadata);
+                    g.delegate_ro = Some(ro);
+                }
+                eprintln!(
+                    "[wineglass:swift] swift_getObjCClassFromMetadata(0x{metadata:x}) -> {name:?} (super={super_name:?}) handle=0x{handle:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                let _ = (ro, super_name);
+                StubOutcome::Return(handle)
+            }),
+        );
+    }
+    // `NSStringFromClass(Class) -> NSString*`
+    {
+        let st = state.clone();
+        registry.register(
+            "NSStringFromClass",
+            stub_handler(move |a, _m, _o| {
+                let mut g = st.lock().unwrap();
+                let name = g
+                    .objc
+                    .class_name_for_handle(a.args[0])
+                    .unwrap_or("<unknown>")
+                    .to_string();
+                let obj = g.objc.alloc_object("NSString");
+                g.strings.insert(obj, name.clone());
+                g.last_class_name = Some(name.clone());
+                eprintln!(
+                    "[wineglass:framework] NSStringFromClass(0x{:x}) -> {name:?} call_site=0x{:x}",
+                    a.args[0], a.call_site
+                );
+                StubOutcome::Return(obj)
+            }),
+        );
+    }
+    // `String._unconditionallyBridgeFromObjectiveC(NSString) -> String`:
+    // return a guest-heap copy of the text (x0); the Swift String pair's
+    // second word is not modelled by stub returns (downstream stubs in
+    // this layer do not depend on it).
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ",
+            stub_handler(move |a, mem, _o| {
+                let text = {
+                    let g = st.lock().unwrap();
+                    g.strings.get(&a.args[0]).cloned()
+                }
+                .or_else(|| mem.read_cstring(a.args[0], 4096).ok())
+                .unwrap_or_default();
+                let dst = wineglass_runtime::HEAP_BASE + 0x400;
+                let _ = mem.write_bytes(dst, text.as_bytes());
+                let _ = mem.write_bytes(dst + text.len() as u64, &[0]);
+                eprintln!(
+                    "[wineglass:swift] String._unconditionallyBridgeFromObjectiveC -> {text:?} at 0x{dst:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(dst)
+            }),
+        );
+    }
+
+    // Swift `UIKit.UIApplicationMain(argc, argv, principal, delegate, ...)`:
+    // records launch, registers the delegate's guest IMPs parsed from its
+    // class_ro method list, allocates a guest-memory delegate instance,
+    // and tail-calls `application:didFinishLaunchingWithOptions:` into
+    // guest code when the delegate implements it (the usual programmatic
+    // UIKit launch path). Returns 0 when there is no delegate IMP to call.
+    {
+        let st = state.clone();
+        registry.register(
+            "$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF",
+            stub_handler(move |a, mem, _o| {
+                let (delegate_name, ro, handle) = {
+                    let mut g = st.lock().unwrap();
+                    g.app_launched = true;
+                    g.launched_with_args = a.args.to_vec();
+                    g.log.push("UIApplicationMain(swift)".to_string());
+                    let name = g.last_class_name.clone().unwrap_or_default();
+                    let h = g
+                        .objc
+                        .class_handle(&name)
+                        .unwrap_or(0);
+                    (name, g.delegate_ro.unwrap_or(0), h)
+                };
+                eprintln!(
+                    "[wineglass:framework] swift UIApplicationMain(argc={}, argv=0x{:x}, delegate={delegate_name:?}) ro=0x{ro:x}",
+                    a.args[0], a.args[1]
+                );
+                if handle == 0 || ro == 0 {
+                    eprintln!("[wineglass:framework] no delegate class/ro known; UIApplicationMain returns 0");
+                    return StubOutcome::Return(0);
+                }
+                let methods = parse_guest_method_list(mem, ro);
+                eprintln!(
+                    "[wineglass:framework] delegate {delegate_name:?} guest methods: {:?}",
+                    methods.iter().map(|(s, imp)| format!("{s}@0x{imp:x}")).collect::<Vec<_>>()
+                );
+                let (sel_id, app_id) = {
+                    let mut g = st.lock().unwrap();
+                    for (sel, imp) in &methods {
+                        let sid = g.objc.intern_selector(sel);
+                        g.objc.add_method(handle, sid, *imp);
+                    }
+                    let sid = g
+                        .objc
+                        .intern_selector("application:didFinishLaunchingWithOptions:");
+                    let app = g.objc.alloc_object("UIApplication");
+                    (sid, app)
+                };
+                let Some((_, imp)) = methods
+                    .iter()
+                    .find(|(s, _)| s == "application:didFinishLaunchingWithOptions:")
+                else {
+                    eprintln!("[wineglass:framework] delegate has no application:didFinishLaunchingWithOptions: IMP; UIApplicationMain returns 0");
+                    return StubOutcome::Return(0);
+                };
+                let imp = *imp;
+                // Delegate instance storage in guest heap scratch space.
+                let self_ptr = wineglass_runtime::HEAP_BASE + 0x1000;
+                let _ = mem.write_bytes(self_ptr, &vec![0u8; 512]);
+                {
+                    let mut g = st.lock().unwrap();
+                    g.objc.alloc_object_at(self_ptr, &delegate_name);
+                }
+                eprintln!(
+                    "[wineglass:framework] calling guest IMP application:didFinishLaunchingWithOptions: at 0x{imp:x} self=0x{self_ptr:x} app=0x{app_id:x}"
+                );
+                StubOutcome::CallGuestWithArgs(
+                    imp,
+                    [self_ptr, sel_id, app_id, 0, 0, 0, 0, 0],
+                )
+            }),
+        );
+    }
+
+    // `swift_getObjectType(obj) -> metadata`: dynamic (swift) type of an
+    // object, resolved through our class registry + metadata map.
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_getObjectType",
+            stub_handler(move |a, _m, _o| {
+                let g = st.lock().unwrap();
+                let class = g.objc.object_class(a.args[0]).map(|s| s.to_string());
+                let meta = class.as_deref().and_then(|c| {
+                    g.class_metadata
+                        .iter()
+                        .find(|(_, n)| n.as_str() == c)
+                        .map(|(addr, _)| *addr)
+                });
+                eprintln!(
+                    "[wineglass:swift] swift_getObjectType(0x{:x}) class={class:?} -> 0x{:x} call_site=0x{:x}",
+                    a.args[0],
+                    meta.unwrap_or(0),
+                    a.call_site
+                );
+                StubOutcome::Return(meta.unwrap_or(0))
+            }),
+        );
+    }
+
+    // libdispatch `dispatch_once_f(pred, context, fn)`: run fn(context)
+    // exactly once per token.
+    registry.register(
+        "dispatch_once_f",
+        stub_handler(|a, mem, _o| {
+            let (pred, ctx, f) = (a.args[0], a.args[1], a.args[2]);
+            let cur = mem.read_u64(pred).unwrap_or(1);
+            if cur == 0 && f != 0 {
+                let _ = mem.write_u64(pred, u64::MAX);
+                eprintln!(
+                    "[wineglass:dispatch] dispatch_once_f -> call 0x{f:x} ctx=0x{ctx:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                return StubOutcome::CallGuestWithArgs(f, [ctx, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+
+    // `__availability_version_check(platform, major, ...) -> bool`:
+    // report the host as new enough (modern API path).
+    registry.register(
+        "_availability_version_check",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:framework] __availability_version_check(platform={}) -> true call_site=0x{:x}",
+                a.args[0], a.call_site
+            );
+            StubOutcome::Return(1)
+        }),
+    );
+
+    // `String._bridgeToObjectiveC() -> NSString`: decode a Swift String
+    // (small-string inline in x0/x1, or heap buffer+count) into an
+    // NSString object. Also accepts an existing NSString object id.
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
+            stub_handler(move |a, mem, _o| {
+                let (x0, x1) = (a.args[0], a.args[1]);
+                let existing = {
+                    let g = st.lock().unwrap();
+                    g.strings.get(&x0).cloned()
+                };
+                let text = if let Some(t) = existing {
+                    t
+                } else {
+                    let bytes = x0.to_le_bytes().iter().chain(x1.to_le_bytes().iter()).copied().collect::<Vec<u8>>();
+                    if bytes[15] & 0xF0 == 0xF0 {
+                        let len = (bytes[15] & 0x0F) as usize;
+                        String::from_utf8_lossy(&bytes[..len.min(15)]).into_owned()
+                    } else if (0..=1_000_000).contains(&x1) {
+                        mem.read_bytes(x0, x1 as usize)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                };
+                let mut g = st.lock().unwrap();
+                let obj = g.objc.alloc_object("NSString");
+                g.strings.insert(obj, text.clone());
+                eprintln!(
+                    "[wineglass:swift] String._bridgeToObjectiveC -> {text:?} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(obj)
+            }),
+        );
+    }
+
+    // `swift_getTypeByMangledNameInContext2(name, context) -> metadata`:
+    // return the known guest metadata for a matching class name, else a
+    // stable per-name scratch slot (identity semantics for cast checks).
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_getTypeByMangledNameInContext2",
+            stub_handler(move |a, mem, _o| {
+                let name = mem.read_cstring(a.args[0], 512).unwrap_or_default();
+                let mut g = st.lock().unwrap();
+                let known = g
+                    .class_metadata
+                    .iter()
+                    .find(|(_, n)| name.contains(n.as_str()) || n.contains(&name))
+                    .map(|(addr, _)| *addr);
+                let meta = if let Some(m) = known {
+                    m
+                } else {
+                    // FNV-1a hash to a 16-byte scratch slot in guest heap.
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in name.as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16
+                };
+                eprintln!(
+                    "[wineglass:swift] swift_getTypeByMangledNameInContext2({name:?}) -> 0x{meta:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(meta)
+            }),
+        );
+    }
+
+    // `swift_allocObject(metadata, size, alignMask) -> object`: allocate
+    // guest-heap storage, stamp the metadata pointer at offset 0 (Swift
+    // object header), and register the instance's class when known.
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_allocObject",
+            stub_handler(move |a, mem, _o| {
+                let (metadata, size) = (a.args[0], a.args[1]);
+                let mut g = st.lock().unwrap();
+                if g.guest_instance_bump == 0 {
+                    g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+                }
+                let alloc_size = ((size.max(16).min(0x100000)) + 15) & !15u64;
+                let addr = g.guest_instance_bump;
+                g.guest_instance_bump += alloc_size;
+                let _ = mem.write_bytes(addr, &vec![0u8; alloc_size as usize]);
+                let _ = mem.write_u64(addr, metadata);
+                if let Some(name) = g.class_metadata.get(&metadata).cloned() {
+                    g.objc.alloc_object_at(addr, &name);
+                }
+                eprintln!(
+                    "[wineglass:swift] swift_allocObject(metadata=0x{metadata:x}, size={size}) -> 0x{addr:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(addr)
+            }),
+        );
+    }
+
+    // `swift_getObjCClassMetadata(Class) -> metadata`: inverse of
+    // swift_getObjCClassFromMetadata; known guest metadata when available,
+    // else a stable per-name scratch slot.
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_getObjCClassMetadata",
+            stub_handler(move |a, mem, _o| {
+                let mut g = st.lock().unwrap();
+                let name = resolve_class_name_from_value(&g.objc, mem, &a.addr_names, a.args[0]);
+                let meta = name.as_deref().and_then(|n| {
+                    g.class_metadata
+                        .iter()
+                        .find(|(_, cn)| cn.as_str() == n)
+                        .map(|(addr, _)| *addr)
+                });
+                let meta = meta.unwrap_or_else(|| {
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in name.as_deref().unwrap_or("").as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    wineglass_runtime::HEAP_BASE + 0x3000 + (h % 256) * 16
+                });
+                eprintln!(
+                    "[wineglass:swift] swift_getObjCClassMetadata(0x{:x}) class={name:?} -> 0x{meta:x} call_site=0x{:x}",
+                    a.args[0], a.call_site
+                );
+                StubOutcome::Return(meta)
+            }),
+        );
+    }
+
+    // `Array._bridgeToObjectiveC() -> NSArray`: snapshot element object
+    // ids from the Swift array storage (struct {buffer, count}; elements
+    // past the 16-byte storage header) into our NSArray registry.
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF",
+            stub_handler(move |a, mem, _o| {
+                // Storage box layout: [metadata, refcount, count, _, elems…]
+                let mut elems = Vec::new();
+                let buf = mem.read_u64(a.args[0]).unwrap_or(0);
+                let cnt = mem.read_u64(a.args[0] + 16).unwrap_or(0);
+                if (1..=10000).contains(&cnt) {
+                    for i in 0..cnt {
+                        if let Ok(v) = mem.read_u64(a.args[0] + 32 + i * 8) {
+                            if v != 0 {
+                                elems.push(v);
+                            }
+                        }
+                    }
+                }
+                let dbg: Vec<u64> = (0..6)
+                    .map(|i| mem.read_u64(a.args[0] + i * 8).unwrap_or(0))
+                    .collect();
+                eprintln!(
+                    "[wineglass:swift] Array._bridgeToObjectiveC x0=0x{:x} qwords={dbg:x?}",
+                    a.args[0]
+                );
+                let mut g = st.lock().unwrap();
+                let obj = g.objc.alloc_object("NSArray");
+                g.arrays.insert(obj, elems.clone());
+                eprintln!(
+                    "[wineglass:swift] Array._bridgeToObjectiveC -> NSArray 0x{obj:x} ({} elements, buf=0x{buf:x} cnt={cnt}) call_site=0x{:x}",
+                    elems.len(),
+                    a.call_site
+                );
+                StubOutcome::Return(obj)
+            }),
+        );
+    }
+
+    // `swift_arrayDestroy(buffer)`: releasing a bridged Swift array's
+    // storage; elements are host-side objects, nothing to release here.
+    registry.register(
+        "swift_arrayDestroy",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:swift] swift_arrayDestroy(0x{:x}) call_site=0x{:x}",
+                a.args[0], a.call_site
+            );
+            StubOutcome::Return(0)
+        }),
+    );
+
+    // `swift_initStackObject(metadata, size, align) -> object`: like
+    // swift_allocObject but for compiler stack-allocated instances;
+    // allocate in guest heap scratch with metadata header stamped.
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_initStackObject",
+            stub_handler(move |a, mem, _o| {
+                // Signature: (metadata, buffer) -> buffer. Initializes the
+                // caller-provided stack buffer as a Swift object.
+                let (metadata, buffer) = (a.args[0], a.args[1]);
+                let _ = mem.write_u64(buffer, metadata);
+                let mut g = st.lock().unwrap();
+                if let Some(name) = g.class_metadata.get(&metadata).cloned() {
+                    g.objc.alloc_object_at(buffer, &name);
+                }
+                eprintln!(
+                    "[wineglass:swift] swift_initStackObject(metadata=0x{metadata:x}, buffer=0x{buffer:x}) call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(buffer)
+            }),
+        );
+    }
+
+    // `swift_initStaticObject(metadata, size, align)`: stable singleton
+    // storage per metadata (Swift static/instance-once objects).
+    {
+        let st = state.clone();
+        registry.register(
+            "swift_initStaticObject",
+            stub_handler(move |a, mem, _o| {
+                // Signature: (metadata, storage) -> storage. Initializes
+                // the static storage variable in place (stamps metadata
+                // word on first use) and returns its address.
+                let (metadata, storage) = (a.args[0], a.args[1]);
+                let first = mem.read_u64(storage).unwrap_or(0);
+                if first == 0 {
+                    let _ = mem.write_u64(storage, metadata);
+                }
+                let mut g = st.lock().unwrap();
+                if let Some(name) = g.class_metadata.get(&metadata).cloned() {
+                    g.objc.alloc_object_at(storage, &name);
+                }
+                eprintln!(
+                    "[wineglass:swift] swift_initStaticObject(metadata=0x{metadata:x}, storage=0x{storage:x}) call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(storage)
+            }),
+        );
+    }
+
+    // Swift unknown-object weak references: weak semantics are not
+    // modelled (objects are host/guest-scratch managed), so init/destroy
+    // are no-ops and load-strong reads the referenced object pointer.
+    registry.register(
+        "swift_unknownObjectWeakInit",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:swift] swift_unknownObjectWeakInit(0x{:x}) call_site=0x{:x}",
+                a.args[0], a.call_site
+            );
+            StubOutcome::Return(0)
+        }),
+    );
+    registry.register(
+        "swift_unknownObjectWeakDestroy",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:swift] swift_unknownObjectWeakDestroy(0x{:x}) call_site=0x{:x}",
+                a.args[0], a.call_site
+            );
+            StubOutcome::Return(0)
+        }),
+    );
+    registry.register(
+        "swift_unknownObjectWeakLoadStrong",
+        stub_handler(|a, mem, _o| {
+            let v = mem.read_u64(a.args[0]).unwrap_or(a.args[0]);
+            eprintln!(
+                "[wineglass:swift] swift_unknownObjectWeakLoadStrong(0x{:x}) -> 0x{v:x} call_site=0x{:x}",
+                a.args[0], a.call_site
+            );
+            StubOutcome::Return(v)
+        }),
+    );
+
+    // Swift `UIAction.init(title:subtitle:image:selectedImage:identifier:
+    // discoverabilityTitle:attributes:state:handler:)`: the handler block
+    // arrives on the guest stack at [sp] (invoke fn at +24, captures after).
+    // Copy the block literal to guest heap scratch (the stack copy dies
+    // with the configure call) and register it like the ObjC factory.
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSo8UIActionC5UIKitE5title8subtitle5image13selectedImage10identifier20discoverabilityTitle10attributes5state7handlerABSS_SSSgSo7UIImageCSgAPSo0A10IdentifieraSgAMSo23UIMenuElementAttributesVSo0pQ5StateVyABctcfC",
+            stub_handler(move |a, mem, _o| {
+                let block_ptr = a.sp;
+                let invoke = mem.read_u64(block_ptr + 24).unwrap_or(0);
+                let mut g = st.lock().unwrap();
+                if g.guest_instance_bump == 0 {
+                    g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+                }
+                let heap_block = g.guest_instance_bump;
+                g.guest_instance_bump += 64;
+                if let Ok(bytes) = mem.read_bytes(block_ptr, 64) {
+                    let _ = mem.write_bytes(heap_block, &bytes);
+                }
+                let obj = g.objc.alloc_object("UIAction");
+                g.ui_actions.insert(obj, heap_block);
+                g.ui_action_invokes.insert(obj, invoke);
+                eprintln!(
+                    "[wineglass:framework] swift UIAction.init -> 0x{obj:x} block=0x{heap_block:x} invoke=0x{invoke:x} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(obj)
+            }),
+        );
+    }
+
+    // `String.hasPrefix(_:) -> Bool`
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS9hasPrefixySbSSF",
+            stub_handler(move |a, mem, _o| {
+                let self_text = {
+                    let g = st.lock().unwrap();
+                    g.strings
+                        .get(&a.args[0])
+                        .cloned()
+                        .unwrap_or_else(|| decode_swift_string_pair(a.args[0], a.args[1], mem))
+                };
+                let prefix = decode_swift_string_pair(a.args[2], a.args[3], mem);
+                let result = self_text.starts_with(&prefix);
+                eprintln!(
+                    "[wineglass:swift] String.hasPrefix({self_text:?}, {prefix:?}) -> {result} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(result as u64)
+            }),
+        );
+    }
+
+    // `String.index(_:offsetBy:limitedBy:) -> Index?`: returns the
+    // (possibly unchanged) index in x0 with Optional tag 0 (present) in x1.
+    // Exact encoded-index arithmetic for dropFirst-style slicing is
+    // approximated as identity for now (see docs); execution continues.
+    registry.register(
+        "$sSS5index_8offsetBy07limitedC0SS5IndexVSgAE_SiAEtF",
+        stub_handler(|a, _m, _o| {
+            eprintln!(
+                "[wineglass:swift] String.index(offsetBy:limitedBy:) args={:x?} -> present(args[2]) call_site=0x{:x}",
+                &a.args[..5],
+                a.call_site
+            );
+            StubOutcome::Return2(a.args[2], 0)
+        }),
+    );
+
+    // `String.subscript(range) -> Substring`: slice by encoded-index
+    // offsets (index >> 16), return heap buffer+count pair.
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSSySsSnySS5IndexVGcig",
+            stub_handler(move |a, mem, _o| {
+                let self_text = {
+                    let g = st.lock().unwrap();
+                    g.strings
+                        .get(&a.args[0])
+                        .cloned()
+                        .unwrap_or_else(|| decode_swift_string_pair(a.args[0], a.args[1], mem))
+                };
+                let lo = ((a.args[2] >> 16) as usize).min(self_text.len());
+                let hi = ((a.args[3] >> 16) as usize).min(self_text.len());
+                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                let sliced = &self_text[lo..hi];
+                let mut g = st.lock().unwrap();
+                if g.guest_instance_bump == 0 {
+                    g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+                }
+                let dst = g.guest_instance_bump;
+                let alloc_size = (((sliced.len() as u64).max(16)) + 15) & !15u64;
+                g.guest_instance_bump += alloc_size;
+                let _ = mem.write_bytes(dst, sliced.as_bytes());
+                eprintln!(
+                    "[wineglass:swift] String.subscript({self_text:?}[{lo}..{hi}]) -> {sliced:?} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return2(dst, sliced.len() as u64)
+            }),
+        );
+    }
+
+    // `swift_getWitnessTable(protocol, type) -> witness table`: stable
+    // zeroed scratch slot (protocol dispatch through it is not modelled;
+    // identity is preserved for comparisons).
+    registry.register(
+        "swift_getWitnessTable",
+        stub_handler(|a, _m, _o| {
+            let slot = wineglass_runtime::HEAP_BASE + 0xFE00;
+            eprintln!(
+                "[wineglass:swift] swift_getWitnessTable(0x{:x}, 0x{:x}) -> 0x{slot:x} call_site=0x{:x}",
+                a.args[0], a.args[1], a.call_site
+            );
+            StubOutcome::Return(slot)
+        }),
+    );
+
+    // `String.append(contentsOf:)`: self is an indirect String struct
+    // pointer (x0); contents arrive as a String pair on the stack at
+    // sp+0x18 in this specialization. Append and write the result String
+    // struct (heap ptr + len) back to both candidate slots.
+    {
+        let st = state.clone();
+        registry.register(
+            "$sSS6append10contentsOfyx_tSTRzSJ7ElementRtzlF",
+            stub_handler(move |a, mem, _o| {
+                let self_pair = (
+                    mem.read_u64(a.args[0]).unwrap_or(0),
+                    mem.read_u64(a.args[0] + 8).unwrap_or(0),
+                );
+                let contents_pair = (
+                    mem.read_u64(a.sp + 0x18).unwrap_or(0),
+                    mem.read_u64(a.sp + 0x20).unwrap_or(0),
+                );
+                let self_text = decode_swift_string_pair(self_pair.0, self_pair.1, mem);
+                let contents = decode_swift_string_pair(contents_pair.0, contents_pair.1, mem);
+                let result = format!("{self_text}{contents}");
+                let mut g = st.lock().unwrap();
+                if g.guest_instance_bump == 0 {
+                    g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
+                }
+                let dst = g.guest_instance_bump;
+                let alloc_size = (((result.len() as u64).max(16)) + 15) & !15u64;
+                g.guest_instance_bump += alloc_size;
+                let _ = mem.write_bytes(dst, result.as_bytes());
+                for slot in [a.args[0], a.sp + 0x28] {
+                    let _ = mem.write_u64(slot, dst);
+                    let _ = mem.write_u64(slot + 8, result.len() as u64);
+                }
+                eprintln!(
+                    "[wineglass:swift] String.append(contentsOf:) -> {result:?} call_site=0x{:x}",
+                    a.call_site
+                );
+                StubOutcome::Return(0)
+            }),
+        );
+    }
+
     // ---- stack canary symbols (clang -fstack-protector) ------------------
     registry.register(
         "___stack_chk_guard",
@@ -1377,6 +2367,164 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             StubOutcome::Exit(134)
         }),
     );
+}
+
+/// Mask a possibly chained-encoded guest pointer to its vmaddr.
+fn mask48(v: u64) -> u64 {
+    v & 0x0000_FFFF_FFFF_FFFF
+}
+
+/// Parse a guest class_ro method list into (selector name, IMP addr) pairs.
+/// Handles both absolute (24-byte) and relative-pointer (12-byte stride
+/// fields are 32-bit relays in entsize-sized entries) method_t layouts by
+/// validating the decoded selector string.
+fn parse_guest_method_list(mem: &GuestMemory, ro: u64) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let Ok(bm_raw) = mem.read_u64(ro + 32) else {
+        return out;
+    };
+    let bm = mask48(bm_raw) & !3u64;
+    if bm == 0 {
+        return out;
+    }
+    let Ok(hdr) = mem.read_bytes(bm, 8) else {
+        return out;
+    };
+    let entsize_and_flags = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let entsize = (entsize_and_flags & 0xFFFF) as u64;
+    eprintln!(
+        "[wineglass:framework] parse_guest_method_list ro=0x{ro:x} bm=0x{bm:x} entsize_and_flags=0x{entsize_and_flags:x} entsize={entsize} count={count}"
+    );
+    if count == 0 || count > 10000 || !(12..=24).contains(&entsize) {
+        eprintln!(
+            "[wineglass:framework] method list at 0x{bm:x}: suspicious entsize={entsize} count={count}, skipping"
+        );
+        return out;
+    }
+    let read_rel_or_abs = |field_addr: u64, mem: &GuestMemory| -> u64 {
+        // Relative form first: int32 offset stored at the field.
+        if let Ok(b) = mem.read_bytes(field_addr, 4) {
+            let rel = i32::from_le_bytes(b.try_into().unwrap()) as i64;
+            let target = field_addr.wrapping_add(rel as u64);
+            if target != 0 {
+                return target;
+            }
+        }
+        mem.read_u64(field_addr).map(mask48).unwrap_or(0)
+    };
+    for i in 0..count {
+        let entry = bm + 8 + (i as u64) * entsize;
+        let name_ptr = read_rel_or_abs(entry, mem);
+        let mut sel = mem.read_cstring(name_ptr, 256).unwrap_or_default();
+        if sel.is_empty() || !sel.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            // Swift relative method lists point the name field at a
+            // selector-reference slot in __DATA; dereference it once.
+            if let Ok(slot) = mem.read_u64(name_ptr) {
+                sel = mem.read_cstring(mask48(slot), 256).unwrap_or_default();
+            }
+        }
+        if sel.is_empty() || !sel.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            continue;
+        }
+        // imp is the third pointer-sized field (offset 16 absolute / 8 relative);
+        // try the entsize-derived third field first, then absolute offset 16.
+        let imp_field = if entsize >= 16 {
+            entry + entsize - 8
+        } else {
+            entry + 8
+        };
+        let imp = read_rel_or_abs(imp_field, mem);
+        if imp != 0 {
+            out.push((sel, imp));
+        }
+    }
+    out
+}
+
+/// Class name encoded in a data import symbol, e.g.
+/// `_OBJC_CLASS_$_UIWindow` -> `UIWindow`,
+/// `_OBJC_METACLASS_$_NSObject` -> `NSObject`.
+fn class_name_from_data_symbol(sym: &str) -> Option<String> {
+    for prefix in [
+        "_OBJC_CLASS_$_",
+        "__OBJC_CLASS_$_",
+        "_OBJC_METACLASS_$_",
+        "__OBJC_METACLASS_$_",
+    ] {
+        if let Some(rest) = sym.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a guest/opaque class value (registry handle, loader stub
+/// address for a `_OBJC_CLASS_$_*` data symbol, or a guest class struct
+/// address) to a class name.
+fn resolve_class_name_from_value(
+    objc: &ObjcRuntime,
+    mem: &GuestMemory,
+    addr_names: &std::collections::HashMap<u64, String>,
+    v: u64,
+) -> Option<String> {
+    if let Some(n) = objc.class_name_for_handle(v) {
+        return Some(n.to_string());
+    }
+    if let Some(sym) = addr_names.get(&v) {
+        if let Some(n) = class_name_from_data_symbol(sym) {
+            return Some(n);
+        }
+    }
+    let (n, _) = guest_objc_class_name(mem, v);
+    if !n.is_empty() {
+        return Some(n);
+    }
+    None
+}
+
+/// Decode a Swift String passed by value in a register pair: small-string
+/// inline encoding (x0/x1 bytes, tag byte 0xF0|len at [15]) or heap
+/// buffer pointer + count.
+fn decode_swift_string_pair(x0: u64, x1: u64, mem: &GuestMemory) -> String {
+    let bytes: Vec<u8> = x0
+        .to_le_bytes()
+        .iter()
+        .chain(x1.to_le_bytes().iter())
+        .copied()
+        .collect();
+    if bytes[15] & 0xF0 == 0xF0 {
+        let len = (bytes[15] & 0x0F) as usize;
+        return String::from_utf8_lossy(&bytes[..len.min(15)]).into_owned();
+    }
+    if x1 <= 1_000_000 {
+        if let Ok(b) = mem.read_bytes(x0, x1 as usize) {
+            return String::from_utf8_lossy(&b).into_owned();
+        }
+    }
+    String::new()
+}
+
+/// Read (name, class_ro) for a guest ObjC class struct address:
+/// `data` at class+32 (class_ro_t*), name char* at class_ro+24.
+fn guest_objc_class_name(mem: &GuestMemory, class_addr: u64) -> (String, u64) {
+    let Ok(data) = mem.read_u64(class_addr + 32) else {
+        return (String::new(), 0);
+    };
+    // objc_class.data carries low flag bits (FAST_DATA_MASK); clear them.
+    let ro = mask48(data) & !3u64;
+    if ro == 0 {
+        return (String::new(), 0);
+    }
+    if let Ok(np) = mem.read_u64(ro + 24) {
+        let s = mem.read_cstring(mask48(np), 256).unwrap_or_default();
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            return (s, ro);
+        }
+    }
+    (String::new(), ro)
 }
 
 /// Fallback glyph for SF Symbols used by StandardCalculator when Apple's

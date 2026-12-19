@@ -423,6 +423,23 @@ impl ObjcRuntime {
         );
         id
     }
+    /// Register an existing guest-memory address as an instance of a class
+    /// (for objects whose storage lives in guest memory, e.g. a delegate
+    /// instance allocated by the UIApplicationMain stub).
+    pub fn alloc_object_at(&mut self, addr: u64, class_name: &str) -> u64 {
+        if !self.has_class(class_name) {
+            self.register_class(class_name, Some("NSObject"), Vec::new());
+        }
+        self.objects.insert(
+            addr,
+            ObjcObject {
+                id: addr,
+                class_name: class_name.to_string(),
+            },
+        );
+        addr
+    }
+
     pub fn object_class(&self, id: u64) -> Option<&str> {
         self.objects.get(&id).map(|o| o.class_name.as_str())
     }

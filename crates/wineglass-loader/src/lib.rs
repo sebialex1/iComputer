@@ -153,8 +153,9 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
 }
 
 /// Materialize a load plan into a ready-to-run `Machine`.
-pub fn load(macho: &MachO, file_bytes: &[u8], stubs: StubRegistry) -> Result<Machine> {
+pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result<Machine> {
     let plan = build_plan(macho, &stubs)?;
+    stubs.set_resolved_imports(&plan.resolved_imports);
     let mut memory = GuestMemory::new();
 
     // Map stub region + stack.
