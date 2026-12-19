@@ -4,6 +4,8 @@
 //! required. Encrypted images (cryptid != 0) are rejected explicitly; this
 //! crate never attempts decryption or DRM bypass.
 
+mod eager_function;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -128,6 +130,7 @@ pub struct Section {
     pub addr: u64,
     pub size: u64,
     pub offset: u32,
+    pub align: u32,
     pub flags: u32,
     pub reserved1: u32,
     pub reserved2: u32,
@@ -194,6 +197,7 @@ pub struct MachO {
     pub has_dyld_info: bool,
     pub platform: Option<u32>,
     pub load_command_count: usize,
+    eager_functions: BTreeMap<String, eager_function::Candidate>,
 }
 
 impl MachO {
@@ -439,14 +443,18 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
     let mut libraries: Vec<String> = Vec::new();
+    let mut function_metadata_commands_ok = true;
     let mut entry_point: Option<u64> = None;
     let mut platform = None;
     let mut encryption: Option<EncryptionInfo> = None;
     let mut has_chained_fixups = false;
     let mut chained_fixups_range: Option<(usize, usize)> = None;
     let mut dyld: Option<DyldInfoRanges> = None;
+    let mut dyld_command_count = 0usize;
     let mut symtab = Symtab::default();
+    let mut symtab_command_count = 0usize;
     let mut dysymtab = Dysymtab::default();
+    let mut dysymtab_command_count = 0usize;
     let mut have_dysymtab = false;
 
     let mut cursor = 32usize;
@@ -461,6 +469,19 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                 cmdsize: cmdsize as u32,
             });
         }
+        // Some alternate dylib commands aren't represented in this parser's
+        // ordinal list. Even an earlier unmodeled dependency would change
+        // the owner of the ordinal. Deny only optional certification here.
+        let alternate = matches!(
+            cmd & 0x7fff_ffff,
+            0x6 | 0x7 | 0xd | 0x10 | 0x18 | 0x1f | 0x20 | 0x23 | 0x27
+        );
+        let unmodeled_required = cmd & 0x8000_0000 != 0
+            && !matches!(
+                cmd,
+                LC_DYLD_INFO_ONLY | LC_MAIN | LC_DYLD_EXPORTS_TRIE | 0x8000_001c
+            );
+        function_metadata_commands_ok &= !alternate && !unmodeled_required;
         match cmd {
             LC_SEGMENT_64 => {
                 if cmdsize < 72 {
@@ -491,6 +512,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                         addr: r.u64le(soff + 32),
                         size: r.u64le(soff + 40),
                         offset: r.u32le(soff + 48),
+                        align: r.u32le(soff + 52),
                         flags: r.u32le(soff + 64),
                         reserved1: r.u32le(soff + 68),
                         reserved2: r.u32le(soff + 72),
@@ -528,11 +550,20 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                     // name offset is relative to the load command start.
                     let lib_name = r.cstr(cursor + name_off)?;
                     if cmd != LC_ID_DYLIB {
+                        function_metadata_commands_ok &= cmd == LC_LOAD_DYLIB
+                            && name_off >= 24
+                            && name_off
+                                .checked_add(lib_name.len())
+                                .is_some_and(|end| end < cmdsize);
                         libraries.push(lib_name);
                     }
+                } else {
+                    function_metadata_commands_ok = false;
                 }
             }
             LC_SYMTAB => {
+                symtab_command_count += 1;
+                function_metadata_commands_ok &= cmdsize >= 24;
                 r.need(cursor, 24, "symtab_command")?;
                 symtab = Symtab {
                     symoff: r.u32le(cursor + 8) as usize,
@@ -542,6 +573,8 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                 };
             }
             LC_DYSYMTAB => {
+                dysymtab_command_count += 1;
+                function_metadata_commands_ok &= cmdsize >= 80;
                 r.need(cursor, 80, "dysymtab_command")?;
                 // After cmd/cmdsize: ilocalsym is field 0. indirectsymoff is
                 // field 12 (offset 8 + 12*4), nindirectsyms field 13.
@@ -552,6 +585,8 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
                 have_dysymtab = true;
             }
             LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                dyld_command_count += 1;
+                function_metadata_commands_ok &= cmdsize >= 48;
                 r.need(cursor, 48, "dyld_info_command")?;
                 let get = |field: usize| r.u32le(cursor + field) as usize;
                 dyld = Some(DyldInfoRanges {
@@ -610,6 +645,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
 
     // ---- Symbols (nlist_64: n_strx u32, n_type u8, n_sect u8, n_desc u16, n_value u64) ----
     let mut symbols: Vec<Symbol> = Vec::new();
+    let mut raw_nlist = Vec::new();
     if symtab.nsyms > 0 && symtab.symoff > 0 {
         for i in 0..symtab.nsyms {
             let soff = symtab.symoff + i * 16;
@@ -617,6 +653,8 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
             let n_strx = r.u32le(soff) as usize;
             let n_type = r.u8_at(soff + 4);
             let n_sect = r.u8_at(soff + 5);
+            let n_desc = (r.u32le(soff + 4) >> 16) as u16;
+            raw_nlist.push((n_type, n_desc));
             let n_value = r.u64le(soff + 8);
             let name = if n_strx == 0 {
                 String::new()
@@ -661,6 +699,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     }
 
     // Dyld bind / lazy / weak opcodes.
+    let mut complete_eager_bindings = false;
     if let Some(info) = &dyld {
         for (range, kind) in [
             (info.bind, ImportKind::Bind),
@@ -668,7 +707,12 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
             (info.lazy_bind, ImportKind::LazyBind),
         ] {
             if range.1 > 0 {
-                decode_bind_stream(&r, range.0, range.1, kind, &segments, &mut imports)?;
+                let complete =
+                    decode_bind_stream(&r, range.0, range.1, kind, &segments, &mut imports)?;
+                if kind == ImportKind::Bind {
+                    complete_eager_bindings =
+                        complete && info.weak_bind.1 == 0 && info.lazy_bind.1 == 0;
+                }
             }
         }
     }
@@ -747,6 +791,26 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
     };
     let _ = BTreeMap::<u32, u32>::new(); // (keeps std imports minimal / future use)
 
+    // The existing import list remains unchanged. This optional evidence
+    // can't enable anything on flattened namespaces or incompletely modeled
+    // lazy, weak and chained binding formats.
+    let flags = r.u32le(24);
+    let eager_functions = if file_type == 2
+        && flags & 0x180 == 0x80
+        && !has_chained_fixups
+        && function_metadata_commands_ok
+        && dyld_command_count == 1
+        && symtab_command_count == 1
+        && dysymtab_command_count == 1
+        && complete_eager_bindings
+    {
+        eager_function::candidates(
+            &r, &sections, &segments, &indirect, &symbols, &raw_nlist, &libraries,
+        )
+    } else {
+        BTreeMap::new()
+    };
+
     Ok(MachO {
         arch_name,
         cpu_type,
@@ -766,6 +830,7 @@ fn parse_thin(data: &[u8], base: usize, is_fat: bool) -> Result<MachO> {
         has_dyld_info: dyld.is_some(),
         platform,
         load_command_count: ncmds,
+        eager_functions,
     })
 }
 
@@ -966,7 +1031,8 @@ fn decode_bind_stream(
     kind: ImportKind,
     segments: &[Segment],
     out: &mut Vec<Import>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut certifiable = true;
     let mut pc = off;
     let end = off.saturating_add(size);
     let mut seg_index: usize = 0;
@@ -995,7 +1061,18 @@ fn decode_bind_stream(
         let imm = (byte & 0x0F) as i64;
         pc += 1;
         match opcode {
-            0x00 => break,                 // DONE
+            0x00 => {
+                // Leave binding unchanged; only certify a fully consumed
+                // single stream with a well-formed terminator and zero padding.
+                let trailing = r
+                    .base
+                    .checked_add(pc)
+                    .zip(r.base.checked_add(end))
+                    .and_then(|(start, end)| r.data.get(start..end));
+                return Ok(certifiable
+                    && byte == 0
+                    && trailing.is_some_and(|tail| tail.iter().all(|&b| b == 0)));
+            }
             0x10 => library_ordinal = imm, // SET_DYLIB_ORDINAL_IMM
             0x20 => {
                 let (v, next) = r.uleb(pc)?;
@@ -1005,10 +1082,13 @@ fn decode_bind_stream(
             0x30 => library_ordinal = imm - 16, // SET_DYLIB_SPECIAL_IMM (sign-extended low nibble)
             0x40 => {
                 // SET_SYMBOL_TRAILING_FLAGS_IMM: flags in imm, cstring follows.
+                certifiable &= imm == 0;
                 symbol_name = r.cstr(pc)?;
                 pc += symbol_name.len() + 1;
             }
-            0x50 => {} // SET_TYPE_IMM
+            0x50 => {
+                certifiable &= imm == 1;
+            } // SET_TYPE_IMM: pointer only
             0x60 => {
                 let (v, next) = r.sleb(pc)?;
                 addend = v;
@@ -1022,11 +1102,19 @@ fn decode_bind_stream(
             }
             0x80 => {
                 let (v, next) = r.uleb(pc)?;
+                certifiable &= seg_offset.checked_add(v).is_some();
                 seg_offset = seg_offset.wrapping_add(v);
                 pc = next;
             }
             0x90 => {
                 // DO_BIND
+                certifiable &= segments.get(seg_index).is_some_and(|s| {
+                    seg_offset.checked_add(8).is_some_and(|end| end <= s.vmsize)
+                        && s.vmaddr
+                            .checked_add(seg_offset)
+                            .and_then(|at| at.checked_add(8))
+                            .is_some()
+                });
                 out.push(Import {
                     name: symbol_name.clone(),
                     library_ordinal,
@@ -1037,6 +1125,7 @@ fn decode_bind_stream(
                 seg_offset = seg_offset.wrapping_add(8);
             }
             0xA0 => {
+                certifiable = false;
                 out.push(Import {
                     name: symbol_name.clone(),
                     library_ordinal,
@@ -1049,6 +1138,7 @@ fn decode_bind_stream(
                 pc = next;
             }
             0xB0 => {
+                certifiable = false;
                 out.push(Import {
                     name: symbol_name.clone(),
                     library_ordinal,
@@ -1059,6 +1149,7 @@ fn decode_bind_stream(
                 seg_offset = seg_offset.wrapping_add((imm as u64) * 8).wrapping_add(8);
             }
             0xC0 => {
+                certifiable = false;
                 let (count, next) = r.uleb(pc)?;
                 let (skip, next2) = r.uleb(next)?;
                 pc = next2;
@@ -1084,7 +1175,7 @@ fn decode_bind_stream(
             break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

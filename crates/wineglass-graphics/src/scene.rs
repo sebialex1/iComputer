@@ -31,6 +31,35 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureWrap {
+    ClampToEdge,
+    Repeat,
+    MirrorRepeat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureFilter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureSampler {
+    /// GLES axes S (horizontal) and T (vertical), kept independent.
+    pub wrap: [TextureWrap; 2],
+    pub min: TextureFilter,
+    pub mag: TextureFilter,
+}
+
+impl TextureSampler {
+    pub const LEGACY: Self = Self {
+        wrap: [TextureWrap::ClampToEdge; 2],
+        min: TextureFilter::Linear,
+        mag: TextureFilter::Linear,
+    };
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vertex {
     pub pos: [f32; 2],
@@ -42,6 +71,10 @@ pub struct Vertex {
 pub struct Draw {
     pub vertices: Vec<Vertex>,
     pub texture: Option<std::sync::Arc<Texture>>,
+    /// Snapshot from the guest draw, unaffected by later texture parameters.
+    pub sampler: Option<TextureSampler>,
+    /// Color-only line draws using GLES SRC_ALPHA, ONE.
+    pub additive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

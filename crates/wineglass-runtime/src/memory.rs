@@ -1,3 +1,7 @@
+mod code_cache;
+#[cfg(test)]
+mod mapping_perf;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -27,17 +31,23 @@ pub type MemResult<T> = Result<T, MemoryError>;
 #[derive(Debug, Default)]
 pub struct GuestMemory {
     pub(crate) reservation: Option<(u64, usize)>,
-    // Direct-mapped instruction pages, indexed by guest page number.
-    // Writes invalidate only the matching page, including self-modifying code.
-    code: [Option<(u64, Box<[u32; 1024]>)>; 32],
+    code: code_cache::CodeCache,
+    #[cfg(test)]
+    code_cache_fills: u64,
     pages: HashMap<u64, Box<[u8; 4096]>>,
     mapped: Vec<(u64, u64)>, // [start, end)
+    scratch: HashMap<u64, u64>,
 }
 
 impl GuestMemory {
     pub fn new() -> Self {
         Self::default()
     }
+    #[cfg(test)]
+    pub(crate) fn code_cache_fill_count(&self) -> u64 {
+        self.code_cache_fills
+    }
+
     pub fn map_region(&mut self, start: u64, size: u64) {
         if size == 0 {
             return;
@@ -46,6 +56,61 @@ impl GuestMemory {
         self.mapped.push((start, end));
         self.mapped.sort();
     }
+    /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
+    pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
+        const START: u64 = 0x6000_0000;
+        const END: u64 = 0x6800_0000;
+        let round = |value: u64| {
+            value
+                .checked_add(PAGE_SIZE - 1)
+                .map(|v| v & !(PAGE_SIZE - 1))
+        };
+        let size = round(len.max(1))?;
+        let mut start = START;
+        for &(lo, hi) in &self.mapped {
+            if hi <= start {
+                continue;
+            }
+            if start.checked_add(size)? <= lo {
+                break;
+            }
+            start = round(hi)?;
+        }
+        let end = start.checked_add(size)?;
+        if end > END {
+            return None;
+        }
+        self.map_region(start, size);
+        self.scratch.insert(start, end);
+        Some(start)
+    }
+
+    pub(crate) fn is_scratch_base(&self, base: u64) -> bool {
+        self.scratch.contains_key(&base)
+    }
+
+    /// Revoke only storage allocated by allocate_scratch.
+    pub fn release_scratch(&mut self, start: u64) {
+        let Some(end) = self.scratch.remove(&start) else {
+            return;
+        };
+        let idx = self
+            .mapped
+            .binary_search(&(start, end))
+            .expect("live scratch region");
+        self.mapped.remove(idx);
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            self.pages.remove(&page);
+            self.code.invalidate(page / PAGE_SIZE);
+        }
+        if self
+            .reservation
+            .is_some_and(|(a, n)| a < end && a.saturating_add(n as u64) > start)
+        {
+            self.reservation = None;
+        }
+    }
+
     pub fn is_mapped(&self, addr: u64, len: u64) -> bool {
         let end = match addr.checked_add(len) {
             Some(e) => e,
@@ -71,10 +136,7 @@ impl GuestMemory {
             }
         }
         while !data.is_empty() {
-            let slot = &mut self.code[(addr as usize >> 12) & 31];
-            if slot.as_ref().is_some_and(|(tag, _)| *tag == addr >> 12) {
-                *slot = None;
-            }
+            self.code.invalidate(addr / PAGE_SIZE);
             let page = addr & !(PAGE_SIZE - 1);
             let off = (addr - page) as usize;
             let n = (4096 - off).min(data.len());
@@ -108,40 +170,64 @@ impl GuestMemory {
         }
         Ok(out)
     }
+    /// Search a validated guest byte range without copying it. Unallocated
+    /// pages inside a mapped range read as zero, just like `read_bytes`.
+    pub(crate) fn find_byte(
+        &self,
+        addr: u64,
+        len: u64,
+        from: u64,
+        needle: u8,
+    ) -> MemResult<Option<u64>> {
+        if len != 0 && !self.is_mapped(addr, len) {
+            return Err(MemoryError::Unmapped { addr, len });
+        }
+        let mut index = from;
+        while index < len {
+            let at = addr + index;
+            let base = at & !(PAGE_SIZE - 1);
+            let offset = at - base;
+            let count = (len - index).min(PAGE_SIZE - offset);
+            match self.pages.get(&base) {
+                Some(page) => {
+                    let bytes = &page[offset as usize..(offset + count) as usize];
+                    if let Some(i) = bytes.iter().position(|&b| b == needle) {
+                        return Ok(Some(index + i as u64));
+                    }
+                }
+                None if needle == 0 => return Ok(Some(index)),
+                None => {}
+            }
+            index += count;
+        }
+        Ok(None)
+    }
     #[inline]
     pub fn instruction(&mut self, pc: u64) -> MemResult<u32> {
         if pc & 3 != 0 {
             return self.read_u32(pc);
         }
-        let tag = pc >> 12;
-        let slot = tag as usize & 31;
-        let index = (pc as usize & 4095) >> 2;
-        if let Some((id, words)) = &self.code[slot] {
-            if tag == *id {
-                return Ok(words[index]);
-            }
+        let tag = pc / PAGE_SIZE;
+        let index = ((pc % PAGE_SIZE) / 4) as usize;
+        if let Some(word) = self.code.get(tag, index) {
+            return Ok(word);
         }
-        let base = tag << 12;
+        let base = tag * PAGE_SIZE;
         if !self.is_mapped(base, PAGE_SIZE) {
             return self.read_u32(pc);
         }
         let Some(page) = self.pages.get(&base) else {
             return Ok(0);
         };
-        let mut words = Box::new([0; 1024]);
-        for (word, bytes) in words.iter_mut().zip(page.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        #[cfg(test)]
+        {
+            self.code_cache_fills += 1;
         }
-        let result = words[index];
-        self.code[slot] = Some((tag, words));
-        Ok(result)
+        Ok(self.code.fill(tag, index, page))
     }
 
-    fn scalar<const N: usize>(&self, addr: u64) -> MemResult<[u8; N]> {
+    pub(crate) fn read_array<const N: usize>(&self, addr: u64) -> MemResult<[u8; N]> {
         let offset = addr as usize & 4095;
-        if offset + N > 4096 {
-            return Ok(self.read_bytes(addr, N)?.try_into().unwrap());
-        }
         if !self.is_mapped(addr, N as u64) {
             return Err(MemoryError::Unmapped {
                 addr,
@@ -149,16 +235,48 @@ impl GuestMemory {
             });
         }
         let mut bytes = [0; N];
-        if let Some(page) = self.pages.get(&(addr & !4095)) {
-            bytes.copy_from_slice(&page[offset..offset + N]);
+        if offset + N <= 4096 {
+            if let Some(page) = self.pages.get(&(addr & !4095)) {
+                bytes.copy_from_slice(&page[offset..offset + N]);
+            }
+        } else {
+            // Validate the entire operand above, then copy mapped portions
+            // in order. Never allocate a host Vec for a scalar/SIMD access.
+            let mut cursor = addr;
+            let mut rest = bytes.as_mut_slice();
+            while !rest.is_empty() {
+                let offset = cursor as usize & 4095;
+                let len = rest.len().min(4096 - offset);
+                if let Some(page) = self.pages.get(&(cursor & !4095)) {
+                    rest[..len].copy_from_slice(&page[offset..offset + len]);
+                }
+                rest = &mut rest[len..];
+                cursor += len as u64;
+            }
         }
         Ok(bytes)
     }
+    pub fn read_u8(&self, addr: u64) -> MemResult<u8> {
+        Ok(self.read_array::<1>(addr)?[0])
+    }
     pub fn read_u32(&self, addr: u64) -> MemResult<u32> {
-        Ok(u32::from_le_bytes(self.scalar(addr)?))
+        Ok(u32::from_le_bytes(self.read_array(addr)?))
     }
     pub fn read_u64(&self, addr: u64) -> MemResult<u64> {
-        Ok(u64::from_le_bytes(self.scalar(addr)?))
+        Ok(u64::from_le_bytes(self.read_array(addr)?))
+    }
+    pub(crate) fn read_u128(&self, addr: u64) -> MemResult<u128> {
+        Ok(u128::from_le_bytes(self.read_array(addr)?))
+    }
+    #[inline]
+    pub(crate) fn read_scalar(&self, addr: u64, width: usize) -> MemResult<u64> {
+        match width {
+            1 => self.read_u8(addr).map(u64::from),
+            2 => Ok(u64::from(u16::from_le_bytes(self.read_array(addr)?))),
+            4 => self.read_u32(addr).map(u64::from),
+            8 => self.read_u64(addr),
+            _ => unreachable!("only fixed register operand widths are supported"),
+        }
     }
     pub fn write_u32(&mut self, addr: u64, v: u32) -> MemResult<()> {
         self.write_bytes(addr, &v.to_le_bytes())
@@ -174,11 +292,11 @@ impl GuestMemory {
             if out.len() >= max {
                 break;
             }
-            let b = self.read_bytes(cur, 1)?;
-            if b[0] == 0 {
+            let [b] = self.read_array::<1>(cur)?;
+            if b == 0 {
                 break;
             }
-            out.push(b[0]);
+            out.push(b);
             cur += 1;
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
@@ -199,4 +317,115 @@ fn code_cache_tracks_writes_and_aliases() {
     m.write_u64(0x1ffd, 99).unwrap();
     assert_eq!(m.read_u64(0x1ffd).unwrap(), 99);
     assert!(m.instruction(0).is_err());
+}
+
+#[test]
+fn cstring_preserves_lossy_utf8_and_cap_across_adjacent_pages() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, PAGE_SIZE);
+    m.map_region(0x2000, PAGE_SIZE);
+    m.write_bytes(0x1ffe, &[b'a', 0xc3]).unwrap();
+    m.write_bytes(0x2000, &[0xa9, 0xff, 0, b'z']).unwrap();
+    assert_eq!(m.read_cstring(0x1ffe, 8).unwrap(), "aé\u{fffd}");
+    assert_eq!(m.read_cstring(0x1ffe, 3).unwrap(), "aé");
+    assert_eq!(m.read_cstring(0x1ffe, 2).unwrap(), "a\u{fffd}");
+}
+
+#[test]
+fn cstring_stops_at_cap_or_first_unmapped_byte() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x2000, PAGE_SIZE);
+    assert_eq!(m.read_cstring(0x2000, 8).unwrap(), "");
+    m.write_bytes(0x2ffe, b"xy").unwrap();
+    assert_eq!(m.read_cstring(0x2ffe, 2).unwrap(), "xy");
+    assert_eq!(
+        m.read_cstring(0x2ffe, 3),
+        Err(MemoryError::Unmapped {
+            addr: 0x3000,
+            len: 1
+        }),
+    );
+    assert_eq!(m.read_cstring(u64::MAX, 0).unwrap(), "");
+}
+
+#[test]
+fn same_set_guest_code_pages_fill_once_each_in_an_alternating_loop() {
+    let a = 0x1000;
+    let b = a + (32 * PAGE_SIZE);
+    let mut m = GuestMemory::new();
+    m.map_region(a, PAGE_SIZE);
+    m.map_region(b, PAGE_SIZE);
+    m.write_u32(a, 0x9100_0400).unwrap();
+    m.write_u32(b, 0xd65f_03c0).unwrap();
+    for _ in 0..8 {
+        assert_eq!(m.instruction(a).unwrap(), 0x9100_0400);
+        assert_eq!(m.instruction(b).unwrap(), 0xd65f_03c0);
+    }
+    assert_eq!(
+        m.code_cache_fill_count(),
+        2,
+        "same-set pages should stay hot"
+    );
+}
+
+#[test]
+fn code_cache_cross_page_writes_do_not_evict_distinct_alias_tags() {
+    let a = 0x1000;
+    let b = a + (32 * PAGE_SIZE);
+    let mut m = GuestMemory::new();
+    m.map_region(a, PAGE_SIZE * 2);
+    m.map_region(b, PAGE_SIZE * 2);
+    m.write_u32(a + PAGE_SIZE - 4, 0x1122_3344).unwrap();
+    m.write_u32(a + PAGE_SIZE, 0x4455_6677).unwrap();
+    m.write_u32(b + PAGE_SIZE - 4, 0x1000_1000).unwrap();
+    m.write_u32(b + PAGE_SIZE, 0x2000_2000).unwrap();
+    for (pc, word) in [
+        (a + PAGE_SIZE - 4, 0x1122_3344),
+        (a + PAGE_SIZE, 0x4455_6677),
+        (b + PAGE_SIZE - 4, 0x1000_1000),
+        (b + PAGE_SIZE, 0x2000_2000),
+    ] {
+        assert_eq!(m.instruction(pc).unwrap(), word);
+    }
+    assert_eq!(m.code_cache_fill_count(), 4);
+    m.write_u32(a + PAGE_SIZE - 2, 0xddcc_bbaa).unwrap();
+    assert_eq!(m.instruction(b + PAGE_SIZE - 4).unwrap(), 0x1000_1000);
+    assert_eq!(m.instruction(b + PAGE_SIZE).unwrap(), 0x2000_2000);
+    assert_eq!(
+        m.code_cache_fill_count(),
+        4,
+        "write only invalidates exact tags"
+    );
+    assert_eq!(m.instruction(a + PAGE_SIZE - 4).unwrap(), 0xbbaa_3344);
+    assert_eq!(m.instruction(a + PAGE_SIZE).unwrap(), 0x4455_ddcc);
+    assert_eq!(m.code_cache_fill_count(), 6);
+}
+
+#[test]
+fn code_cache_release_and_reuse_does_not_restore_stale_code_or_alias() {
+    let mut m = GuestMemory::new();
+    let a = m.allocate_scratch(PAGE_SIZE).unwrap();
+    let b = a + (32 * PAGE_SIZE);
+    m.map_region(b, PAGE_SIZE);
+    m.write_u32(a, 0x9100_0400).unwrap();
+    m.write_u32(b, 0xd65f_03c0).unwrap();
+    assert_eq!(m.instruction(a).unwrap(), 0x9100_0400);
+    assert_eq!(m.instruction(b).unwrap(), 0xd65f_03c0);
+    m.release_scratch(a);
+    assert!(matches!(
+        m.instruction(a),
+        Err(MemoryError::Unmapped { .. })
+    ));
+    assert_eq!(m.instruction(b).unwrap(), 0xd65f_03c0);
+    assert_eq!(m.code_cache_fill_count(), 2, "alias survives revocation");
+    assert_eq!(m.allocate_scratch(PAGE_SIZE), Some(a));
+    assert_eq!(
+        m.instruction(a).unwrap(),
+        0,
+        "fresh sparse page has no old code"
+    );
+    m.write_u32(a, 0x5280_0540).unwrap();
+    assert_eq!(m.instruction(a).unwrap(), 0x5280_0540);
+    assert_eq!(m.instruction(b).unwrap(), 0xd65f_03c0);
+    assert_eq!(m.code_cache_fill_count(), 3);
 }

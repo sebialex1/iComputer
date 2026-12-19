@@ -6,14 +6,21 @@
 //!   (`169.254/16`, `fe80::/10`), multicast, or unspecified addresses are
 //!   BLOCKED unless `NetworkPolicy::allow_local_network` is explicitly enabled
 //!   (CLI flag `--allow-local-network`).
-//! - Redirect targets are re-validated against `NetworkPolicy` on every hop.
-//! - HTTPS uses host TLS with certificate validation always enabled.
+//! - Plain HTTP redirect targets are re-validated against `NetworkPolicy` on every hop.
+//! - HTTPS pins the policy-validated destination, verifies certificates, and rejects redirects.
+
+mod readiness;
+pub use readiness::TcpReady;
+mod tcp;
+pub use tcp::{BoundedTcp, DarwinNetError, TcpAccess, TcpFamily, TcpStatus, TCP_IO_MAX};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::process::Command;
+pub mod bounded_dns;
+mod https;
+pub mod public_route;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -195,6 +202,39 @@ pub fn validate_target(
     Ok(addrs)
 }
 
+/// Strict opt-in guest web transport: HTTPS only, with the public route
+/// verified before dialing. Never enters legacy HTTP or redirect handling.
+pub fn execute_public_https(req: &HttpRequest) -> Result<HttpResponse, NetworkError> {
+    execute_public_https_with_host_policy(req, |_, _| true)
+}
+
+/// Public HTTPS with a caller-provided, pre-DNS canonical hostname/port gate.
+pub fn execute_public_https_with_host_policy(
+    req: &HttpRequest,
+    authorize_host: impl FnOnce(&str, u16) -> bool,
+) -> Result<HttpResponse, NetworkError> {
+    if !req
+        .url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err(NetworkError::BlockedByPolicy(
+            "public guest web transport requires HTTPS".into(),
+        ));
+    }
+    https::execute_scoped(
+        https::Request {
+            url: &req.url,
+            method: &req.method,
+            headers: &req.headers,
+            body: &req.body,
+            timeout: Duration::from_secs(req.timeout_secs),
+            policy: NetworkPolicy::default(),
+        },
+        authorize_host,
+    )
+}
+
 /// Execute a mediated HTTP or HTTPS request (GET/POST, headers, body, redirects).
 pub fn execute_http(
     req: &HttpRequest,
@@ -206,13 +246,21 @@ pub fn execute_http(
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
 
     for _hop in 0..=5 {
+        if current_url
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        {
+            return https::execute(https::Request {
+                url: &current_url,
+                method: &method,
+                headers: &req.headers,
+                body: &body,
+                timeout,
+                policy,
+            });
+        }
         let parsed = ParsedUrl::parse(&current_url)?;
         let addrs = validate_target(&parsed.host, parsed.port, policy)?;
-
-        if parsed.scheme == "https" {
-            // Host TLS via system curl with certificate verification always ON.
-            return execute_https_curl(&current_url, &method, &req.headers, &body, timeout);
-        }
 
         let resp = execute_plain_http(&parsed, &addrs[0], &method, &req.headers, &body, timeout)?;
         if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
@@ -339,66 +387,6 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn execute_https_curl(
-    url: &str,
-    method: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-    timeout: Duration,
-) -> Result<HttpResponse, NetworkError> {
-    // Certificate validation is strictly enabled (never pass -k / --insecure).
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--include",
-        "--location",
-        "--max-redirs",
-        "5",
-        "--compressed",
-        "--proto",
-        "=https",
-        "--tlsv1.2",
-        "--max-time",
-        &timeout.as_secs().max(1).to_string(),
-        "-X",
-        method,
-    ]);
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
-    }
-    if !body.is_empty() {
-        cmd.arg("--data-binary")
-            .arg(String::from_utf8_lossy(body).as_ref());
-    }
-    cmd.arg(url);
-    let out = cmd
-        .output()
-        .map_err(|e| NetworkError::TlsUnavailable(e.to_string()))?;
-    if !out.status.success() {
-        return Err(NetworkError::Io(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    // In case of redirects, curl --include emits multiple header blocks; take the last.
-    let raw = &out.stdout;
-    let mut last_start = 0usize;
-    let mut i = 0usize;
-    while i + 4 <= raw.len() {
-        if &raw[i..i + 4] == b"\r\n\r\n" {
-            let next = i + 4;
-            if raw[next..].starts_with(b"HTTP/") {
-                last_start = next;
-                i = next;
-                continue;
-            }
-            break;
-        }
-        i += 1;
-    }
-    parse_http_response(&raw[last_start..])
-}
-
 /// Mediated guest BSD socket table.
 #[derive(Default)]
 pub struct SocketTable {
@@ -464,6 +452,27 @@ impl SocketTable {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn public_guest_web_entry_never_enters_plain_http_or_other_schemes() {
+        for url in [
+            "http://127.0.0.1:1/",
+            "HtTp://93.184.216.34/",
+            "file:///test",
+            "ftp://93.184.216.34/",
+            "not a URL",
+        ] {
+            assert_eq!(
+                execute_public_https(&HttpRequest::get(url)).unwrap_err(),
+                NetworkError::BlockedByPolicy("public guest web transport requires HTTPS".into()),
+            );
+        }
+        // Allowed scheme gets the strict HTTPS validator, not a bypass.
+        assert!(matches!(
+            execute_public_https(&HttpRequest::get("HTTPS://127.0.0.1/")),
+            Err(NetworkError::BlockedByPolicy(_))
+        ));
+    }
 
     #[test]
     fn blocks_localhost_by_default_and_allows_with_flag() {
