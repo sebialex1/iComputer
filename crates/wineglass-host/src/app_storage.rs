@@ -581,24 +581,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn app_storage_rejects_reparse_directories_and_files() {
+    fn app_storage_rejects_file_symlinks() {
         use std::os::windows::fs::symlink_file;
         let f = Fixture::new();
         let outside = f.0.join("not-a-guest-save-directory");
         fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("test-save.dat"), b"unaltered").unwrap();
+        let target = outside.join("test-save.dat");
+        fs::write(&target, b"unaltered").unwrap();
         let file_link = f.0.join("Documents/test-save.dat");
-        match symlink_file(outside.join("test-save.dat"), &file_link) {
+        match symlink_file(&target, &file_link) {
             Ok(()) => {
                 assert!(read(&f.0, DOCUMENT).is_err());
                 assert!(atomic_write(&f.0, DOCUMENT, b"replacement").is_err());
+                assert_eq!(fs::read(&target).unwrap(), b"unaltered");
                 fs::remove_file(file_link).unwrap();
             }
             Err(e) if e.raw_os_error() == Some(1314) => {
-                eprintln!("Windows file-symlink fixture lacks permission; testing a directory junction instead");
+                eprintln!("Windows file-symlink fixture lacks permission; directory junction is tested separately");
             }
             Err(e) => panic!("could not create fixture symlink: {e}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_storage_rejects_directory_junctions() {
+        // Use a fresh fixture: a rejected file write can leave the reserved
+        // storage lock in its Documents folder, so it cannot be reused here.
+        let f = Fixture::new();
+        let outside = f.0.join("not-a-guest-save-directory");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("test-save.dat"), b"unaltered").unwrap();
         fs::remove_dir(f.0.join("Documents")).unwrap();
         junction_fixture(&f.0.join("Documents"), &outside).unwrap();
         assert_eq!(
