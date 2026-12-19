@@ -263,12 +263,25 @@ impl FrameworkState {
         const SAFE_TOP: f32 = 47.0;
         const SAFE_BOTTOM: f32 = 34.0;
 
-        let active: Vec<LayoutConstraintInfo> = self
+        let mut active: Vec<LayoutConstraintInfo> = self
             .constraints
             .values()
             .copied()
             .filter(|c| c.active)
             .collect();
+
+        // Resolve dimensions and starting edges before trailing/bottom anchors.
+        use LayoutAnchorAttr::*;
+        active.sort_by_key(|c| match c.first.attr {
+            Width | Height => 0,
+            Leading | Top => 1,
+            Trailing | Bottom => 2,
+        });
+        let has = |id, attr| {
+            active
+                .iter()
+                .any(|c| c.first.owner_id == id && c.first.attr == attr)
+        };
 
         // Two passes handle simple anchor chains (e.g. expression above display).
         for _ in 0..2 {
@@ -299,13 +312,15 @@ impl FrameworkState {
                 match c.first.attr {
                     LayoutAnchorAttr::Leading => f.x = rhs,
                     LayoutAnchorAttr::Trailing => {
-                        if rhs > f.x {
+                        if has(c.first.owner_id, Width) && !has(c.first.owner_id, Leading) {
+                            f.x = rhs - f.width;
+                        } else if rhs > f.x {
                             f.width = rhs - f.x;
                         }
                     }
                     LayoutAnchorAttr::Top => f.y = rhs,
                     LayoutAnchorAttr::Bottom => {
-                        if f.height > 0.0 {
+                        if f.height > 0.0 && !has(c.first.owner_id, Top) {
                             f.y = rhs - f.height;
                         } else if rhs > f.y {
                             f.height = rhs - f.y;
@@ -327,7 +342,20 @@ impl FrameworkState {
             .filter(|v| v.kind == ViewKind::StackView && !v.arranged_subviews.is_empty())
             .map(|v| v.id)
             .collect();
-        for sid in stack_ids {
+        // Each row needs its parent stack's final frame before sizing its buttons.
+        let nested: std::collections::HashSet<_> = stack_ids
+            .iter()
+            .flat_map(|id| self.views[id].arranged_subviews.iter().copied())
+            .collect();
+        let mut pending: Vec<_> = stack_ids
+            .into_iter()
+            .filter(|id| !nested.contains(id))
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(sid) = pending.pop() {
+            if !visited.insert(sid) {
+                continue;
+            }
             let (frame, axis, spacing, children) = {
                 let sv = &self.views[&sid];
                 (
@@ -337,6 +365,11 @@ impl FrameworkState {
                     sv.arranged_subviews.clone(),
                 )
             };
+            pending.extend(children.iter().copied().filter(|id| {
+                self.views.get(id).is_some_and(|v| {
+                    v.kind == ViewKind::StackView && !v.arranged_subviews.is_empty()
+                })
+            }));
             let n = children.len() as f32;
             let total_gap = spacing * (n - 1.0).max(0.0);
             if axis == 0 {
@@ -2268,6 +2301,52 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    // Inline numeric strings use UTF-8 byte offsets in the high bits of String.Index.
+    registry.register(
+        "$sSS5index6beforeSS5IndexVAD_tF",
+        stub_handler(|a, mem, _| {
+            let text = decode_swift_string_pair(a.args[1], a.args[2], mem);
+            let prefix = text.get(..(a.args[0] >> 16) as usize).unwrap_or_default();
+            let pos = prefix.char_indices().next_back().map_or(0, |(i, _)| i);
+            StubOutcome::Return((pos as u64) << 16 | 7)
+        }),
+    );
+    registry.register(
+        "$sSS6remove2atSJSS5IndexV_tF",
+        stub_handler(|a, mem, _| {
+            let addr = a.all_regs[20];
+            let mut text = decode_swift_string_pair(
+                mem.read_u64(addr).unwrap_or(0),
+                mem.read_u64(addr + 8).unwrap_or(0),
+                mem,
+            );
+            let pos = (a.args[0] >> 16) as usize;
+            if pos >= text.len() || !text.is_char_boundary(pos) {
+                return StubOutcome::Return2(0, 0);
+            }
+            let removed = text.remove(pos);
+            if let Some((lo, hi)) = encode_swift_small_string(&text) {
+                let _ = mem.write_u64(addr, lo);
+                let _ = mem.write_u64(addr + 8, hi);
+            }
+            let (lo, hi) = encode_swift_small_string(&removed.to_string()).unwrap();
+            StubOutcome::Return2(lo, hi)
+        }),
+    );
+    registry.register(
+        "$sSy10FoundationE8containsySbqd__SyRd__lF",
+        stub_handler(|a, mem, _| {
+            // Generic StringProtocol arguments are passed indirectly.
+            let read = |addr: u64| {
+                decode_swift_string_pair(
+                    mem.read_u64(addr).unwrap_or(0),
+                    mem.read_u64(addr + 8).unwrap_or(0),
+                    mem,
+                )
+            };
+            StubOutcome::Return(read(a.all_regs[20]).contains(&read(a.args[0])) as u64)
+        }),
+    );
     // `String.hasPrefix(_:) -> Bool`
     {
         let st = state.clone();

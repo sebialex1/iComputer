@@ -75,7 +75,12 @@ impl SceneNode {
                     None
                 }
             }
-            Self::View { children, .. } => children.iter().rev().find_map(|c| c.hit_button(px, py)),
+            Self::View {
+                frame, children, ..
+            } => children
+                .iter()
+                .rev()
+                .find_map(|c| c.hit_button(px - frame.x, py - frame.y)),
             _ => None,
         }
     }

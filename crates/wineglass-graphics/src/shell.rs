@@ -268,7 +268,7 @@ impl ShellApp {
                                 if let Some(cb) = on_text.clone() {
                                     let ch = match key {
                                         egui::Key::Enter => Some('='),
-                                        egui::Key::Equals if !modifiers.shift => Some('='),
+                                        // Printable equals arrives through Event::Text.
                                         egui::Key::Escape | egui::Key::Backspace => Some('c'),
                                         _ => None,
                                     };
@@ -951,13 +951,54 @@ impl ShellApp {
                 } else {
                     r.center()
                 };
-                painter.text(
-                    text_pos,
-                    egui::Align2::CENTER_CENTER,
-                    title,
-                    egui::FontId::proportional((*font_size) * scale),
-                    to_color(*text_color),
-                );
+                let col = to_color(*text_color);
+                let pt = |x, y| text_pos + egui::vec2(x, y) * scale;
+                let stroke = egui::Stroke::new(2.0 * scale, col);
+                match title.as_str() {
+                    "≡" => {
+                        for y in [-5., 0., 5.] {
+                            painter.circle_filled(pt(-8., y), 1.3 * scale, col);
+                            painter.line_segment([pt(-4., y), pt(9., y)], stroke);
+                        }
+                    }
+                    "▦" => {
+                        painter.rect_stroke(
+                            egui::Rect::from_two_pos(pt(-7., -10.), pt(7., 10.)),
+                            3. * scale,
+                            stroke,
+                        );
+                        painter.line_segment([pt(-4., -5.), pt(4., -5.)], stroke);
+                        for y in [0., 5.] {
+                            for x in [-4., 0., 4.] {
+                                painter.circle_filled(pt(x, y), 1.2 * scale, col);
+                            }
+                        }
+                    }
+                    "⌫" => {
+                        painter.add(egui::Shape::closed_line(
+                            vec![
+                                pt(-16., 0.),
+                                pt(-7., -10.),
+                                pt(14., -10.),
+                                pt(14., 10.),
+                                pt(-7., 10.),
+                            ],
+                            stroke,
+                        ));
+                        for y in [-4., 4.] {
+                            painter.line_segment([pt(-2., y), pt(6., -y)], stroke);
+                        }
+                    }
+                    _ => {
+                        painter.text(
+                            text_pos,
+                            egui::Align2::CENTER_CENTER,
+                            title,
+                            egui::FontId::proportional((*font_size) * scale),
+                            col,
+                        );
+                    }
+                }
                 if resp.clicked() {
                     *clicked_action = Some(action.clone());
                 }
