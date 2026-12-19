@@ -20,3 +20,7 @@ description = "iComputer (Wineglass) — clean-room translation layer for iOS ap
 
 [profile.dev]
 debug = 1
+
+# Keep the interpreter hot loop fast even during framework development.
+[profile.dev.package.wineglass-runtime]
+opt-level = 2

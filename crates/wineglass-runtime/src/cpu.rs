@@ -175,6 +175,7 @@ pub struct Machine {
     pub cpu: CpuState,
     pub memory: GuestMemory,
     pub stubs: StubRegistry,
+    stub_range: std::ops::RangeInclusive<u64>,
     stub_map: BTreeMap<u64, ResolvedImport>,
     pub steps: u64,
     /// When true, log every executed instruction (debugging aid).
@@ -189,11 +190,13 @@ impl Machine {
         stubs: StubRegistry,
         resolved: Vec<ResolvedImport>,
     ) -> Self {
-        let stub_map = resolved.into_iter().map(|r| (r.stub_addr, r)).collect();
+        let stub_map: BTreeMap<_, _> = resolved.into_iter().map(|r| (r.stub_addr, r)).collect();
         Self {
             cpu,
             memory,
             stubs,
+            stub_range: stub_map.keys().next().copied().unwrap_or(u64::MAX)
+                ..=stub_map.keys().next_back().copied().unwrap_or(0),
             stub_map,
             steps: 0,
             trace: false,
@@ -202,6 +205,9 @@ impl Machine {
     }
 
     pub fn stub_for_addr(&self, addr: u64) -> Option<&ResolvedImport> {
+        if !self.stub_range.contains(&addr) {
+            return None;
+        }
         self.stub_map.get(&addr)
     }
 
@@ -419,7 +425,7 @@ impl Machine {
                 }
             }
         }
-        let word = self.memory.read_u32(pc)?;
+        let word = self.memory.instruction(pc)?;
         if self.trace {
             eprintln!("[wineglass:trace] pc=0x{pc:x} word=0x{word:08x} x0=0x{:x} x19=0x{:x} x30=0x{:x} sp=0x{:x}",
                 self.cpu.x[0], self.cpu.x[19], self.cpu.x[30], self.cpu.sp);

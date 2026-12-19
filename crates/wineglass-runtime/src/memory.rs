@@ -26,6 +26,9 @@ pub type MemResult<T> = Result<T, MemoryError>;
 /// accessing an address outside any mapped region is an error, never UB.
 #[derive(Debug, Default)]
 pub struct GuestMemory {
+    // Direct-mapped instruction pages, indexed by guest page number.
+    // Writes invalidate only the matching page, including self-modifying code.
+    code: [Option<(u64, Box<[u32; 1024]>)>; 32],
     pages: HashMap<u64, Box<[u8; 4096]>>,
     mapped: Vec<(u64, u64)>, // [start, end)
 }
@@ -62,6 +65,10 @@ impl GuestMemory {
             });
         }
         while !data.is_empty() {
+            let slot = &mut self.code[(addr as usize >> 12) & 31];
+            if slot.as_ref().is_some_and(|(tag, _)| *tag == addr >> 12) {
+                *slot = None;
+            }
             let page = addr & !(PAGE_SIZE - 1);
             let off = (addr - page) as usize;
             let n = (4096 - off).min(data.len());
@@ -95,13 +102,57 @@ impl GuestMemory {
         }
         Ok(out)
     }
+    #[inline]
+    pub fn instruction(&mut self, pc: u64) -> MemResult<u32> {
+        if pc & 3 != 0 {
+            return self.read_u32(pc);
+        }
+        let tag = pc >> 12;
+        let slot = tag as usize & 31;
+        let index = (pc as usize & 4095) >> 2;
+        if let Some((id, words)) = &self.code[slot] {
+            if tag == *id {
+                return Ok(words[index]);
+            }
+        }
+        let base = tag << 12;
+        if !self.is_mapped(base, PAGE_SIZE) {
+            return self.read_u32(pc);
+        }
+        let Some(page) = self.pages.get(&base) else {
+            return Ok(0);
+        };
+        let mut words = Box::new([0; 1024]);
+        for (word, bytes) in words.iter_mut().zip(page.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let result = words[index];
+        self.code[slot] = Some((tag, words));
+        Ok(result)
+    }
+
+    fn scalar<const N: usize>(&self, addr: u64) -> MemResult<[u8; N]> {
+        let offset = addr as usize & 4095;
+        if offset + N > 4096 {
+            return Ok(self.read_bytes(addr, N)?.try_into().unwrap());
+        }
+        if !self.is_mapped(addr, N as u64) {
+            return Err(MemoryError::Unmapped {
+                addr,
+                len: N as u64,
+            });
+        }
+        let mut bytes = [0; N];
+        if let Some(page) = self.pages.get(&(addr & !4095)) {
+            bytes.copy_from_slice(&page[offset..offset + N]);
+        }
+        Ok(bytes)
+    }
     pub fn read_u32(&self, addr: u64) -> MemResult<u32> {
-        let b = self.read_bytes(addr, 4)?;
-        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.scalar(addr)?))
     }
     pub fn read_u64(&self, addr: u64) -> MemResult<u64> {
-        let b = self.read_bytes(addr, 8)?;
-        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.scalar(addr)?))
     }
     pub fn write_u32(&mut self, addr: u64, v: u32) -> MemResult<()> {
         self.write_bytes(addr, &v.to_le_bytes())
@@ -126,4 +177,20 @@ impl GuestMemory {
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
+}
+
+#[test]
+fn code_cache_tracks_writes_and_aliases() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 0x22000);
+    m.write_u32(0x1000, 1).unwrap();
+    assert_eq!(m.instruction(0x1000).unwrap(), 1);
+    m.write_u32(0x1000, 2).unwrap();
+    assert_eq!(m.instruction(0x1000).unwrap(), 2);
+    m.write_u32(0x21000, 3).unwrap();
+    assert_eq!(m.instruction(0x21000).unwrap(), 3);
+    assert_eq!(m.instruction(0x1000).unwrap(), 2);
+    m.write_u64(0x1ffd, 99).unwrap();
+    assert_eq!(m.read_u64(0x1ffd).unwrap(), 99);
+    assert!(m.instruction(0).is_err());
 }
