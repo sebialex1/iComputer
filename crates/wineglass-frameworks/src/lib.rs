@@ -10,6 +10,7 @@
 //! retained `wineglass_graphics::SceneNode` tree that the Vulkan shell renders
 //! directly — and button taps invoke the guest's REAL ARM64 `IMP` callback!
 
+mod gles;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use wineglass_graphics::{ColorRgba, Rect, SceneNode, TextAlign};
@@ -241,6 +242,12 @@ pub struct FrameworkState {
     /// Metadata + class_ro of the app delegate (for lifecycle dispatch).
     pub delegate_metadata: Option<u64>,
     pub delegate_ro: Option<u64>,
+    /// The current runtime executes guest code on a single thread.
+    pub eagl_contexts: HashMap<u64, u64>,
+    pub current_context: u64,
+    pub gl: HashMap<u64, gles::Context>,
+    pub destructors: Vec<(u64, u64, u64)>,
+    pub guest_classes: HashMap<String, u64>,
 }
 
 impl FrameworkState {
@@ -248,6 +255,18 @@ impl FrameworkState {
         Self {
             objc: ObjcRuntime::new(),
             ..Default::default()
+        }
+    }
+
+    pub fn index_classes(&mut self, mem: &GuestMemory, addr: u64, size: u64) {
+        for i in 0..(size / 8).min(65536) {
+            let Ok(ptr) = mem.read_u64(addr.wrapping_add(i * 8)) else {
+                break;
+            };
+            let (name, ro) = guest_objc_class_name(mem, mask48(ptr));
+            if !name.is_empty() && ro != 0 {
+                self.guest_classes.insert(name, mask48(ptr));
+            }
         }
     }
 
@@ -546,6 +565,30 @@ impl FrameworkState {
 
 /// Install Foundation / UIKit / ObjC stubs into a registry.
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    gles::install(registry, state.clone());
+    let dirs = state.clone();
+    registry.register(
+        "NSSearchPathForDirectoriesInDomains",
+        stub_handler(move |a, _, _| {
+            let mut g = dirs.lock().unwrap();
+            let mut paths = Vec::new();
+            if a.args[1] & 1 != 0 && g.container.is_some() {
+                let path = match a.args[0] {
+                    5 => Some("Library"),
+                    9 => Some("Documents"),
+                    13 => Some("Library/Caches"),
+                    14 => Some("Library/Application Support"),
+                    _ => None,
+                };
+                if let Some(path) = path {
+                    paths.push(g.ns_string(format!("/home/{path}")));
+                }
+            }
+            let obj = g.objc.alloc_object("NSArray");
+            g.arrays.insert(obj, paths);
+            StubOutcome::Return(obj)
+        }),
+    );
     for (name, path) in [
         ("NSHomeDirectory", "/home"),
         ("NSTemporaryDirectory", "/home/tmp/"),
@@ -563,6 +606,19 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
+    // Keep destructor registrations for the lifetime of the loaded image.
+    let exits = state.clone();
+    registry.register(
+        "__cxa_atexit",
+        stub_handler(move |a, _, _| {
+            exits
+                .lock()
+                .unwrap()
+                .destructors
+                .push((a.args[0], a.args[1], a.args[2]));
+            StubOutcome::Return(0)
+        }),
+    );
     // ---- NSLog -----------------------------------------------------------
     {
         let st = state.clone();
@@ -589,7 +645,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         let st = state.clone();
         registry.register(
             "UIApplicationMain",
-            stub_handler(move |a, _mem, _out| {
+            stub_handler(move |a, mem, _out| {
                 eprintln!(
                     "[wineglass:framework] UIApplicationMain(argc={}, argv=0x{:x}, principal=0x{:x}, delegate=0x{:x}) — launching live UIKit scene loop",
                     a.args[0], a.args[1], a.args[2], a.args[3]
@@ -598,6 +654,32 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 g.app_launched = true;
                 g.launched_with_args = a.args.to_vec();
                 g.log.push("UIApplicationMain".to_string());
+                if a.args[3]!=0 {
+                    let name=g.get_string(a.args[3]).map(str::to_owned).unwrap_or_else(||{
+                        let chars=mem.read_u64(a.args[3].wrapping_add(16)).unwrap_or(0);
+                        mem.read_cstring(mask48(chars),256).unwrap_or_default()
+                    });
+                    eprintln!("[wineglass:objc] delegate {name:?}, {} indexed classes",g.guest_classes.len());
+                    if let Some(&class)=g.guest_classes.get(&name){
+                        let (_,ro)=guest_objc_class_name(mem,class);
+                        let handle=g.objc.register_class(&name,Some("NSObject"),vec![]);
+                        for (sel,imp) in parse_guest_method_list(mem,ro){
+                            let sid=g.objc.intern_selector(&sel);
+                            g.objc.add_method(handle,sid,imp);
+                        }
+                        for selector in ["application:didFinishLaunchingWithOptions:","applicationDidFinishLaunching:"]{
+                            if let Some(imp)=g.objc.lookup_guest_imp(&name,selector){
+                                let sid=g.objc.intern_selector(selector);
+                                let app=g.objc.alloc_object("UIApplication");
+                                let obj=wineglass_runtime::HEAP_BASE+0x1000;
+                                g.objc.alloc_object_at(obj,&name);
+                                let _=mem.write_u64(obj,class);
+                                eprintln!("[wineglass:objc] calling {name} {selector} at {imp:#x}");
+                                return StubOutcome::CallGuestWithArgs(imp,[obj,sid,app,0,0,0,0,0]);
+                            }
+                        }
+                    }
+                }
                 StubOutcome::Return(0)
             }),
         );
@@ -639,10 +721,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
-    {
+    for allocation in ["objc_allocWithZone", "objc_alloc"] {
         let st = state.clone();
         registry.register(
-            "objc_allocWithZone",
+            allocation,
             stub_handler(move |a, mem, _o| {
                 let mut g = st.lock().unwrap();
                 let Some(cls_name) =
@@ -654,17 +736,29 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     );
                     return StubOutcome::Return(0);
                 };
-                // Swift-defined classes (mangled `_TtC…` names) access
-                // ivars directly in guest code, so their instances get
-                // real zeroed guest-memory storage; host-modelled UIKit
-                // classes keep opaque host ids.
-                let obj = if cls_name.starts_with("_TtC") {
+                // Guest instances need storage for directly accessed ivars.
+                let class=g.guest_classes.get(&cls_name).copied();
+                let mut size=512;
+                if let Some(ptr)=class.filter(|_|!cls_name.starts_with("_TtC")){
+                    let (_,ro)=guest_objc_class_name(mem,ptr);
+                    let parent=mem.read_u64(ptr+8).ok().and_then(|v|
+                        resolve_class_name_from_value(&g.objc,mem,&a.addr_names,mask48(v)));
+                    let handle=g.objc.register_class(&cls_name,parent.as_deref(),vec![]);
+                    g.class_metadata.insert(ptr,cls_name.clone());
+                    for (sel,imp) in parse_guest_method_list(mem,ro){
+                        let sid=g.objc.intern_selector(&sel);
+                        g.objc.add_method(handle,sid,imp);
+                    }
+                    size=size.max(mem.read_u32(ro+8).unwrap_or(0) as usize);
+                }
+                let obj = if class.is_some() || cls_name.starts_with("_TtC") {
                     if g.guest_instance_bump == 0 {
                         g.guest_instance_bump = wineglass_runtime::HEAP_BASE + 0x2000;
                     }
                     let addr = g.guest_instance_bump;
-                    g.guest_instance_bump += 512;
-                    let _ = mem.write_bytes(addr, &vec![0u8; 512]);
+                    if size>1024*1024 || mem.write_bytes(addr,&vec![0;size]).is_err(){return StubOutcome::Return(0)}
+                    g.guest_instance_bump += (size as u64+15)&!15;
+                    if let Some(ptr)=class{let _=mem.write_u64(addr,ptr);}
                     let _ = g.objc.alloc_object_at(addr, &cls_name);
                     addr
                 } else {
@@ -757,6 +851,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         "objc_autorelease",
         "objc_autoreleaseReturnValue",
         "objc_retainAutoreleasedReturnValue",
+        "objc_retainAutoreleaseReturnValue",
     ] {
         registry.register(
             sym,
@@ -785,6 +880,47 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
         );
     }
+    // Optimized property setters pass (self, _cmd, newValue, ivarOffset).
+    // NSString values are immutable. Other objects currently retain identity.
+    for name in [
+        "objc_setProperty_nonatomic_copy",
+        "objc_setProperty_nonatomic",
+    ] {
+        registry.register(
+            name,
+            stub_handler(|a, mem, _| {
+                if let Some(slot) = a.args[0].checked_add(a.args[3]) {
+                    if let Err(e) = mem.write_u64(slot, a.args[2]) {
+                        eprintln!("[wineglass:objc] property write failed: {e}");
+                    }
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+    }
+    // Guest object ids live for the session, so weak slots only need to
+    // be cleared on explicit destruction until ARC deallocation is modelled.
+    registry.register(
+        "objc_storeWeak",
+        stub_handler(|a, mem, _| {
+            StubOutcome::Return(if mem.write_u64(a.args[0], a.args[1]).is_ok() {
+                a.args[1]
+            } else {
+                0
+            })
+        }),
+    );
+    registry.register(
+        "objc_destroyWeak",
+        stub_handler(|a, mem, _| {
+            let _ = mem.write_u64(a.args[0], 0);
+            StubOutcome::Return(0)
+        }),
+    );
+    registry.register(
+        "objc_loadWeakRetained",
+        stub_handler(|a, mem, _| StubOutcome::Return(mem.read_u64(a.args[0]).unwrap_or(0))),
+    );
     registry.register(
         "objc_storeStrong",
         stub_handler(|a, mem, _o| {
@@ -891,6 +1027,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 };
 
+                if std::env::var_os("WINEGLASS_TRACE").is_some(){eprintln!("[wineglass:message] {receiver:#x} {sel_name}");}
                 if receiver == 0 {
                     return StubOutcome::Return(0);
                 }
@@ -905,6 +1042,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         resolve_class_name_from_value(&g.objc, mem, &a.addr_names, receiver)
                     });
                 if let Some(cls_name) = cls_name_opt {
+                    if let Some(&class)=g.guest_classes.get(&cls_name){
+                        let meta=mask48(mem.read_u64(class).unwrap_or(0));
+                        let (_,ro)=guest_objc_class_name(mem,meta);
+                        if ro!=0 {
+                            if let Some((_,imp))=parse_guest_method_list(mem,ro).into_iter().find(|(sel,_)|sel==&sel_name){
+                                eprintln!("[wineglass:objc] calling +[{cls_name} {sel_name}] at {imp:#x}");
+                                return StubOutcome::CallGuest(imp);
+                            }
+                        }
+                    }
                     match sel_name.as_str() {
                         "alloc" => {
                             let obj = g.objc.alloc_object(&cls_name);
@@ -1013,6 +1160,13 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             }
                             return StubOutcome::Return(obj);
                         }
+                        "setCurrentContext:" if cls_name=="EAGLContext" => {
+                            let context=a.args[2];
+                            if context!=0 && !g.eagl_contexts.contains_key(&context){return StubOutcome::Return(0)}
+                            g.current_context=context;
+                            return StubOutcome::Return(1);
+                        }
+                        "currentContext" if cls_name=="EAGLContext" => return StubOutcome::Return(g.current_context),
                         "mainBundle" => return StubOutcome::Return(g.objc.alloc_object("NSBundle")),
                         "dataWithContentsOfFile:" => {
                             let path=g.resolve_string_arg(a.args[2],mem);
@@ -1106,6 +1260,33 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
 
                 // Built-in UIKit / Foundation instance methods.
                 match sel_name.as_str() {
+                    "initWithAPI:" if g.objc.object_class(receiver)==Some("EAGLContext") => {
+                        if a.args[2]!=2 { return StubOutcome::Return(0); }
+                        g.eagl_contexts.insert(receiver,a.args[2]);
+                        StubOutcome::Return(receiver)
+                    }
+                    "API" if g.eagl_contexts.contains_key(&receiver)=> StubOutcome::Return(g.eagl_contexts[&receiver]),
+                    "objectAtIndex:"|"objectAtIndexedSubscript:"|"firstObject"|"lastObject" if g.arrays.contains_key(&receiver)=>{
+                        let items=&g.arrays[&receiver];
+                        StubOutcome::Return(match sel_name.as_str(){
+                            "firstObject"=>items.first(),"lastObject"=>items.last(),_=>items.get(a.args[2] as usize)
+                        }.copied().unwrap_or(0))
+                    }
+                    "count" if g.arrays.contains_key(&receiver)=>StubOutcome::Return(g.arrays[&receiver].len() as u64),
+                    "UTF8String"|"fileSystemRepresentation" if g.strings.contains_key(&receiver)=>{
+                        let mut data=g.strings[&receiver].as_bytes().to_vec();
+                        data.push(0);
+                        let ptr=g.guest_instance_bump.max(wineglass_runtime::HEAP_BASE+0x20000);
+                        let next=ptr+((data.len() as u64+15)&!15);
+                        if next>wineglass_runtime::HEAP_BASE+0x10_0000 || mem.write_bytes(ptr,&data).is_err(){return StubOutcome::Return(0)}
+                        g.guest_instance_bump=next;
+                        StubOutcome::Return(ptr)
+                    }
+                    "stringByAppendingPathComponent:" if g.strings.contains_key(&receiver)=>{
+                        let component=g.resolve_string_arg(a.args[2],mem);
+                        let path=format!("{}/{}",g.strings[&receiver].trim_end_matches('/'),component.trim_start_matches('/'));
+                        StubOutcome::Return(g.ns_string(path))
+                    }
                     "bundleIdentifier" => {
                         let id=g.container.as_ref().map(|c|c.id.clone());
                         StubOutcome::Return(id.map_or(0,|id|g.ns_string(id)))
@@ -1696,6 +1877,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         }
                         StubOutcome::Return(0)
                     }
+                    // No recognizers attached yet. UIKit returns nil in this case.
+                    "gestureRecognizers" if g.views.contains_key(&receiver) => StubOutcome::Return(0),
                     "makeKeyAndVisible" => {
                         g.key_window = Some(receiver);
                         StubOutcome::Return(0)
@@ -2742,7 +2925,10 @@ fn parse_guest_method_list(mem: &GuestMemory, ro: u64) -> Vec<(String, u64)> {
         return out;
     }
     let read_rel_or_abs = |field_addr: u64, mem: &GuestMemory| -> u64 {
-        // Relative form first: int32 offset stored at the field.
+        if entsize_and_flags & 0x80000000 == 0 {
+            return mem.read_u64(field_addr).map(mask48).unwrap_or(0);
+        }
+        // Relative method list entries use signed field-relative offsets.
         if let Ok(b) = mem.read_bytes(field_addr, 4) {
             let rel = i32::from_le_bytes(b.try_into().unwrap()) as i64;
             let target = field_addr.wrapping_add(rel as u64);
@@ -2956,7 +3142,7 @@ fn decode_swift_string_pair(x0: u64, x1: u64, mem: &GuestMemory) -> String {
 /// Read (name, class_ro) for a guest ObjC class struct address:
 /// `data` at class+32 (class_ro_t*), name char* at class_ro+24.
 fn guest_objc_class_name(mem: &GuestMemory, class_addr: u64) -> (String, u64) {
-    let Ok(data) = mem.read_u64(class_addr + 32) else {
+    let Ok(data) = mem.read_u64(class_addr.wrapping_add(32)) else {
         return (String::new(), 0);
     };
     // objc_class.data carries low flag bits (FAST_DATA_MASK); clear them.
