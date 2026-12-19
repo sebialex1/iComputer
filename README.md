@@ -15,6 +15,28 @@ Foundation/UIKit APIs to the host OS — the way Wine works for Windows apps.
 > on every click inside the Vulkan window. See `docs/ROADMAP.md` for what
 > is done and what remains for external Swift apps (`everettjf/copyapp`).
 
+## Launch an iOS bundle
+
+Open **icomputer** to select an IPA or the Info.plist inside an .app folder.
+Windows also accepts an IPA dropped onto icomputer.exe. From a terminal run
+
+```sh
+wineglass run ./Calculator.ipa
+wineglass run ./Calculator.app
+```
+
+Use trusted, self-built or authorized unencrypted arm64 iPhoneOS samples.
+The calculator target works on Windows. Other apps can stop at unsupported
+instructions, framework calls, dynamic libraries or resource types. Bundle
+contents are limited to 512 MiB in memory. Guest file mapping is partial
+and does not provide a security boundary for untrusted apps.
+
+Each bundle launch writes a local log. On Windows look under
+`%LOCALAPPDATA%\Wineglass\Wineglass\data\logs`. On Linux use
+`$XDG_DATA_HOME/wineglass/logs` (normally `~/.local/share/wineglass/logs`).
+Containers live alongside logs under `containers/app-<bundle-id>`.
+Logs can contain input, paths and guest strings. Review before sharing.
+
 ## The product is a window, not a console
 
 Console output is debug logging only. The user-facing experience is a real

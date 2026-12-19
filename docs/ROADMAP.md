@@ -66,7 +66,7 @@ calculator UI is a native shell preview (not guest code).
   `=`, and divide-by-zero `"Error"`. Verified both via automated end-to-end
   tests and offscreen Vulkan render (`12 + 3 = 15`).
 
-## Phase 4 — Compatibility Target 001: external Swift StandardCalculator (in progress)
+## Phase 4 — Compatibility Target 001: external Swift StandardCalculator (Windows verified)
 
 - Licensing/reuse audit complete: [`docs/REUSE.md`](REUSE.md) (no code
   vendored from `vphone-windows`).
@@ -84,14 +84,27 @@ calculator UI is a native shell preview (not guest code).
   `addAction:`), `UILabel` scaling flags, `NSDecimalNumber`, and minimal Swift
   ARC/runtime stubs (`swift_retain`/`release`/`bridgeObject*`/`once`/
   `beginAccess`/`endAccess`/`getInitializedObjCClass`).
-- Remaining to actually launch the compiled Swift `.app`: download CI
-  artifact, append exact `wineglass inspect` dump, implement `UIApplicationMain`
-  → `AppDelegate.application(_:didFinishLaunchingWithOptions:)`, Swift
-  metadata/witness tables & `Decimal` operators, and `UIAction` closure
-  trampoline. Dynarmic JIT only if profiling shows interpreter speed blocks
-  interaction on i3-8100.
+- Verified on Windows with the unsigned arm64 iPhoneOS Release build from
+  Actions run 50410692213. The guest delegate builds the UIKit scene and
+  20 UIAction callbacks. The display shows 7+8 and 15, and AC restores 0.
+  A locally zipped IPA of the same app passed the graphical check.
+- Repeat the coordinate and editing checks with STANDARD_CALCULATOR set
+  to the external executable and run
+  `cargo test -p wineglass-tests --test standard_calculator -- --ignored`.
+  CI does not contain this executable. Linux interactive proof remains open.
 
-## Phase 5 — simple third-party IPA research
+## Phase 5 — bundles and networking (in progress)
+
+- The launcher accepts .app and .ipa, validates arm64 device images, indexes
+  resources and exposes basic NSBundle and NSData operations. Container
+  paths cover Documents, Library, Library/Preferences and tmp. Nested paths,
+  atomic writes, full preferences semantics, compiled UIKit resources and
+  linking embedded code remain open. Only use trusted unencrypted samples.
+- Verify guest NSURLSession GET/POST, redirects, certificate validation,
+  asynchronous completion, NSError and BSD sockets against deterministic
+  local and public HTTPS tests. Keep private, loopback and link-local
+  destinations blocked by default. Check host Wi-Fi, Ethernet and offline
+  status on both platforms.
 
 - Clean-room studies of simple, unencrypted, self-built/sample IPAs only.
 - Compatibility database, missing-API reporting UX, performance tuning on
