@@ -721,6 +721,9 @@ impl Machine {
             } else {
                 (self.cpu.read(rn) as u32) as u64
             };
+            if immr >= datasize || imms >= datasize || opc == 3 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
             let r = bitfield_move(opc, datasize, src, self.cpu.read(rd), immr, imms);
             self.cpu
                 .write(rd, if sf == 1 { r } else { (r as u32) as u64 });
@@ -1053,6 +1056,29 @@ impl Machine {
             self.load_or_store(addr, width_bytes, opc, rt)?;
             return Ok(());
         }
+        // Exclusive operations in the single-threaded guest memory model.
+        if w & 0xffff_f0ff == 0xd503_305f {
+            self.memory.reservation = None;
+            return Ok(());
+        }
+        if w & 0x3fa0_7c00 == 0x0800_7c00 {
+            let width = 1usize << (w >> 30);
+            let addr = self.cpu.read_sp((w >> 5) & 31);
+            if w & (1 << 22) != 0 {
+                let mut bytes = [0; 8];
+                bytes[..width].copy_from_slice(&self.memory.read_bytes(addr, width)?);
+                self.cpu.write(w & 31, u64::from_le_bytes(bytes));
+                self.memory.reservation = Some((addr, width));
+            } else {
+                let ok = self.memory.reservation.take() == Some((addr, width));
+                if ok {
+                    self.memory
+                        .write_bytes(addr, &self.cpu.read(w & 31).to_le_bytes()[..width])?;
+                }
+                self.cpu.write((w >> 16) & 31, (!ok) as u64);
+            }
+            return Ok(());
+        }
         // LDAR / STLR single register (load-acquire / store-release):
         // size 0010001 L Rs=11111 o3=111111 Rn Rt
         if ((w >> 23) & 0x7F) == 0b001_0001
@@ -1356,6 +1382,20 @@ impl Machine {
             };
             return Ok(());
         }
+        // FABD scalar.
+        if w & 0xffa0_fc00 == 0x7ea0_d400 {
+            let a = self.cpu.fp[((w >> 5) & 31) as usize];
+            let b = self.cpu.fp[((w >> 16) & 31) as usize];
+            let result = if w & (1 << 22) == 0 {
+                (f32::from_bits(a as u32) - f32::from_bits(b as u32))
+                    .abs()
+                    .to_bits() as u64
+            } else {
+                (f64::from_bits(a) - f64::from_bits(b)).abs().to_bits()
+            };
+            self.cpu.set_q((w & 31) as usize, result as u128);
+            return Ok(());
+        }
         // Scalar floating-point instructions: bits 28..24 = 11110 (0x1E)
         if ((w >> 24) & 0x1F) == 0x1E {
             return self.execute_fp(w, pc);
@@ -1513,12 +1553,328 @@ impl Machine {
                 .write(w & 31, (value & ((1u128 << width) - 1)) as u64);
             return Ok(());
         }
-        // NEON ORR/MOV vector register (clang emits `mov v0.16b, v11.16b` to copy D regs)
-        if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
-            let rm = ((w >> 16) & 0x1F) as usize;
-            let rn = ((w >> 5) & 0x1F) as usize;
-            let rd = (w & 0x1F) as usize;
-            self.cpu.fp[rd] = self.cpu.fp[rn] | self.cpu.fp[rm];
+        // Single-precision NEON arithmetic for matrix/vector transforms.
+        let indexed = w & 0xbfc0_f400;
+        let vector = w & 0xbfe0_fc00;
+        if matches!(indexed, 0x0f80_9000 | 0x0f80_1000 | 0x0f80_5000)
+            || matches!(
+                vector,
+                0x0e20_d400 | 0x0ea0_d400 | 0x2e20_dc00 | 0x2e20_fc00 | 0x0e20_cc00 | 0x0ea0_cc00
+            )
+        {
+            let rd = (w & 31) as usize;
+            let x = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let y = self.cpu.get_q(((w >> 16) & 31) as usize);
+            let z = self.cpu.get_q(rd);
+            let lane = |v: u128, i: u32| f32::from_bits((v >> (i * 32)) as u32);
+            let mut out = 0u128;
+            for i in 0..if w & (1 << 30) == 0 { 2 } else { 4 } {
+                let a = lane(x, i);
+                let b = lane(
+                    y,
+                    if w & (1 << 24) != 0 {
+                        ((w >> 10) & 2) | ((w >> 21) & 1)
+                    } else {
+                        i
+                    },
+                );
+                let value = match if w & (1 << 24) != 0 { indexed } else { vector } {
+                    0x0e20_d400 => a + b,
+                    0x0ea0_d400 => a - b,
+                    0x2e20_fc00 => a / b,
+                    0x0f80_1000 | 0x0e20_cc00 => a.mul_add(b, lane(z, i)),
+                    0x0f80_5000 | 0x0ea0_cc00 => (-a).mul_add(b, lane(z, i)),
+                    _ => a * b,
+                };
+                out |= (value.to_bits() as u128) << (32 * i);
+            }
+            self.cpu.set_q(rd, out);
+            return Ok(());
+        }
+        // DUP (element and general register).
+        if matches!(w & 0xbfe0_fc00, 0x0e00_0400 | 0x0e00_0c00) {
+            let imm = (w >> 16) & 31;
+            let size = imm.trailing_zeros();
+            if size > 3 || (size == 3 && w & (1 << 30) == 0) {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let width = 8 << size;
+            let mask = (1u128 << width) - 1;
+            let rn = (w >> 5) & 31;
+            let element = if w & 0x800 != 0 {
+                self.cpu.read(rn) as u128
+            } else {
+                self.cpu.get_q(rn as usize) >> ((imm >> (size + 1)) * width)
+            };
+            let repeated = (element & mask) * (u128::MAX / mask);
+            self.cpu.set_q(
+                (w & 31) as usize,
+                if w & (1 << 30) != 0 {
+                    repeated
+                } else {
+                    repeated as u64 as u128
+                },
+            );
+            return Ok(());
+        }
+        // FNEG / FABS vector forms preserve NaN payloads.
+        if w & 0x9fbf_fc00 == 0x0ea0_f800 {
+            let value = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let signs = if w & (1 << 22) == 0 {
+                0x80000000800000008000000080000000u128
+            } else {
+                0x80000000000000008000000000000000
+            };
+            let v = if w & (1 << 29) != 0 {
+                value ^ signs
+            } else {
+                value & !signs
+            };
+            self.cpu.set_q(
+                (w & 31) as usize,
+                if w & (1 << 30) != 0 {
+                    v
+                } else {
+                    v as u64 as u128
+                },
+            );
+            return Ok(());
+        }
+        // FCMEQ, FCMGE and FCMGT on packed single-precision lanes.
+        if matches!(w & 0xbfe0_fc00, 0x0e20_e400 | 0x2e20_e400 | 0x2ea0_e400) {
+            let mut out = 0;
+            let x = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let y = self.cpu.get_q(((w >> 16) & 31) as usize);
+            for shift in (0..if w & (1 << 30) == 0 { 64 } else { 128 }).step_by(32) {
+                let a = f32::from_bits((x >> shift) as u32);
+                let b = f32::from_bits((y >> shift) as u32);
+                let pass = if w & (1 << 29) == 0 {
+                    a == b
+                } else if w & (1 << 23) != 0 {
+                    a > b
+                } else {
+                    a >= b
+                };
+                if pass {
+                    out |= 0xffffffffu128 << shift;
+                }
+            }
+            self.cpu.set_q((w & 31) as usize, out);
+            return Ok(());
+        }
+        // REV64 reverses elements independently in each 64-bit half.
+        if w & 0xbf3f_fc00 == 0x0e20_0800 && (w >> 22) & 3 < 3 {
+            let width = 1usize << ((w >> 22) & 3);
+            let mut data = self.cpu.get_q(((w >> 5) & 31) as usize).to_le_bytes();
+            for half in data.chunks_mut(8) {
+                half.reverse();
+                for lane in half.chunks_mut(width) {
+                    lane.reverse();
+                }
+            }
+            if w & (1 << 30) == 0 {
+                data[8..].fill(0)
+            }
+            self.cpu.set_q((w & 31) as usize, u128::from_le_bytes(data));
+            return Ok(());
+        }
+        // Single-structure LD1/ST1 lane, with optional post-index.
+        if w & 0xbf20_2000 == 0x0d00_0000 && (w >> 14) & 3 < 3 {
+            let size = match (w >> 14) & 3 {
+                0 => 1,
+                1 => 2,
+                _ => 4 << ((w >> 10) & 1),
+            };
+            let offset = (((w >> 27) & 8) | ((w >> 10) & 7)) as usize & !(size - 1);
+            let rn = (w >> 5) & 31;
+            let addr = self.cpu.read_sp(rn);
+            let rt = (w & 31) as usize;
+            let mut data = self.cpu.get_q(rt).to_le_bytes();
+            if w & (1 << 22) == 0 {
+                self.memory
+                    .write_bytes(addr, &data[offset..offset + size])?
+            } else {
+                data[offset..offset + size].copy_from_slice(&self.memory.read_bytes(addr, size)?);
+                self.cpu.set_q(rt, u128::from_le_bytes(data));
+            }
+            if w & (1 << 23) != 0 {
+                let rm = (w >> 16) & 31;
+                let inc = if rm == 31 {
+                    size as u64
+                } else {
+                    self.cpu.read(rm)
+                };
+                self.cpu.write_sp(rn, addr.wrapping_add(inc));
+            }
+            return Ok(());
+        }
+        // INS (general register).
+        if w & 0xffe0_fc00 == 0x4e00_1c00 {
+            let imm = (w >> 16) & 31;
+            let size = imm.trailing_zeros();
+            if size > 3 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let width = 8 << size;
+            let shift = (imm >> (size + 1)) * width;
+            let mask = (1u128 << width) - 1;
+            let rd = (w & 31) as usize;
+            let lane = self.cpu.read((w >> 5) & 31) as u128 & mask;
+            self.cpu.set_q(
+                rd,
+                (self.cpu.get_q(rd) & !(mask << shift)) | (lane << shift),
+            );
+            return Ok(());
+        }
+        // LD1..4 and ST1..4 with sequential or interleaved structure lanes.
+        if w & 0xbf20_0000 == 0x0c00_0000 {
+            let (regs, group) = match (w >> 12) & 15 {
+                0 => (4, 4),
+                2 => (4, 1),
+                4 => (3, 3),
+                6 => (3, 1),
+                7 => (1, 1),
+                8 => (2, 2),
+                10 => (2, 1),
+                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+            };
+            let bytes = if w & (1 << 30) == 0 { 8 } else { 16 };
+            let size = 1 << ((w >> 10) & 3);
+            let rn = (w >> 5) & 31;
+            let ptr = self.cpu.read_sp(rn);
+            let load = w & (1 << 22) != 0;
+            let mut data = if load {
+                self.memory.read_bytes(ptr, regs * bytes)?
+            } else {
+                vec![0; regs * bytes]
+            };
+            for i in 0..regs {
+                let r = (w as usize + i) & 31;
+                let mut v = if load {
+                    [0; 16]
+                } else {
+                    self.cpu.get_q(r).to_le_bytes()
+                };
+                for j in (0..bytes).step_by(size) {
+                    let pos = if group == 1 {
+                        i * bytes + j
+                    } else {
+                        j * group + i * size
+                    };
+                    if load {
+                        v[j..j + size].copy_from_slice(&data[pos..pos + size]);
+                    } else {
+                        data[pos..pos + size].copy_from_slice(&v[j..j + size]);
+                    }
+                }
+                if load {
+                    self.cpu.set_q(r, u128::from_le_bytes(v));
+                }
+            }
+            if !load {
+                self.memory.write_bytes(ptr, &data)?;
+            }
+            if w & (1 << 23) != 0 {
+                let rm = (w >> 16) & 31;
+                let inc = if rm == 31 {
+                    data.len() as u64
+                } else {
+                    self.cpu.read(rm)
+                };
+                self.cpu.write_sp(rn, ptr.wrapping_add(inc));
+            }
+            return Ok(());
+        }
+        // Convert packed f32 to integer lanes (toward zero) and back.
+        if matches!(w & 0x9fff_fc00, 0x0ea1_b800 | 0x0e21_d800) {
+            let mut out = 0u128;
+            let v = self.cpu.get_q(((w >> 5) & 31) as usize);
+            for shift in (0..if w & (1 << 30) == 0 { 64 } else { 128 }).step_by(32) {
+                let x = (v >> shift) as u32;
+                let val = match (w & (1 << 29) != 0, w & (1 << 23) != 0) {
+                    (true, true) => f32::from_bits(x) as u32,
+                    (false, true) => f32::from_bits(x) as i32 as u32,
+                    (true, false) => (x as f32).to_bits(),
+                    (false, false) => (x as i32 as f32).to_bits(),
+                };
+                out |= (val as u128) << shift;
+            }
+            self.cpu.set_q((w & 31) as usize, out);
+            return Ok(());
+        }
+        // USHR/SSHR and SHL per lane.
+        if matches!(w & 0x9f80_fc00, 0x0f00_0400 | 0x0f00_5400) && w & 0x780000 != 0 {
+            let imm = (w >> 16) & 127;
+            let bits = 1 << (31 - imm.leading_zeros());
+            let mut out = 0u128;
+            let v = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let mask = (1u128 << bits) - 1;
+            for shift in (0..if w & (1 << 30) == 0 { 64 } else { 128 }).step_by(bits as usize) {
+                let x = (v >> shift) & mask;
+                let val = if w & 0x5000 != 0 {
+                    x << (imm - bits)
+                } else if w & (1 << 29) != 0 {
+                    x >> (bits * 2 - imm)
+                } else {
+                    ((sign_extend(x as i64, bits) as i128) >> (bits * 2 - imm)) as u128
+                };
+                out |= (val & mask) << shift;
+            }
+            self.cpu.set_q((w & 31) as usize, out);
+            return Ok(());
+        }
+        // ADDV on halfword and word lanes.
+        if w & 0xbf3f_fc00 == 0x0e31_b800 && (w >> 22) & 3 < 3 {
+            let bits = 8 << ((w >> 22) & 3);
+            let mask = (1u128 << bits) - 1;
+            let v = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let sum = (0..if w & (1 << 30) == 0 { 64 } else { 128 })
+                .step_by(bits)
+                .map(|i| (v >> i) & mask)
+                .sum::<u128>();
+            self.cpu.set_q((w & 31) as usize, sum & mask);
+            return Ok(());
+        }
+        // EXTR (including ROR immediate).
+        if w & 0x7fa0_0000 == 0x1380_0000 {
+            let width = if w >> 31 != 0 { 64 } else { 32 };
+            let shift = (w >> 10) & 63;
+            if shift >= width {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            let hi = self.cpu.read((w >> 5) & 31) as u128;
+            let lo = self.cpu.read((w >> 16) & 31) as u128;
+            let mask = (1u128 << width) - 1;
+            self.cpu.write(
+                w & 31,
+                ((((hi << width) | (lo & mask)) >> shift) & mask) as u64,
+            );
+            return Ok(());
+        }
+        // NEON register logic including masks selected by the destination.
+        if w & 0x9f20_fc00 == 0x0e20_1c00 {
+            let d = (w & 31) as usize;
+            let x = self.cpu.get_q(((w >> 5) & 31) as usize);
+            let y = self.cpu.get_q(((w >> 16) & 31) as usize);
+            let z = self.cpu.get_q(d);
+            let v = match ((w >> 27) & 4) | ((w >> 22) & 3) {
+                0 => x & y,
+                1 => x & !y,
+                2 => x | y,
+                3 => x | !y,
+                4 => x ^ y,
+                5 => (z & x) | (!z & y),
+                6 => (y & x) | (!y & z),
+                _ => (!y & x) | (y & z),
+            };
+            self.cpu.set_q(
+                d,
+                if w & (1 << 30) != 0 {
+                    v
+                } else {
+                    v as u64 as u128
+                },
+            );
             return Ok(());
         }
         // Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB (bits 28..24 = 11111)
@@ -1678,6 +2034,17 @@ impl Machine {
             return Ok(());
         }
 
+        // FCCMP/FCCMPE use immediate NZCV when the condition fails.
+        if w & 0xffa0_0c00 == 0x1e20_0400 {
+            if self.cpu.cond((w >> 12) & 15) {
+                return self.execute_fp((w & 0xffff_03e0) | 0x2000, pc);
+            }
+            self.cpu.n = w & 8 != 0;
+            self.cpu.z = w & 4 != 0;
+            self.cpu.c = w & 2 != 0;
+            self.cpu.v = w & 1 != 0;
+            return Ok(());
+        }
         // FCMP / FCMPE: bit21=1, bits 13..10 = 1000
         if ((w >> 21) & 1) == 1 && ((w >> 10) & 0xF) == 0b1000 {
             let with_zero = ((w >> 3) & 1) == 1;
@@ -1913,45 +2280,19 @@ fn bitfield_move(opc: u32, datasize: u32, rn_val: u64, rd_old: u64, immr: u32, i
     } else {
         0xFFFF_FFFF
     };
-    let src = rn_val & mask_all;
-    if imms >= immr {
-        // Extract (UBFX/SBFX): bits [immr, imms] to bottom.
-        let width = imms - immr + 1;
-        let raw = if width >= 64 {
-            src
-        } else {
-            (src >> immr) & ((1u64 << width) - 1)
-        };
-        if opc == 0b01 {
-            // SBFM: sign-extend from width-1
-            if width >= datasize || width == 0 {
-                raw
-            } else if (raw >> (width - 1)) & 1 == 1 {
-                raw | (!0u64 << width)
-            } else {
-                raw
-            }
-        } else {
-            raw
-        }
+    let (shift, start, width) = if imms >= immr {
+        (0, immr, imms - immr + 1)
     } else {
-        // Insert (UBFIZ/BFI): low (imms+1) bits of Rn placed at [datasize-immr ..]
-        let shift = datasize - immr;
-        let low_mask: u64 = if imms + 1 >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << (imms + 1)) - 1
-        };
-        let field_mask = (low_mask << shift) & mask_all;
-        let inserted = (src << shift) & field_mask;
-        if opc == 0b00 {
-            // BFI keeps untouched bits of Rd
-            let old = rd_old & mask_all;
-            (old & !field_mask) | inserted
-        } else {
-            inserted
-        }
-    }
+        (datasize - immr, 0, imms + 1)
+    };
+    let field = (u64::MAX >> (64 - width)) << shift;
+    let value = ((rn_val >> start) << shift) & field;
+    let result = match opc {
+        0 => sign_extend(value as i64, width + shift) as u64,
+        1 => (rd_old & !field) | value,
+        _ => value,
+    };
+    result & mask_all
 }
 
 fn sign_extend(v: i64, bits: u32) -> i64 {
@@ -1988,6 +2329,17 @@ mod tests {
         m.guest_sort(0x2000, 3, 4, 0x1000).unwrap();
         assert_eq!(m.memory.read_u32(0x2000).unwrap(), 1);
         assert_eq!(m.memory.read_u32(0x2008).unwrap(), 5);
+    }
+
+    #[test]
+    fn signed_insert_does_not_merge_old_index() {
+        assert_eq!(bitfield_move(0, 64, 1, 1, 61, 31), 8);
+        assert_eq!(
+            bitfield_move(0, 64, u32::MAX as u64, 1, 61, 31),
+            (-8i64) as u64
+        );
+        assert_eq!(bitfield_move(1, 64, 1, 1, 61, 31), 9);
+        assert_eq!(bitfield_move(1, 32, 0xab00, 0xff00, 8, 15), 0xffab);
     }
 
     #[test]

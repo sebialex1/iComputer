@@ -26,6 +26,7 @@ pub type MemResult<T> = Result<T, MemoryError>;
 /// accessing an address outside any mapped region is an error, never UB.
 #[derive(Debug, Default)]
 pub struct GuestMemory {
+    pub(crate) reservation: Option<(u64, usize)>,
     // Direct-mapped instruction pages, indexed by guest page number.
     // Writes invalidate only the matching page, including self-modifying code.
     code: [Option<(u64, Box<[u32; 1024]>)>; 32],
@@ -63,6 +64,11 @@ impl GuestMemory {
                 addr,
                 len: data.len() as u64,
             });
+        }
+        if let Some((base, len)) = self.reservation {
+            if addr < base + len as u64 && base < addr + data.len() as u64 {
+                self.reservation = None;
+            }
         }
         while !data.is_empty() {
             let slot = &mut self.code[(addr as usize >> 12) & 31];

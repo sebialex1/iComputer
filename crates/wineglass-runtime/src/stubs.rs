@@ -193,6 +193,69 @@ impl StubRegistry {
 
     pub fn install_builtins(&mut self) {
         self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
+        // One guest thread. Track recursive mutex ownership and Darwin errors.
+        let locks = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<u64, (u32, u32)>::new()));
+        for name in [
+            "pthread_mutexattr_init",
+            "pthread_mutexattr_settype",
+            "pthread_mutex_init",
+            "pthread_mutex_destroy",
+            "pthread_mutex_lock",
+            "pthread_mutex_trylock",
+            "pthread_mutex_unlock",
+        ] {
+            let locks = locks.clone();
+            self.register(
+                name,
+                stub_handler(move |a, mem, _| {
+                    let mut locks = locks.lock().unwrap();
+                    let [ptr, arg, ..] = a.args;
+                    if !mem.is_mapped(ptr, 4) {
+                        return StubOutcome::Return(22);
+                    }
+                    let (kind, depth) = locks.get(&ptr).copied().unwrap_or_default();
+                    let status = match name {
+                        "pthread_mutexattr_init" => {
+                            let _ = mem.write_u32(ptr, 0);
+                            0
+                        }
+                        "pthread_mutexattr_settype" if arg <= 3 => {
+                            let _ = mem.write_u32(ptr, arg as u32);
+                            0
+                        }
+                        "pthread_mutex_init" => {
+                            let ty = if arg == 0 {
+                                0
+                            } else {
+                                mem.read_u32(arg).unwrap_or(0)
+                            };
+                            locks.insert(ptr, (ty, 0));
+                            0
+                        }
+                        "pthread_mutex_destroy" if depth != 0 => 16,
+                        "pthread_mutex_destroy" => {
+                            locks.remove(&ptr);
+                            0
+                        }
+                        "pthread_mutex_unlock" if depth == 0 => 1,
+                        "pthread_mutex_unlock" => {
+                            locks.insert(ptr, (kind, depth - 1));
+                            0
+                        }
+                        "pthread_mutex_lock" | "pthread_mutex_trylock"
+                            if kind == 2 || depth == 0 =>
+                        {
+                            locks.insert(ptr, (kind, depth + 1));
+                            0
+                        }
+                        "pthread_mutex_trylock" => 16,
+                        "pthread_mutex_lock" => 11,
+                        _ => 22,
+                    };
+                    StubOutcome::Return(status)
+                }),
+            );
+        }
         // Per-process Park-Miller state for libc rand/srand.
         let seed = std::sync::Arc::new(std::sync::Mutex::new(1u32));
         let setter = seed.clone();
@@ -289,12 +352,16 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
-        for symbol in ["snprintf", "vsnprintf"] {
+        for symbol in ["snprintf", "vsnprintf", "sprintf"] {
             self.register(
                 symbol,
                 stub_handler(
                     move |a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
-                        let (dst, cap, fmt_ptr) = (a.args[0], a.args[1] as usize, a.args[2]);
+                        let (dst, cap, fmt_ptr) = if symbol == "sprintf" {
+                            (a.args[0], usize::MAX, a.args[1])
+                        } else {
+                            (a.args[0], a.args[1] as usize, a.args[2])
+                        };
                         let fmt = mem.read_cstring(fmt_ptr, 8192).unwrap_or_default();
                         let mut idx = 0usize;
                         let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
@@ -322,6 +389,23 @@ impl StubRegistry {
             );
         }
         // ---- string / memory stubs (phase 2) ----
+        self.register(
+            "strstr",
+            stub_handler(|a, mem, _| {
+                let bytes =
+                    |p| guest_strlen(mem, p).and_then(|n| mem.read_bytes(p, n as usize).ok());
+                let found = bytes(a.args[0])
+                    .zip(bytes(a.args[1]))
+                    .and_then(|(text, pattern)| {
+                        if pattern.is_empty() {
+                            Some(0)
+                        } else {
+                            text.windows(pattern.len()).position(|v| v == pattern)
+                        }
+                    });
+                StubOutcome::Return(found.map_or(0, |i| a.args[0] + i as u64))
+            }),
+        );
         self.register(
             "strlen",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
@@ -423,6 +507,21 @@ impl StubRegistry {
             }),
         );
         self.register(
+            "memset_pattern16",
+            stub_handler(|a, mem, _| {
+                let [dst, pattern, n, ..] = a.args;
+                if let Ok(bytes) = mem.read_bytes(pattern, 16) {
+                    if mem.is_mapped(dst, n) {
+                        let block = bytes.repeat(256);
+                        for i in (0..n).step_by(4096) {
+                            let _ = mem.write_bytes(dst + i, &block[..(n - i).min(4096) as usize]);
+                        }
+                    }
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+        self.register(
             "memset",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, c, n) = (a.args[0], a.args[1] as u8, a.args[2] as usize);
@@ -489,6 +588,76 @@ impl StubRegistry {
             }),
         );
         self.register("atof", self.handlers["strtod"].clone());
+        self.register(
+            "__sincosf_stret",
+            stub_handler(|a, _, _| {
+                let (s, c) = f32::from_bits(a.fp[0] as u32).sin_cos();
+                StubOutcome::ReturnRect([s.to_bits() as u64, c.to_bits() as u64, 0, 0])
+            }),
+        );
+        self.register("__exp10f",stub_handler(|a,_,_|StubOutcome::ReturnFloat(10f32.powf(f32::from_bits(a.fp[0]as u32)).to_bits()as u64)));
+        for name in ["__tolower", "__toupper", "tolower", "toupper"] {
+            self.register(
+                name,
+                stub_handler(move |a, _, _| {
+                    let c = a.args[0] as u32;
+                    let output = if c > 127 {
+                        c
+                    } else if name.ends_with("lower") {
+                        (c as u8).to_ascii_lowercase() as u32
+                    } else {
+                        (c as u8).to_ascii_uppercase() as u32
+                    };
+                    StubOutcome::Return(output as u64)
+                }),
+            );
+        }
+        // Darwin scalar math calls pass their values in s0/s1 or d0/d1.
+        for symbol in [
+            "sinf", "cosf", "acosf", "tanf", "tanhf", "log10f", "logf", "powf", "fmodf", "sin",
+            "cos", "pow", "log", "fmod", "exp", "exp2f", "expf", "atan2f", "atanf", "asinhf",
+            "asinf",
+        ] {
+            self.register(
+                symbol,
+                stub_handler(move |a, _, _| {
+                    macro_rules! evaluate {
+                        ($op:expr,$x:expr,$y:expr) => {
+                            match $op {
+                                "exp" => $x.exp(),
+                                "exp2" => $x.exp2(),
+                                "atan2" => $x.atan2($y),
+                                "atan" => $x.atan(),
+                                "asinh" => $x.asinh(),
+                                "asin" => $x.asin(),
+                                "sin" => $x.sin(),
+                                "cos" => $x.cos(),
+                                "acos" => $x.acos(),
+                                "tan" => $x.tan(),
+                                "tanh" => $x.tanh(),
+                                "log" => $x.ln(),
+                                "log10" => $x.log10(),
+                                "pow" => $x.powf($y),
+                                "fmod" => $x % $y,
+                                _ => unreachable!(),
+                            }
+                        };
+                    }
+                    let bits = if let Some(op) = symbol.strip_suffix('f') {
+                        evaluate!(
+                            op,
+                            f32::from_bits(a.fp[0] as u32),
+                            f32::from_bits(a.fp[1] as u32)
+                        )
+                        .to_bits() as u64
+                    } else {
+                        evaluate!(symbol, f64::from_bits(a.fp[0]), f64::from_bits(a.fp[1]))
+                            .to_bits()
+                    };
+                    StubOutcome::ReturnFloat(bits)
+                }),
+            );
+        }
         self.register(
             "fabs",
             stub_handler(|a: &StubArgs, _m, _o| {
@@ -739,6 +908,17 @@ impl StubRegistry {
                     let _ = mem.write_u32(tz + 4, 0);
                 }
                 StubOutcome::Return(0)
+            }),
+        );
+        self.register(
+            "clock_gettime_nsec_np",
+            stub_handler(|a, _, _| {
+                StubOutcome::Return(if a.args[0] == 0 {
+                    let t = wineglass_host::unix_time();
+                    (t.secs as u64) * 1_000_000_000 + t.nanos as u64
+                } else {
+                    wineglass_host::monotonic_nanos()
+                })
             }),
         );
         self.register(
