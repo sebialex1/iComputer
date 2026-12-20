@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "android")]
 pub mod audio_aaudio;
+#[cfg(not(windows))]
+pub mod audio_decode;
 pub mod audio_mp3;
 pub mod audio_output;
 #[cfg(windows)]

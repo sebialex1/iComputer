@@ -8,15 +8,21 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.Log;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -86,6 +92,12 @@ public class WineglassActivity extends NativeActivity {
 
     /** Called with the full text of the input view after every keyboard edit. */
     public native void nativeKeyboardText(String text);
+
+    /** Called when a new keyboard session starts with an empty input view. */
+    public native void nativeKeyboardReset();
+
+    /** Called when the user put the keyboard away without the guest asking. */
+    public native void nativeKeyboardDismissed();
 
     /** Extra callback: the keyboard could not be shown; the reason is logged. */
     public native void nativeKeyboardError(String message);
@@ -187,6 +199,21 @@ public class WineglassActivity extends NativeActivity {
     private EditText keyboardField;
 
     /**
+     * True while the field is cleared for a new session, so the watcher does not
+     * report the clear as typing.
+     */
+    private boolean keyboardClearing;
+
+    /** True between showing the keyboard and the user putting it away. */
+    private boolean keyboardActive;
+
+    /**
+     * True once the input method really appeared. An insets change that arrives
+     * before it does must not count as a dismissal.
+     */
+    private boolean imeSeenVisible;
+
+    /**
      * Brings up the system keyboard because a guest text field took focus.
      *
      * <p>The field is one pixel and transparent, so it never covers the guest's
@@ -200,15 +227,35 @@ public class WineglassActivity extends NativeActivity {
             public void run() {
                 try {
                     ensureKeyboardField();
+                    // A new session starts from an empty field, so the guest is
+                    // never sent text left over from an earlier one. The watcher
+                    // is suppressed while clearing, and the native side is told
+                    // separately so its diff baseline starts empty too.
+                    keyboardClearing = true;
                     keyboardField.setText("");
+                    keyboardClearing = false;
+                    nativeKeyboardReset();
+                    keyboardActive = true;
+                    imeSeenVisible = false;
                     keyboardField.requestFocus();
-                    InputMethodManager imm = (InputMethodManager)
+                    final InputMethodManager imm = (InputMethodManager)
                             getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm == null) {
                         throw new IllegalStateException("this device has no input method service");
                     }
-                    imm.showSoftInput(keyboardField, InputMethodManager.SHOW_IMPLICIT);
+                    // The field may have just been attached, so give the window
+                    // one loop to lay it out and hand it focus before asking for
+                    // the keyboard; asking in the same pass is ignored on some
+                    // devices.
+                    keyboardField.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            imm.showSoftInput(keyboardField, InputMethodManager.SHOW_IMPLICIT);
+                        }
+                    });
                 } catch (Exception error) {
+                    keyboardActive = false;
+                    imeSeenVisible = false;
                     Log.e(TAG, "cannot show the keyboard", error);
                     nativeKeyboardError("cannot show the keyboard: " + error);
                 }
@@ -222,6 +269,10 @@ public class WineglassActivity extends NativeActivity {
             @Override
             public void run() {
                 try {
+                    // The guest let go of the field, so this is not a user
+                    // dismissal and must not clear focus a second time.
+                    keyboardActive = false;
+                    imeSeenVisible = false;
                     if (keyboardField == null) {
                         return;
                     }
@@ -239,15 +290,74 @@ public class WineglassActivity extends NativeActivity {
         });
     }
 
+    /**
+     * The input method went away without the guest asking: Done, the back
+     * gesture, or the activity losing focus. Reported once, because the guest
+     * has no idea the platform keyboard vanished and would keep its field
+     * focused forever, which is what stopped the keyboard from opening again.
+     */
+    private void onImeHidden() {
+        if (!keyboardActive || !imeSeenVisible) {
+            return;
+        }
+        reportDismissal();
+    }
+
+    /**
+     * Tells the native side once that the keyboard is gone, so guest focus is
+     * cleared and the next tap asks for it again.
+     */
+    private void reportDismissal() {
+        if (!keyboardActive) {
+            return;
+        }
+        keyboardActive = false;
+        imeSeenVisible = false;
+        if (keyboardField != null) {
+            keyboardField.clearFocus();
+        }
+        nativeKeyboardDismissed();
+    }
+
+    /** Puts the keyboard away because the user finished with the field. */
+    private void dismissKeyboard() {
+        if (keyboardField != null) {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(keyboardField.getWindowToken(), 0);
+            }
+        }
+        reportDismissal();
+    }
+
     private void ensureKeyboardField() {
         if (keyboardField != null) {
             return;
         }
         EditText field = new EditText(this);
+        // One invisible pixel that nothing can touch: the IME owns it, the guest
+        // never sees it.
         field.setAlpha(0f);
         field.setBackground(null);
-        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        field.setSingleLine(false);
+        field.setCursorVisible(false);
+        field.setSoundEffectsEnabled(false);
+        field.setClickable(false);
+        field.setLongClickable(false);
+        field.setFocusable(true);
+        field.setFocusableInTouchMode(true);
+        // A single line with an explicit Done action: the guest gets typed
+        // characters, and the user always has a way to put the keyboard away.
+        // Suggestions and autocorrect are off because the guest decides what
+        // the text means.
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        // Without these flags the IME opens its full-screen extract editor in
+        // landscape, replacing the game with a black panel that shows the
+        // field's contents.
+        field.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_ACTION_DONE);
         field.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -259,7 +369,38 @@ public class WineglassActivity extends NativeActivity {
 
             @Override
             public void afterTextChanged(Editable s) {
+                if (keyboardClearing) {
+                    return;
+                }
                 nativeKeyboardText(s == null ? "" : s.toString());
+            }
+        });
+        field.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView view, int actionId, KeyEvent event) {
+                dismissKeyboard();
+                return true;
+            }
+        });
+        // The system can put the IME away too (back gesture, switching apps).
+        // Window insets are the only reliable report of that.
+        field.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                boolean visible;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    visible = insets.isVisible(WindowInsets.Type.ime());
+                } else {
+                    visible = insets.getSystemWindowInsetBottom() > 0;
+                }
+                if (visible) {
+                    if (keyboardActive) {
+                        imeSeenVisible = true;
+                    }
+                } else {
+                    onImeHidden();
+                }
+                return insets;
             }
         });
         addContentView(field, new ViewGroup.LayoutParams(1, 1));

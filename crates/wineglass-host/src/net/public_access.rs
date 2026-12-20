@@ -23,7 +23,7 @@ enum HostAccess {
 }
 
 #[derive(Debug)]
-pub(crate) struct PublicNetwork {
+pub struct PublicNetwork {
     hosts: HostAccess,
     // Numeric permits do not assert which hostname an opaque TCP stream will
     // use on a shared IP. The caller must independently verify the host route
@@ -32,7 +32,7 @@ pub(crate) struct PublicNetwork {
 }
 
 impl PublicNetwork {
-    pub(crate) fn from_args(
+    pub fn from_args(
         args: &[String],
         offline: bool,
         headless: bool,
@@ -95,6 +95,13 @@ impl PublicNetwork {
         Ok(Some(Self::new(HostAccess::Approved(host_rules))))
     }
 
+    /// Public internet access for a whole app session, the way a phone app
+    /// expects it: eligible public names on a guest-chosen port, still subject
+    /// to the resolver and public-route checks.
+    pub fn all_public() -> Self {
+        Self::new(HostAccess::AllPublic)
+    }
+
     fn new(hosts: HostAccess) -> Self {
         Self {
             hosts,
@@ -102,7 +109,7 @@ impl PublicNetwork {
         }
     }
 
-    pub(crate) fn allows_host(&self, host: &str, port: u16) -> bool {
+    pub fn allows_host(&self, host: &str, port: u16) -> bool {
         let Some(host) = canonical_host(host) else {
             return false;
         };
@@ -122,9 +129,9 @@ impl PublicNetwork {
         }
     }
 
-    pub(crate) fn remember_at(&self, host: &str, endpoint: SocketAddr, now: Instant) {
+    pub fn remember_at(&self, host: &str, endpoint: SocketAddr, now: Instant) {
         if !self.allows_host(host, endpoint.port())
-            || wineglass_host::net::TcpAccess::PublicOnly
+            || super::TcpAccess::PublicOnly
                 .check_target(endpoint)
                 .is_err()
         {
@@ -139,7 +146,7 @@ impl PublicNetwork {
         }
     }
 
-    pub(crate) fn permits_at(&self, endpoint: SocketAddr, now: Instant) -> bool {
+    pub fn permits_at(&self, endpoint: SocketAddr, now: Instant) -> bool {
         self.endpoints
             .lock()
             .ok()

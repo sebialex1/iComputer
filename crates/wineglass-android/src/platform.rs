@@ -2,9 +2,11 @@
 //! the per-frame egui paint loop shared by the launcher and the guest view.
 //!
 //! There is no winit here. Android hands us the native window directly, so the
-//! swapchain is created on `InitWindow`, resized on `WindowResized`, dropped on
-//! `TerminateWindow` and rebuilt after a resume. That covers rotation and
-//! surface recreation without ever presenting a stale surface.
+//! swapchain is created on `InitWindow`, resized on `WindowResized` and rebuilt
+//! after a resume against the device that is already running. Android destroys
+//! the window when the activity pauses and hands back a different one later;
+//! the device, and every texture uploaded to it, must outlive that or the guest
+//! comes back to a black screen.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -169,7 +171,9 @@ impl Host {
             Lifecycle::WindowDestroyed => self.drop_surface("window destroyed"),
             Lifecycle::Redraw => self.dirty = true,
             Lifecycle::Resume => {
-                if self.gpu.is_none() {
+                // The device outlives a pause, but its surface does not: without
+                // one there is nothing to present to until the window is back.
+                if self.gpu.as_ref().map_or(true, |gpu| !gpu.has_surface()) {
                     self.create_surface();
                 }
                 // A folder of IPAs the user picked is checked again on every
@@ -198,7 +202,21 @@ impl Host {
         let width = window.width().max(1) as u32;
         let height = window.height().max(1) as u32;
         self.pixels_per_point = self.density();
-        match Gpu::new(window.ptr().as_ptr().cast(), width, height) {
+        let handle = window.ptr().as_ptr().cast::<std::ffi::c_void>();
+        // Coming back from the background hands us a new window, not a new GPU:
+        // the device and every texture on it survive, so only the swapchain is
+        // rebuilt. See `Gpu::attach`.
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.attach(handle, width, height) {
+                Ok(()) => {
+                    wlog!(self.log, "vulkan surface reattached {width}x{height}");
+                    self.dirty = true;
+                    return;
+                }
+                Err(error) => wlog!(self.log, "vulkan surface failed, rebuilding: {error}"),
+            }
+        }
+        match Gpu::new(handle, width, height) {
             Ok(gpu) => {
                 wlog!(
                     self.log,
@@ -216,8 +234,10 @@ impl Host {
     }
 
     fn drop_surface(&mut self, why: &str) {
-        if self.gpu.take().is_some() {
-            wlog!(self.log, "vulkan surface released ({why})");
+        if let Some(gpu) = self.gpu.as_mut() {
+            if gpu.release_window() {
+                wlog!(self.log, "vulkan surface released ({why})");
+            }
         }
     }
 
@@ -445,7 +465,24 @@ impl Host {
                 }
             }
         }
+        // The user can put the IME away (Done, the back gesture, focus loss)
+        // without the guest ever resigning: the guest has no idea the platform
+        // keyboard vanished. Taken before the guest branch so a dismissal that
+        // races a guest shutdown is not left pending for the next session.
+        let keyboard_dismissed = crate::intent::take_keyboard_dismissed();
         if let Some(guest) = self.guest.as_mut() {
+            // Clearing guest focus here is what makes the next tap on a text
+            // field a real focus change again. Leaving it set kept
+            // `wants_keyboard` true, so `keyboard_shown` never differed and the
+            // keyboard could not be shown a second time.
+            if keyboard_dismissed {
+                guest.session.clear_keyboard_focus();
+                self.keyboard_shown = false;
+                wlog!(
+                    self.log,
+                    "keyboard: put away by the user, guest focus cleared"
+                );
+            }
             // A guest text field that took focus owns the keyboard: show it
             // when focus arrives and take it away when the field lets go.
             let wanted = guest.session.wants_keyboard();
@@ -462,8 +499,11 @@ impl Host {
                     Err(error) => wlog!(self.log, "keyboard: {error}"),
                 }
             }
-            while let Some(text) = crate::intent::take_keyboard_text() {
-                guest.session.send_text(text);
+            for event in crate::intent::take_keyboard_events() {
+                match event {
+                    crate::intent::KeyboardEvent::Text(text) => guest.session.send_text(text),
+                    crate::intent::KeyboardEvent::Reset => guest.session.reset_text(),
+                }
             }
             if let Some(exit) = guest.session.poll() {
                 let reason = match exit {
@@ -550,6 +590,8 @@ impl Host {
             guest.session.shutdown();
         }
         self.drop_surface("shutdown");
+        // The activity is going away for good, so the device goes with it.
+        self.gpu = None;
     }
 }
 

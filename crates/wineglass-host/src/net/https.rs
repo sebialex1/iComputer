@@ -1,5 +1,7 @@
-//! Single HTTPS hop via OS curl. A checked address pins the connection while
-//! the URL hostname remains authoritative for TLS verification.
+//! Single HTTPS hop. A checked address pins the connection while the URL
+//! hostname remains authoritative for TLS verification. The hop is completed
+//! by OS curl, or by an in-process TLS client on platforms without curl.
+#![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
 use super::{HttpResponse, NetworkError, NetworkPolicy};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,8 +18,8 @@ const MAX_URL: usize = 8 * 1024;
 const MAX_REQUEST_BODY: usize = 64 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_REQUEST_HEADERS_BYTES: usize = 16 * 1024;
-const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
-const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
+pub(super) const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(30);
 const MAX_DNS_TIME: Duration = Duration::from_secs(5);
 const MAX_DNS_ANSWERS: usize = 32;
@@ -33,6 +35,21 @@ pub(super) struct Request<'a> {
     pub policy: NetworkPolicy,
 }
 
+/// One validated HTTPS hop: the URL the guest asked for, the pinned numeric
+/// address that was DNS-checked and route-authorized, and the exact request
+/// bytes to send. Both the OS curl transport and the pure-Rust TLS transport
+/// consume this, so they act on identical, already-vetted inputs.
+pub(super) struct Hop {
+    pub url: Url,
+    pub port: u16,
+    pub name: Option<String>,
+    pub address: IpAddr,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub time: Duration,
+}
+
 pub(super) fn execute(request: Request<'_>) -> Result<HttpResponse, NetworkError> {
     execute_scoped(request, |_, _| true)
 }
@@ -46,8 +63,20 @@ pub(super) fn execute_scoped(
         authorize_host,
         resolve_host,
         super::public_route::authorize,
-        run_curl,
+        https_transport,
     )
+}
+
+/// Android ships no OS curl, so its HTTPS hop is completed in-process by a
+/// pure-Rust TLS client. Everywhere else keeps the existing curl transport.
+#[cfg(target_os = "android")]
+fn https_transport(hop: Hop) -> Result<Vec<u8>, NetworkError> {
+    super::https_tls::run(hop)
+}
+
+#[cfg(not(target_os = "android"))]
+fn https_transport(hop: Hop) -> Result<Vec<u8>, NetworkError> {
+    run_curl(hop)
 }
 
 fn io(message: &'static str) -> NetworkError {
@@ -82,7 +111,7 @@ where
     H: FnOnce(&str, u16) -> bool,
     R: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, NetworkError>,
     A: FnOnce(SocketAddr) -> bool,
-    T: FnOnce(String, Duration) -> Result<Vec<u8>, NetworkError>,
+    T: FnOnce(Hop) -> Result<Vec<u8>, NetworkError>,
 {
     let deadline = Instant::now() + req.timeout.clamp(Duration::from_secs(1), MAX_TIME);
     let url = parse_url(req.url)?;
@@ -139,18 +168,18 @@ where
     if !authorize(SocketAddr::new(route_address, port)) {
         return Err(denied("HTTPS route is not an authorized public route"));
     }
-    let time = remaining(deadline)?;
-    let config = curl_config(
-        &url,
+    let pinned_name = pin_name.map(str::to_owned);
+    let hop = Hop {
+        url,
         port,
-        pin_name,
+        name: pinned_name,
         address,
-        &method,
-        req.headers,
-        body,
-        time,
-    );
-    parse_response(&transport(config, remaining(deadline)?)?)
+        method: method.to_owned(),
+        headers: req.headers.to_vec(),
+        body: body.to_owned(),
+        time: remaining(deadline)?,
+    };
+    parse_response(&transport(hop)?)
 }
 
 fn parse_url(input: &str) -> Result<Url, NetworkError> {
@@ -359,6 +388,67 @@ fn add_option(config: &mut String, option: &str, value: &str) {
     config.push_str("\"\n");
 }
 
+/// One HTTP/1.1 request with `Connection: close`, so the response arrives as a
+/// complete byte stream that the shared response parser can read unchanged.
+pub(super) fn serialize_request(hop: &Hop) -> Vec<u8> {
+    let mut target = hop.url.path().to_owned();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(query) = hop.url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let host = match hop.url.host_str() {
+        Some(host) if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
+        Some(host) => host.to_owned(),
+        None => hop.address.to_string(),
+    };
+    let authority = if hop.port == 443 {
+        host
+    } else {
+        format!("{host}:{}", hop.port)
+    };
+    let mut head = format!("{} {target} HTTP/1.1\r\nHost: {authority}\r\n", hop.method);
+    if !hop
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        head.push_str("User-Agent: Wineglass/1.0\r\n");
+    }
+    if !hop
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+    {
+        head.push_str("Accept: */*\r\n");
+    }
+    // The response parser hands the body on as bytes with no content decoding,
+    // so ask for an unfiltered representation rather than risk a compressed one.
+    if !hop
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+    {
+        head.push_str("Accept-Encoding: identity\r\n");
+    }
+    head.push_str("Connection: close\r\n");
+    if !hop.body.is_empty() || !matches!(hop.method.as_str(), "GET" | "HEAD") {
+        head.push_str(&format!("Content-Length: {}\r\n", hop.body.len()));
+    }
+    for (name, value) in &hop.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let mut request = head.into_bytes();
+    request.extend_from_slice(hop.body.as_bytes());
+    request
+}
+
 fn curl_config(
     url: &Url,
     port: u16,
@@ -459,12 +549,23 @@ fn curl_command(program: &std::path::Path) -> Command {
     command
 }
 
-fn run_curl(config: String, timeout: Duration) -> Result<Vec<u8>, NetworkError> {
+#[cfg(not(target_os = "android"))]
+fn run_curl(hop: Hop) -> Result<Vec<u8>, NetworkError> {
+    let config = curl_config(
+        &hop.url,
+        hop.port,
+        hop.name.as_deref(),
+        hop.address,
+        &hop.method,
+        &hop.headers,
+        &hop.body,
+        hop.time,
+    );
     let mut command = curl_command(&system_curl()?);
     run_pipes(
         &mut command,
         config,
-        timeout,
+        hop.time,
         MAX_RESPONSE_BODY + MAX_RESPONSE_HEADERS_BYTES,
     )
 }
@@ -654,6 +755,55 @@ mod tests {
 
     const PUBLIC: &str = "93.184.216.34:443";
 
+
+    #[test]
+    fn raw_request_serialization_pins_authority_and_closes_connection() {
+        let mut r = req("https://guest-example.com/search?q=fixture");
+        let headers = [
+            ("Authorization".to_owned(), "Bearer fixture".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        r.headers = &headers;
+        r.body = b"fixture=only";
+        let hop = Hop {
+            url: Url::parse(r.url).unwrap(),
+            port: 8443,
+            name: Some("guest-example.com".to_owned()),
+            address: "93.184.216.34".parse().unwrap(),
+            method: "POST".to_owned(),
+            headers: headers.to_vec(),
+            body: String::from_utf8(r.body.to_vec()).unwrap(),
+            time: Duration::from_secs(2),
+        };
+        let text = String::from_utf8(serialize_request(&hop)).unwrap();
+        assert!(text.starts_with("POST /search?q=fixture HTTP/1.1\r\n"));
+        assert!(text.contains("Host: guest-example.com:8443\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.contains("Content-Length: 12\r\n"));
+        assert!(text.contains("Authorization: Bearer fixture\r\n"));
+        // A caller-supplied Accept is not duplicated by the default header.
+        assert_eq!(text.matches("Accept:").count(), 1);
+        assert!(text.ends_with("\r\n\r\nfixture=only"));
+    }
+
+    #[test]
+    fn raw_request_serialization_brackets_ipv6_and_omits_default_port() {
+        let hop = Hop {
+            url: Url::parse("https://[2001:db8::1]/a").unwrap(),
+            port: 443,
+            name: None,
+            address: "2001:db8::1".parse().unwrap(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: String::new(),
+            time: Duration::from_secs(2),
+        };
+        let text = String::from_utf8(serialize_request(&hop)).unwrap();
+        assert!(text.contains("Host: [2001:db8::1]\r\n"));
+        assert!(!text.contains(":443\r\n"));
+        assert!(!text.contains("Content-Length"));
+        assert!(text.contains("User-Agent: Wineglass/1.0\r\n"));
+    }
     #[test]
     fn host_allowlist_receives_canonical_name_and_port_before_dns() {
         let called = Cell::new(0);
@@ -666,7 +816,7 @@ mod tests {
             },
             |_, _, _| panic!("unapproved host reached DNS"),
             |_| panic!("unapproved host reached OS route"),
-            |_, _| panic!("unapproved host reached transport"),
+            |_| panic!("unapproved host reached transport"),
         );
         assert_eq!(called.get(), 1);
         assert!(matches!(result, Err(NetworkError::BlockedByPolicy(_))));
@@ -679,7 +829,7 @@ mod tests {
     ) -> Result<HttpResponse, NetworkError>
     where
         R: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, NetworkError>,
-        T: FnOnce(String, Duration) -> Result<Vec<u8>, NetworkError>,
+        T: FnOnce(Hop) -> Result<Vec<u8>, NetworkError>,
     {
         execute_with_route(req, |_, _| true, resolve, |_| true, transport)
     }
@@ -701,7 +851,7 @@ mod tests {
                 called.set(called.get() + 1);
                 false
             },
-            |_, _| panic!("unapproved host routing reached curl"),
+            |_| panic!("unapproved host routing reached curl"),
         );
         assert_eq!(called.get(), 1);
         assert!(matches!(result, Err(NetworkError::BlockedByPolicy(_))));
@@ -735,13 +885,33 @@ mod tests {
                     "1.1.1.1:443".parse().unwrap(),
                 ])
             },
-            |config, _| {
+            |hop| {
+                // The transport sees the canonical URL host for TLS, the
+                // checked numeric address for dialing, and the guest's exact
+                // request values, which is what both transports require.
+                assert_eq!(hop.name.as_deref(), Some("guest-example.com"));
+                assert_eq!(hop.port, 443);
+                assert_eq!(hop.address, "93.184.216.34".parse::<IpAddr>().unwrap());
+                assert_eq!(hop.url.as_str(), "https://guest-example.com/search?q=guest-secret");
+                assert_eq!(
+                    hop.headers,
+                    [("Authorization".to_owned(), "Bearer secret-bearer".to_owned())]
+                );
+                assert_eq!(hop.body, "@not-a-host-file\né");
+                // The OS curl configuration built from those same values stays
+                // proxy-free, redirect-free and never insecure.
+                let config = curl_config(
+                    &hop.url,
+                    hop.port,
+                    hop.name.as_deref(),
+                    hop.address,
+                    &hop.method,
+                    &hop.headers,
+                    &hop.body,
+                    hop.time,
+                );
                 assert!(config.contains("resolve = \"guest-example.com:443:93.184.216.34\""));
                 assert!(!config.contains("1.1.1.1"));
-                assert!(
-                    config.contains("url = \"https://guest-example.com/search?q=guest-secret\"")
-                );
-                assert!(config.contains("header = \"Authorization: Bearer secret-bearer\""));
                 assert!(config.contains("data-raw = \"@not-a-host-file\\né\""));
                 for line in [
                     "noproxy = \"*\"",
@@ -779,7 +949,7 @@ mod tests {
             assert!(execute_using(
                 req(url),
                 |_, _, _| panic!("must not resolve {url}"),
-                |_, _| panic!("must not connect {url}")
+                |_| panic!("must not connect {url}")
             )
             .is_err());
         }
@@ -791,7 +961,7 @@ mod tests {
                     "100.64.10.2:443".parse().unwrap(),
                 ])
             },
-            |_, _| panic!("mixed prohibited answer reached transport"),
+            |_| panic!("mixed prohibited answer reached transport"),
         );
         assert!(matches!(result, Err(NetworkError::BlockedByPolicy(_))));
     }
@@ -811,7 +981,7 @@ mod tests {
             let result = execute_using(
                 r,
                 |_, _, _| panic!("invalid header reached DNS"),
-                |_, _| panic!("invalid header reached transport"),
+                |_| panic!("invalid header reached transport"),
             );
             assert!(result.is_err());
         }
@@ -819,7 +989,7 @@ mod tests {
         let result = execute_using(
             req("https://guest-example.com/"),
             |_, _, _| Ok(vec![PUBLIC.parse().unwrap()]),
-            |_, _| {
+            |_| {
                 calls.set(calls.get() + 1);
                 Ok(
                     b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/sensitive-value\r\n\r\n"
@@ -854,7 +1024,17 @@ mod tests {
         assert!(execute_using(
             r,
             |_, _, _| Ok(vec![PUBLIC.parse().unwrap()]),
-            |config, _| {
+            |hop| {
+                let config = curl_config(
+                    &hop.url,
+                    hop.port,
+                    hop.name.as_deref(),
+                    hop.address,
+                    &hop.method,
+                    &hop.headers,
+                    &hop.body,
+                    hop.time,
+                );
                 assert!(config
                     .lines()
                     .any(|line| line.starts_with("header = \"Cookie: ")));

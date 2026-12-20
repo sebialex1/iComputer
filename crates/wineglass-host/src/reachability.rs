@@ -9,11 +9,51 @@ pub fn has_route(address: IpAddr) -> Option<bool> {
     {
         windows_route(address)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        android_route(address)
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         let _ = address;
         None
     }
+}
+
+/// Android offers no portable route-table query, so let the kernel pick a
+/// source address for a probe destination. `connect` on a UDP socket sends
+/// nothing; it only fails when this namespace has no route to the address.
+#[cfg(target_os = "android")]
+fn android_route(address: IpAddr) -> Option<bool> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    // TEST-NET-1 and the IPv6 documentation prefix: never a real service, and
+    // no packet leaves the socket during a connect either way.
+    let (probe, bind): (SocketAddr, SocketAddr) = match address {
+        IpAddr::V4(v4) => (
+            SocketAddr::new(
+                if v4.is_unspecified() {
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+                } else {
+                    address
+                },
+                9,
+            ),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        ),
+        IpAddr::V6(v6) => (
+            SocketAddr::new(
+                if v6.is_unspecified() {
+                    "2001:db8::1".parse::<IpAddr>().ok()?
+                } else {
+                    address
+                },
+                9,
+            ),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        ),
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    Some(socket.connect(probe).is_ok())
 }
 
 #[cfg(any(windows, test))]

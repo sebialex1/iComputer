@@ -44,6 +44,8 @@ const WARMUP_TICKS: u32 = 4;
 const WARMUP_CALLBACK_STEPS: u64 = 12_000_000;
 const DISPLAY_CALLBACK_STEPS: u64 = 192_000_000;
 const TOUCH_CALLBACK_STEPS: u64 = 12_000_000;
+/// One keyboard edit is at most a short string operation in the guest.
+const TEXT_CALLBACK_STEPS: u64 = 4_000_000;
 const ACTIVATION_CALLBACK_STEPS: u64 = 12_000_000;
 const CONTAINER_LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -71,6 +73,9 @@ enum Command {
     Touch(SurfacePointer),
     /// The full text of the focused field, straight from the input method.
     Text(String),
+    /// A new keyboard session started with an empty field: the diff baseline
+    /// must be forgotten without owing the guest any edit.
+    TextReset,
     Shutdown,
 }
 
@@ -136,6 +141,39 @@ impl GuestSession {
         // 3. Stubs: built-ins, framework bridge, then guest audio (disabled
         //    unless a host output provider is available).
         let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
+        // Public internet through the same mediated path the desktop shell
+        // builds: bounded DNS, public-route TCP and the HTTPS policy, open to
+        // any eligible public host for this session. Without this the built-in
+        // registry answers DNS offline and denies every dial.
+        {
+            use wineglass_host::net::{
+                bounded_dns::BoundedDns, public_access::PublicNetwork, public_route, BoundedTcp,
+                TcpAccess,
+            };
+            let policy = std::sync::Arc::new(PublicNetwork::all_public());
+            let allow_name = policy.clone();
+            let resolver = BoundedDns::public_only(
+                move |name, port| allow_name.allows_host(name, port),
+                public_route::authorize,
+            );
+            let addrinfo_policy = policy.clone();
+            stubs.install_guest_addrinfo_with_observer(resolver, move |name, address| {
+                addrinfo_policy.remember_at(name, address, Instant::now());
+            });
+            let tcp_policy = policy.clone();
+            let transport = BoundedTcp::with_route_check(TcpAccess::PublicOnly, move |address| {
+                tcp_policy.permits_at(address, Instant::now()) && public_route::authorize(address)
+            });
+            wineglass_runtime::stubs::install_guest_tcp(&mut stubs, transport);
+            fw_state
+                .lock()
+                .unwrap()
+                .set_public_https_policy(move |name, port| policy.allows_host(name, port));
+        }
+        wlog!(
+            log,
+            "guest network: bounded DNS, leased public TCP and HTTPS policy installed"
+        );
         wineglass_frameworks::install_framework_stubs(&mut stubs, fw_state.clone());
         let audio = AudioBridge::new(crate::audio::host_output_available());
         wlog!(log, "guest audio enabled: {}", audio.enabled());
@@ -149,7 +187,7 @@ impl GuestSession {
                 log,
                 "guest has {} unresolved imports (bound to failing stubs): {:?}",
                 plan.missing_imports.len(),
-                plan.missing_imports.iter().take(8).collect::<Vec<_>>()
+                plan.missing_imports.iter().collect::<Vec<_>>()
             );
         }
         let mut machine = wineglass_loader::load(&macho, &bytes, stubs)
@@ -285,6 +323,7 @@ impl GuestSession {
         let worker_fw = fw_state.clone();
         let worker_mailbox = mailbox.clone();
         let worker_log = log.clone();
+        let worker_audio = audio.clone();
         let missing_imports = outcome.missing_imports.clone();
         let last_stub = outcome
             .stub_log
@@ -302,6 +341,7 @@ impl GuestSession {
                     activation_window,
                     display_time,
                     last_draws.take(),
+                    worker_audio,
                 );
                 if let GuestExit::Failed(error) = &exit {
                     wlog!(worker_log, "guest worker stopped: {error}");
@@ -364,6 +404,24 @@ impl GuestSession {
         let _ = self.commands.send(Command::Text(text));
     }
 
+    /// Starts a fresh keyboard session: the platform field is empty, so the
+    /// guest-side diff baseline is dropped without sending edits.
+    pub fn reset_text(&self) {
+        let _ = self.commands.send(Command::TextReset);
+    }
+
+    /// Drops the guest's keyboard focus.
+    ///
+    /// Called from the platform thread when the user puts the IME away, which
+    /// the guest never hears about. The framework state is shared, so this is a
+    /// direct lock rather than a worker command: the very next frame must see
+    /// `wants_keyboard` false instead of asking Java to show the keyboard again.
+    pub fn clear_keyboard_focus(&self) {
+        if let Ok(mut state) = self.framework.lock() {
+            state.clear_keyboard_focus();
+        }
+    }
+
     /// Polls the worker. `Some` means the guest finished and the host should
     /// return to the launcher.
     pub fn poll(&mut self) -> Option<GuestExit> {
@@ -390,10 +448,22 @@ fn run_live(
     activation_window: Option<u64>,
     display_time: f64,
     mut last_draws: Option<Arc<Vec<wineglass_graphics::scene::Draw>>>,
+    audio: wineglass_frameworks::AudioBridge,
 ) -> GuestExit {
     let epoch = Instant::now();
     let tick_enabled = mailbox.is_some();
     let mut frame_sequence = 0u64;
+    // The CLI refills guest audio on every pass of its live loop; the Android
+    // loop needs the same pump, otherwise the host sink opens, the guest's
+    // render callback is never asked for samples, and playback is silent.
+    let mut audio_ok = audio.enabled();
+    if audio_ok {
+        wlog!(log, "guest audio: render pump running");
+    }
+    // Playback holes are invisible in a log unless the ring's own underrun
+    // count is reported, so surface it when it grows, at most every few seconds.
+    let mut audio_underruns = 0u64;
+    let mut audio_report = Instant::now();
 
     // The Android surface is already up when the guest starts, so this is the
     // platform's equivalent of the CLI's first focused-and-presented window.
@@ -412,6 +482,19 @@ fn run_live(
     }
 
     loop {
+        if audio_ok {
+            audio_ok = refill_guest_audio(log, &audio, machine);
+            let underruns = audio.metrics().transport_underrun_frames;
+            if underruns > audio_underruns && audio_report.elapsed() >= Duration::from_secs(4) {
+                wlog!(
+                    log,
+                    "guest audio: output underran {} more frame(s)",
+                    underruns - audio_underruns
+                );
+                audio_underruns = underruns;
+                audio_report = Instant::now();
+            }
+        }
         if tick_enabled {
             let time = display_time + epoch.elapsed().as_secs_f64();
             let callbacks = fw.lock().unwrap().next_display_callbacks(time);
@@ -478,20 +561,73 @@ fn run_live(
             Ok(Command::Touch(pointer)) => {
                 deliver_touch(log, fw, machine, pointer, epoch, display_time);
             }
-            Ok(Command::Text(text)) => deliver_text(log, fw, text),
+            Ok(Command::Text(text)) => deliver_text(log, fw, machine, text),
+            Ok(Command::TextReset) => {
+                fw.lock().unwrap().reset_keyboard_baseline();
+                wlog!(log, "keyboard: new editing session, diff baseline cleared");
+            }
         }
     }
 }
 
 /// Applies text from the platform input method to whichever guest view asked
-/// for the keyboard. The guest sees the same view state it would after typing
-/// into a real field.
-fn deliver_text(log: &Log, fw: &Arc<Mutex<FrameworkState>>, text: String) {
-    let applied = fw.lock().unwrap().set_keyboard_text(&text);
-    if applied {
-        wlog!(log, "keyboard: {} character(s) applied to the focused field", text.chars().count());
+/// for the keyboard: the calls a `UIKeyInput` view expects (`insertText:` /
+/// `deleteBackward`), or the view model when no guest method answers.
+fn deliver_text(
+    log: &Log,
+    fw: &Arc<Mutex<FrameworkState>>,
+    machine: &mut wineglass_runtime::Machine,
+    text: String,
+) {
+    let chars = text.chars().count();
+    // Read what the delivery will act on before running any guest code, so a
+    // failed or empty delivery can say exactly which case it was.
+    let (has_responder, responder_class, takes_key_input) = {
+        let state = fw.lock().unwrap();
+        (
+            state.wants_keyboard(),
+            state.keyboard_responder_class(),
+            state.keyboard_responder_takes_key_input(),
+        )
+    };
+    let class = responder_class.unwrap_or_else(|| "<unknown>".to_string());
+    let mut delivered = 0usize;
+    loop {
+        let Some(call) = fw.lock().unwrap().prepare_keyboard_text(&text) else {
+            break;
+        };
+        let what = call.what.clone();
+        match machine.call_guest_callback(call.imp, &call.args, &[], TEXT_CALLBACK_STEPS) {
+            Ok(_) => delivered += 1,
+            Err(error) => {
+                wlog!(log, "keyboard: guest edit {what:?} failed: {error}");
+                // The baseline already claims this snapshot was applied, so a
+                // failed edit would otherwise never be retried.
+                fw.lock().unwrap().reset_keyboard_baseline();
+                break;
+            }
+        }
+    }
+    if delivered > 0 {
+        wlog!(
+            log,
+            "keyboard: {chars} character(s) typed, {delivered} guest edit(s) delivered to {class}"
+        );
+    } else if !has_responder {
+        wlog!(log, "keyboard: text arrived with no guest text field focused");
+    } else if !takes_key_input {
+        // The snapshot only reached the view model, which a guest that draws
+        // its own field never reads. Naming the class makes that visible in the
+        // log instead of looking like the text was lost.
+        wlog!(
+            log,
+            "keyboard: text arrived but {class} implements no insertText:/deleteBackward; held in view state only"
+        );
     } else {
-        wlog!(log, "keyboard: text arrived but no field has focus");
+        wlog!(
+            log,
+            "keyboard: text arrived for {class} but it matched what the guest already has"
+        );
     }
 }
 
@@ -801,4 +937,45 @@ fn load_bundle(
             hidden,
         }),
     ))
+}
+
+/// Asks the guest for audio the host sink can play, mirroring the desktop
+/// shell's pump: prepare a render request, run the guest callback, and hand the
+/// filled buffers back to the bridge so they reach AAudio.
+///
+/// Returns false when the guest refused, which stops further attempts instead
+/// of retrying the same failure every frame.
+fn refill_guest_audio(
+    log: &Log,
+    audio: &wineglass_frameworks::AudioBridge,
+    machine: &mut wineglass_runtime::Machine,
+) -> bool {
+    // Fill as much of the ring as the guest can produce, not just one display
+    // tick's worth: AAudio drains on its own thread and a shallow refill leaves
+    // it silent between pumps. `prepare_next` reports no work once the ring is
+    // full, so this stops on its own after the initial cushion.
+    for _ in 0..32 {
+        let call = match audio.prepare_next(&mut machine.memory) {
+            Ok(Some(call)) => call,
+            Ok(None) => return true,
+            Err(status) => {
+                wlog!(log, "guest audio: could not prepare guest output: {status}");
+                return false;
+            }
+        };
+        match machine.call_guest_callback(call.function, &call.args, &[], 2_000_000) {
+            Ok(status) => {
+                if let Err(status) = audio.finish(status as i32, &mut machine.memory) {
+                    wlog!(log, "guest audio: guest output failed: {status}");
+                    return false;
+                }
+            }
+            Err(error) => {
+                let _ = audio.abort(&mut machine.memory);
+                wlog!(log, "guest audio: guest audio callback failed: {error}");
+                return false;
+            }
+        }
+    }
+    true
 }

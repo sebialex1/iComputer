@@ -14,6 +14,15 @@ const INVALID_ELEMENT: i32 = -10877;
 const NO_CONNECTION: i32 = -10876;
 const BUSY: i32 = -10863;
 const DEVICE_FRAMES: usize = 256;
+/// Guest PCM the host ring keeps ahead of the device. Windows drains it from a
+/// worker thread, so four device blocks are enough there. Android's AAudio
+/// callback pulls on the same phone CPU the guest loop runs on, and the guest
+/// is only asked for more samples once per display tick, so the same shallow
+/// ring runs dry between pumps and playback stutters. A deeper cushion on
+/// Android keeps the device fed across a late pump.
+#[cfg(target_os = "android")]
+const RING_FRAMES: usize = DEVICE_FRAMES * 32;
+#[cfg(not(target_os = "android"))]
 const RING_FRAMES: usize = DEVICE_FRAMES * 4;
 const TRACE_BUDGET: u32 = 64;
 
@@ -191,8 +200,10 @@ fn open_platform(consumer: PcmConsumer, frames: usize) -> Result<Box<dyn Sink>, 
     }
     #[cfg(target_os = "android")]
     {
-        let _ = frames;
-        wineglass_host::audio_aaudio::AaudioOutput::start(consumer)
+        // Four device blocks of cushion: enough that a late guest pump does not
+        // open a hole in the output, still small enough to stay in step with
+        // what the game is drawing.
+        wineglass_host::audio_aaudio::AaudioOutput::start(consumer, frames * 4)
             .map(|v| Box::new(v) as Box<dyn Sink>)
             .map_err(|e| {
                 eprintln!("[AudioToolbox] AAudio output open failed: {e}");

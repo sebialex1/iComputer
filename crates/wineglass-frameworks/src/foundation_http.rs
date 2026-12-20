@@ -59,6 +59,52 @@ impl Trace {
     }
 }
 
+/// Always-on diagnostics for the guest HTTP path: exactly one line per request
+/// showing the canonical host, method, and how the request ended. Only
+/// source-defined labels, statuses and sizes are printed - never a path,
+/// query, header, body byte or guest address. Capped so a looping guest cannot
+/// flood the device log.
+const GUEST_HTTPS_LOG_LIMIT: usize = 256;
+static GUEST_HTTPS_LOGS: AtomicUsize = AtomicUsize::new(0);
+
+fn guest_https(url: &str, method: &str, outcome: String) {
+    if GUEST_HTTPS_LOGS.fetch_add(1, Ordering::Relaxed) >= GUEST_HTTPS_LOG_LIMIT {
+        return;
+    }
+    eprintln!(
+        "[wineglass:guest-https] transport=foundation host={} method={} {outcome}",
+        host_of(url),
+        method
+    );
+}
+
+/// The authority as it appears in the request URL, without userinfo: the log
+/// must never echo credentials even for a URL the policy is about to reject.
+fn host_of(url: &str) -> &str {
+    let Some((_, tail)) = url.split_once("://") else {
+        return url;
+    };
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or("");
+    match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    }
+}
+
+fn network_class(error: &NetworkError) -> &'static str {
+    match error {
+        NetworkError::BlockedByPolicy(_) => "BlockedByPolicy",
+        NetworkError::InvalidUrl(_) => "InvalidUrl",
+        NetworkError::TlsUnavailable(_) => "TlsUnavailable",
+        NetworkError::Io(_) => "Io",
+        NetworkError::TooManyRedirects => "TooManyRedirects",
+    }
+}
+
+fn bounded(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
 #[derive(Clone)]
 enum Route {
     Legacy(NetworkPolicy),
@@ -148,6 +194,14 @@ impl Plan {
                 ))
             };
             Trace::record(self.trace.as_ref(), "transport.offline", error.0);
+            guest_https(
+                &self.raw.url,
+                &self.raw.method,
+                format!(
+                    "error=Offline nserror={} detail=\"guest network is disabled\"",
+                    error.0
+                ),
+            );
             return Err(error);
         }
         // Never allow strict launches through the legacy plaintext redirect
@@ -161,6 +215,11 @@ impl Plan {
         {
             let error = FoundationError::new(-1002, "public web transport requires HTTPS");
             Trace::record(self.trace.as_ref(), "transport.scheme", error.0);
+            guest_https(
+                &self.raw.url,
+                &self.raw.method,
+                "error=Scheme detail=\"public web transport requires HTTPS\"".to_owned(),
+            );
             return Err(error);
         }
         Trace::record(
@@ -172,7 +231,28 @@ impl Plan {
             },
             0,
         );
-        let result = (self.transport)(&self.raw, self.route).map_err(|error| {
+        let result = (self.transport)(&self.raw, self.route);
+        match &result {
+            Ok(response) => guest_https(
+                &self.raw.url,
+                &self.raw.method,
+                format!(
+                    "status={} body={}",
+                    response.status_code,
+                    response.body.len()
+                ),
+            ),
+            Err(error) => guest_https(
+                &self.raw.url,
+                &self.raw.method,
+                format!(
+                    "error={} detail=\"{}\"",
+                    network_class(error),
+                    bounded(&error.to_string())
+                ),
+            ),
+        }
+        let result = result.map_err(|error| {
             if strict {
                 FoundationError::sanitized(error)
             } else {

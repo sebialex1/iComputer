@@ -32,12 +32,14 @@ impl Target {
             return None;
         }
         let header = mem.read_bytes(base, 2).ok()?;
+        // Darwin stores sin_len before sin_family; a guest that zeroes the
+        // struct but sets the family still names a concrete address family.
         match (header[0], header[1]) {
-            (16, 2) => {
+            (16 | 0, 2) => {
                 let b = mem.read_bytes(base, 16).ok()?;
                 Some(Self::address(Ipv4Addr::new(b[4], b[5], b[6], b[7]).into()))
             }
-            (28, 30) => {
+            (28 | 0, 30) => {
                 let b = mem.read_bytes(base, 28).ok()?;
                 let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&b[8..24]).ok()?);
                 // iOS interface scope IDs are not Windows interface indices.
@@ -296,9 +298,6 @@ impl FlagTrace {
 pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     reg.register_data_word_u32("kCFRunLoopDefaultMode", DEFAULT_MODE);
     reg.register_data_word_u32("kCFRunLoopCommonModes", COMMON_MODES);
-    let trace_enabled =
-        std::env::var_os("WINEGLASS_GUEST_NETWORK_TRACE").is_some_and(|value| value == "1");
-
     for op in [
         "SCNetworkReachabilityCreateWithAddress",
         "SCNetworkReachabilityCreateWithName",
@@ -312,8 +311,10 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
         "CFRetain",
     ] {
         let previous = reg.registered_handler(op);
-        let mut flags_trace =
-            (trace_enabled && op == "SCNetworkReachabilityGetFlags").then(FlagTrace::default);
+        // One bounded line per result class, so a device log proves what the
+        // guest's synchronous reachability check actually saw. There is no
+        // environment on Android to switch a trace on.
+        let mut flags_trace = (op == "SCNetworkReachabilityGetFlags").then(FlagTrace::default);
         let state = Arc::clone(&state);
         reg.register(
             op,

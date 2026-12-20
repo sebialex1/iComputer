@@ -46,6 +46,8 @@ extern "C" {
     fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
     fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, channels: i32);
     fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, rate: i32);
+    fn AAudioStreamBuilder_setBufferCapacityInFrames(builder: *mut AAudioStreamBuilder, frames: i32);
+    fn AAudioStreamBuilder_setFramesPerDataCallback(builder: *mut AAudioStreamBuilder, frames: i32);
     fn AAudioStreamBuilder_setDataCallback(
         builder: *mut AAudioStreamBuilder,
         callback: Option<DataCallback>,
@@ -125,7 +127,11 @@ unsafe impl Send for AaudioOutput {}
 
 impl AaudioOutput {
     /// Opens a shared-mode Float32 output at the guest ring's rate/channels.
-    pub fn start(consumer: PcmConsumer) -> Result<Self, String> {
+    ///
+    /// `buffer_frames` is the device-side cushion AAudio keeps filled. Left to
+    /// its default the stream asks for very small bursts, so a guest pumped once
+    /// per display tick cannot keep up and the output stutters.
+    pub fn start(consumer: PcmConsumer, buffer_frames: usize) -> Result<Self, String> {
         let format = consumer.format();
         let mut state = Box::new(CallbackState { consumer });
         let user_data = (&mut *state) as *mut CallbackState as *mut c_void;
@@ -144,6 +150,9 @@ impl AaudioOutput {
             AAudioStreamBuilder_setFormat(builder, FORMAT_PCM_FLOAT);
             AAudioStreamBuilder_setChannelCount(builder, i32::from(format.channels()));
             AAudioStreamBuilder_setSampleRate(builder, format.sample_rate() as i32);
+            let buffer_frames = buffer_frames.clamp(64, 8192) as i32;
+            AAudioStreamBuilder_setBufferCapacityInFrames(builder, buffer_frames);
+            AAudioStreamBuilder_setFramesPerDataCallback(builder, buffer_frames / 2);
             AAudioStreamBuilder_setDataCallback(builder, Some(data_callback), user_data);
 
             let mut stream: *mut AAudioStream = null_mut();

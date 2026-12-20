@@ -35,6 +35,19 @@ const W_OK: u32 = 2;
 const R_OK: u32 = 4;
 const PATH_MAX: usize = 1024;
 const MAX_READ: u64 = 4 * 1024 * 1024;
+/// Largest single entropy read; short reads are valid POSIX behaviour.
+const MAX_ENTROPY_READ: u64 = 4096;
+/// Entry path marking a host-randomness descriptor (never a bundle key).
+const ENTROPY_PATH: &str = "\0entropy";
+const EIO: u32 = 5;
+
+fn is_entropy_device(raw: &str) -> bool {
+    matches!(raw, "/dev/urandom" | "/dev/random")
+}
+
+fn host_random(buf: &mut [u8]) -> bool {
+    getrandom::fill(buf).is_ok()
+}
 
 // Separate from standard streams, FILE* handles, and the SocketTable's normal
 // descriptor sequence. This range belongs only to the per-registry provider.
@@ -108,11 +121,28 @@ pub(super) fn install(
             Ok(raw) => raw,
             Err(error) => return fail(error),
         };
+        let flags = a.args[1] as u32;
+        if is_entropy_device(&raw) {
+            if flags & O_ACCMODE != 0 || flags & OPEN_MUTATES != 0 {
+                return fail(EACCES);
+            }
+            if flags & !OPEN_ALLOWED != 0 || flags & O_DIRECTORY != 0 {
+                return fail(EINVAL);
+            }
+            let mut table = files.0.lock().unwrap();
+            let Some(index) = table.iter().position(Option::is_none) else {
+                return fail(EMFILE);
+            };
+            table[index] = Some(Entry {
+                path: ENTROPY_PATH.to_owned(),
+                offset: 0,
+            });
+            return StubOutcome::Return((FIRST_FD as usize + index) as u64);
+        }
         let path = match bundle_path(&raw) {
             Ok(path) => path,
             Err(error) => return fail(error),
         };
-        let flags = a.args[1] as u32;
         let mode = flags & O_ACCMODE;
         if mode == O_ACCMODE {
             return fail(EINVAL);
@@ -164,6 +194,16 @@ pub(super) fn install(
             let Some(entry) = table[index].as_ref() else {
                 return fail(EBADF);
             };
+            if entry.path == ENTROPY_PATH {
+                let mut stat = [0u8; 144];
+                stat[4..6].copy_from_slice(&0o020444u16.to_le_bytes());
+                stat[6..8].copy_from_slice(&1u16.to_le_bytes());
+                return if mem.write_bytes(a.args[1], &stat).is_err() {
+                    fail(EFAULT)
+                } else {
+                    StubOutcome::Return(0)
+                };
+            }
             let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
                 return fail(EBADF);
             };
@@ -202,6 +242,24 @@ pub(super) fn install(
                 let Some(entry) = table[index].as_mut() else {
                     return fail(EBADF);
                 };
+                if entry.path == ENTROPY_PATH {
+                    let count = a.args[2];
+                    if count > i64::MAX as u64 {
+                        return fail(EINVAL);
+                    }
+                    if count == 0 {
+                        return StubOutcome::Return(0);
+                    }
+                    let n = count.min(MAX_ENTROPY_READ) as usize;
+                    let mut buf = vec![0u8; n];
+                    if !host_random(&mut buf) {
+                        return fail(EIO);
+                    }
+                    if a.args[1] == 0 || mem.write_bytes(a.args[1], &buf).is_err() {
+                        return fail(EFAULT);
+                    }
+                    return StubOutcome::Return(n as u64);
+                }
                 let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path))
                 else {
                     return fail(EBADF);
@@ -238,6 +296,9 @@ pub(super) fn install(
             let Some(entry) = table[index].as_mut() else {
                 return fail(EBADF);
             };
+            if entry.path == ENTROPY_PATH {
+                return fail(29); // ESPIPE
+            }
             let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
                 return fail(EBADF);
             };
@@ -259,6 +320,8 @@ pub(super) fn install(
             StubOutcome::Return(entry.offset)
         }),
     );
+
+    install_entropy_stubs(reg);
 
     reg.register(
         "access",
@@ -289,6 +352,68 @@ pub(super) fn install(
         }),
     );
     descriptors
+}
+
+/// getentropy / arc4random family backed by host OS randomness.
+fn install_entropy_stubs(reg: &mut StubRegistry) {
+    // Darwin getentropy: at most 256 bytes per call, else EIO.
+    reg.register(
+        "getentropy",
+        stub_handler(|a, mem, _| {
+            let len = a.args[1];
+            if len > 256 {
+                return fail(EIO);
+            }
+            let mut buf = vec![0u8; len as usize];
+            if !host_random(&mut buf) {
+                return fail(EIO);
+            }
+            if len > 0 && (a.args[0] == 0 || mem.write_bytes(a.args[0], &buf).is_err()) {
+                return fail(EFAULT);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+    reg.register(
+        "arc4random",
+        stub_handler(|_, _, _| {
+            let mut b = [0u8; 4];
+            host_random(&mut b);
+            StubOutcome::Return(u64::from(u32::from_le_bytes(b)))
+        }),
+    );
+    reg.register(
+        "arc4random_buf",
+        stub_handler(|a, mem, _| {
+            // Bounded to the largest legitimate request this stub honours.
+            let len = a.args[1].min(1 << 20) as usize;
+            let mut buf = vec![0u8; len];
+            host_random(&mut buf);
+            if len > 0 && a.args[0] != 0 {
+                let _ = mem.write_bytes(a.args[0], &buf);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+    reg.register(
+        "arc4random_uniform",
+        stub_handler(|a, _, _| {
+            let bound = a.args[0] as u32;
+            if bound < 2 {
+                return StubOutcome::Return(0);
+            }
+            // Rejection sampling to avoid modulo bias.
+            let min = bound.wrapping_neg() % bound;
+            loop {
+                let mut b = [0u8; 4];
+                host_random(&mut b);
+                let r = u32::from_le_bytes(b);
+                if r >= min {
+                    return StubOutcome::Return(u64::from(r % bound));
+                }
+            }
+        }),
+    );
 }
 
 fn guest_path(memory: &GuestMemory, address: u64) -> Result<String, u32> {
@@ -603,6 +728,63 @@ mod tests {
         assert_eq!(
             call(&mut r, &mut m, "_open", 0x1000, 0, 0),
             StubOutcome::Return(FIRST_FD as u64)
+        );
+    }
+
+    #[test]
+    fn entropy_devices_serve_host_randomness_bounded() {
+        let (mut r, mut m, _) = fixture();
+        m.map_region(0x5000, 0x2000);
+        m.write_bytes(0x1300, b"/dev/urandom\0").unwrap();
+        m.write_bytes(0x1340, b"/dev/random\0").unwrap();
+        for at in [0x1300u64, 0x1340] {
+            let StubOutcome::Return(fd) = call(&mut r, &mut m, "open", at, 0, 0) else {
+                panic!("entropy open");
+            };
+            assert_eq!(
+                call(&mut r, &mut m, "read", fd, 0x5000, 64),
+                StubOutcome::Return(64)
+            );
+            let a = m.read_bytes(0x5000, 64).unwrap();
+            assert!(a.iter().any(|b| *b != 0));
+            assert_eq!(
+                call(&mut r, &mut m, "read", fd, 0x5000, 1 << 20),
+                StubOutcome::Return(4096)
+            );
+            assert_eq!(call(&mut r, &mut m, "lseek", fd, 0, 0), fail(29));
+            assert_eq!(
+                call(&mut r, &mut m, "close", fd, 0, 0),
+                StubOutcome::Return(0)
+            );
+        }
+        assert_eq!(call(&mut r, &mut m, "open", 0x1300, 1, 0), fail(EACCES));
+    }
+
+    #[test]
+    fn getentropy_and_arc4random_fill_and_bound() {
+        let (mut r, mut m, _) = fixture();
+        m.map_region(0x5000, 0x2000);
+        assert_eq!(
+            call(&mut r, &mut m, "getentropy", 0x5000, 32, 0),
+            StubOutcome::Return(0)
+        );
+        assert!(m.read_bytes(0x5000, 32).unwrap().iter().any(|b| *b != 0));
+        assert_eq!(
+            call(&mut r, &mut m, "getentropy", 0x5000, 257, 0),
+            fail(EIO)
+        );
+        assert_eq!(call(&mut r, &mut m, "getentropy", 0, 8, 0), fail(EFAULT));
+        call(&mut r, &mut m, "arc4random_buf", 0x5100, 16, 0);
+        assert!(m.read_bytes(0x5100, 16).unwrap().iter().any(|b| *b != 0));
+        for _ in 0..200 {
+            let StubOutcome::Return(v) = call(&mut r, &mut m, "arc4random_uniform", 10, 0, 0)
+            else {
+                panic!();
+            };
+            assert!(v < 10);
+        }
+        assert!(
+            matches!(call(&mut r, &mut m, "arc4random", 0, 0, 0), StubOutcome::Return(v) if v <= u64::from(u32::MAX))
         );
     }
 }

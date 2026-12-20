@@ -14,3 +14,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 plist = "1.10.5"
 flate2 = "1.1.11"
 crc32fast = "1.5.6"
+getrandom = "0.3"

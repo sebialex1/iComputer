@@ -20,6 +20,9 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 pub mod bounded_dns;
 mod https;
+#[cfg(target_os = "android")]
+mod https_tls;
+pub mod public_access;
 pub mod public_route;
 use std::time::Duration;
 

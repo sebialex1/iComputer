@@ -65,6 +65,22 @@ pub enum LayoutAnchorAttr {
     Height,
 }
 
+/// One guest call owed for a keyboard edit. The host runs it on the guest thread
+/// the same way it runs touch callbacks.
+#[derive(Clone, Debug)]
+pub struct GuestTextCall {
+    pub imp: u64,
+    pub args: [u64; 4],
+    pub what: TextEdit,
+}
+
+/// What a keyboard edit asks the guest to do, for logging.
+#[derive(Clone, Debug)]
+pub enum TextEdit {
+    Insert(String),
+    Delete,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutAnchorInfo {
     pub owner_id: u64,
@@ -305,6 +321,11 @@ pub struct FrameworkState {
     c_strings: c_strings::CStringPool,
     /// The view that asked for the keyboard and receives typed text.
     first_responder: Option<u64>,
+    /// What the input method last reported, so the next edit can be turned into
+    /// the insert/delete calls a guest `UIKeyInput` expects.
+    keyboard_sent: String,
+    /// Guest calls still owed for the last keyboard edit, in order.
+    keyboard_calls: std::collections::VecDeque<GuestTextCall>,
 }
 
 impl FrameworkState {
@@ -409,27 +430,158 @@ impl FrameworkState {
         self.first_responder.is_some()
     }
 
-    /// Replaces the text of the view that asked for the keyboard. The host hands
-    /// over the full string from the platform input method, so backspaces,
-    /// autocorrect and paste all land the same way plain typing does.
-    pub fn set_keyboard_text(&mut self, text: &str) -> bool {
-        let Some(id) = self.first_responder else {
+    /// Class of the view that owns the keyboard, for the host's log.
+    pub fn keyboard_responder_class(&self) -> Option<String> {
+        self.first_responder
+            .and_then(|id| self.objc.object_class(id))
+            .map(str::to_owned)
+    }
+
+    /// Whether the keyboard owner takes typed text through `UIKeyInput`.
+    ///
+    /// When this is false the snapshot only reaches the view model, which no
+    /// guest that draws its own field ever reads: the host logs that case
+    /// instead of dropping the text silently.
+    pub fn keyboard_responder_takes_key_input(&self) -> bool {
+        self.first_responder
+            .is_some_and(|id| self.view_takes_key_input(id))
+    }
+
+    /// Whether `receiver` accepts typed text: either a modelled text field or a
+    /// guest class that implements `UIKeyInput`'s `insertText:`.
+    fn view_takes_key_input(&self, receiver: u64) -> bool {
+        let class = self.objc.object_class(receiver).map(str::to_owned);
+        self.views.get(&receiver).map(|v| v.kind) == Some(ViewKind::TextField)
+            || matches!(
+                class.as_deref(),
+                Some("UITextField" | "UITextView" | "UISearchBar")
+            )
+            || class
+                .as_deref()
+                .is_some_and(|c| self.objc.lookup_guest_imp(c, "insertText:").is_some())
+    }
+
+    /// Makes `receiver` the first responder when it can take typed text, and
+    /// answers what `becomeFirstResponder` returns.
+    ///
+    /// A guest view that implements `insertText:` counts as editable even when
+    /// it is not one of the modelled view kinds, which is how a game's own
+    /// `UIKeyInput` view gets the platform keyboard. Refusing focus there used
+    /// to answer NO to the guest's `[super becomeFirstResponder]`, so the app
+    /// never showed a field and no text could arrive at all.
+    fn focus_keyboard_view(&mut self, receiver: u64) -> bool {
+        let editable = self.view_takes_key_input(receiver);
+        if self.ensure_view(receiver).is_none() && !editable {
             return false;
-        };
-        let Some(view) = self.views.get_mut(&id) else {
-            return false;
-        };
-        view.text = text.to_string();
+        }
+        if let Some(view) = self.views.get_mut(&receiver) {
+            view.focused = true;
+        }
+        if editable {
+            self.first_responder = Some(receiver);
+        }
         true
     }
 
-    /// Drops the keyboard focus, e.g. when the host hides the keyboard.
+    /// Turns the platform input method's current text into the calls the guest
+    /// expects, and returns the next one to run.
+    ///
+    /// A guest that implements `UIKeyInput` (`insertText:` / `deleteBackward`)
+    /// receives edits that way, so apps with their own text entry — a game
+    /// naming a level, for instance — get real typing. Otherwise the focused
+    /// `UITextField` view simply takes the text.
+    pub fn prepare_keyboard_text(&mut self, text: &str) -> Option<GuestTextCall> {
+        if self.keyboard_calls.is_empty() {
+            self.plan_keyboard_text(text);
+        }
+        self.keyboard_calls.pop_front()
+    }
+
+    fn plan_keyboard_text(&mut self, text: &str) {
+        let Some(responder) = self.first_responder else {
+            return;
+        };
+        let previous = std::mem::take(&mut self.keyboard_sent);
+        self.keyboard_sent = text.to_string();
+        let Some(class) = self.objc.object_class(responder).map(str::to_owned) else {
+            return;
+        };
+        let insert = self.objc.lookup_guest_imp(&class, "insertText:");
+        let delete = self.objc.lookup_guest_imp(&class, "deleteBackward");
+        if insert.is_none() && delete.is_none() {
+            // No guest text protocol: fall back to the view model.
+            if let Some(view) = self.views.get_mut(&responder) {
+                view.text = text.to_string();
+            }
+            return;
+        }
+        // The input method's string is what the field shows, so the view model
+        // keeps the same contents even when the guest does its own editing: a
+        // `text` query and the log then agree with what the user typed.
+        if insert.is_some() {
+            if let Some(view) = self.views.get_mut(&responder) {
+                view.text = text.to_string();
+            }
+        }
+        let old: Vec<char> = previous.chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        // Common prefix/suffix trim: one edit usually means one call.
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old.len() - prefix
+            && suffix < new.len() - prefix
+            && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let removed = old.len() - prefix - suffix;
+        let added: String = new[prefix..new.len() - suffix].iter().collect();
+        if let Some(imp) = delete {
+            let sel = self.objc.intern_selector("deleteBackward");
+            for _ in 0..removed {
+                self.keyboard_calls.push_back(GuestTextCall {
+                    imp,
+                    args: [responder, sel, 0, 0],
+                    what: TextEdit::Delete,
+                });
+            }
+        }
+        if !added.is_empty() {
+            if let Some(imp) = insert {
+                let sel = self.objc.intern_selector("insertText:");
+                let text_id = self.ns_string(added.clone());
+                self.keyboard_calls.push_back(GuestTextCall {
+                    imp,
+                    args: [responder, sel, text_id, 0],
+                    what: TextEdit::Insert(added),
+                });
+            } else if let Some(view) = self.views.get_mut(&responder) {
+                view.text.push_str(&added);
+            }
+        }
+    }
+
+    /// Drops the keyboard focus, e.g. when the user puts the platform keyboard
+    /// away. The next edit starts from an empty baseline, because the platform
+    /// field is cleared whenever the keyboard is shown again.
     pub fn clear_keyboard_focus(&mut self) {
         if let Some(id) = self.first_responder.take() {
             if let Some(view) = self.views.get_mut(&id) {
                 view.focused = false;
             }
         }
+        self.reset_keyboard_baseline();
+    }
+
+    /// Forgets what the input method last reported, without owing the guest any
+    /// edit. Used when a keyboard session ends or its field contents were
+    /// cleared, so the next snapshot is never diffed against stale text.
+    pub fn reset_keyboard_baseline(&mut self) {
+        self.keyboard_sent.clear();
+        self.keyboard_calls.clear();
     }
 
     /// Compile the live UIKit view hierarchy into a retained `SceneNode` tree
@@ -1397,6 +1549,22 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
                 match sel_name.as_str() {
+                    // A view class that overrides the focus methods usually
+                    // forwards to its superclass, so the host has to answer the
+                    // super send too or the app's own text entry never gets a
+                    // keyboard.
+                    "becomeFirstResponder" => {
+                        StubOutcome::Return(g.focus_keyboard_view(receiver) as u64)
+                    }
+                    "resignFirstResponder" => {
+                        if let Some(view) = g.views.get_mut(&receiver) {
+                            view.focused = false;
+                        }
+                        if g.first_responder == Some(receiver) {
+                            g.first_responder = None;
+                        }
+                        StubOutcome::Return(1)
+                    }
                     "initWithFrame:" => {
                         g.set_view_frame_from_fp(receiver, a.fp);
                         StubOutcome::Return(receiver)
@@ -1826,6 +1994,24 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let text = &g.strings[&receiver];
                         StubOutcome::Return(g.c_strings.get(text, mem).unwrap_or(0))
                     }
+                    // Typed text reaches a cocos2d-x game through this call:
+                    // `insertText:` converts its `NSString` to a C string with
+                    // encoding 4 (UTF-8) and hands those bytes to the input
+                    // method dispatcher. Without the conversion the dispatcher
+                    // receives no bytes, so the keystroke is dropped without an
+                    // error. ASCII (1) and UTF-8 (4) both keep our stored bytes,
+                    // which are already UTF-8; anything else is nil, as
+                    // Foundation answers for an encoding it cannot represent.
+                    "cStringUsingEncoding:" if g.strings.contains_key(&receiver)=>{
+                        let g = &mut *g;
+                        let encoding = a.args[2];
+                        if encoding == 4 || encoding == 1 {
+                            let text = &g.strings[&receiver];
+                            StubOutcome::Return(g.c_strings.get(text, mem).unwrap_or(0))
+                        } else {
+                            StubOutcome::Return(0)
+                        }
+                    }
                     "isAbsolutePath" => {
                         // Foundation recognizes POSIX and tilde absolute paths
                         // lexically. No host lookup or tilde expansion occurs.
@@ -2005,13 +2191,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(0)
                     }
                     "becomeFirstResponder" => {
-                        if let Some(view) = g.ensure_view(receiver) {
-                            view.focused = true;
-                            g.first_responder = Some(receiver);
-                            StubOutcome::Return(1)
-                        } else {
-                            StubOutcome::Return(0)
-                        }
+                        // Any view can become the first responder; only an
+                        // editable one means the platform keyboard is wanted.
+                        // A game's own view counts as editable when it takes
+                        // `insertText:`, which is how UIKeyInput text arrives.
+                        StubOutcome::Return(g.focus_keyboard_view(receiver) as u64)
                     }
                     "resignFirstResponder" => {
                         if let Some(view) = g.views.get_mut(&receiver) {
@@ -2022,9 +2206,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         }
                         StubOutcome::Return(1)
                     }
-                    "isFirstResponder" => StubOutcome::Return(u64::from(
-                        g.views.get(&receiver).is_some_and(|v| v.focused),
-                    )),
+                    "isFirstResponder" => StubOutcome::Return(
+                        (g.first_responder == Some(receiver)
+                            || g.views.get(&receiver).is_some_and(|v| v.focused))
+                            as u64,
+                    ),
                     "setPlaceholder:" => {
                         let text = g.resolve_string_arg(a.args[2], mem);
                         if let Some(view) = g.ensure_view(receiver) {
@@ -4056,6 +4242,44 @@ mod tests {
         assert_eq!(get(&mut reg, &mut mem, second), ptr);
         assert_eq!(state.lock().unwrap().guest_instance_bump, limit);
     }
+    #[test]
+    fn nsstring_c_string_using_encoding_answers_utf8_and_refuses_others() {
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg = StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        mem.map_region(wineglass_runtime::HEAP_BASE, 0x10_0000);
+        let (text, sel, delete_backward) = {
+            let mut s = state.lock().unwrap();
+            (
+                s.ns_string("typed".into()),
+                s.objc.intern_selector("cStringUsingEncoding:"),
+                s.objc.intern_selector("deleteBackward"),
+            )
+        };
+        let ask = |reg: &mut StubRegistry, mem: &mut GuestMemory, encoding: u64| match reg.dispatch(
+            "objc_msgSend",
+            [text, sel, encoding, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            mem,
+        ) {
+            Some(StubOutcome::Return(value)) => value,
+            other => panic!("unexpected cStringUsingEncoding: {other:?}"),
+        };
+        // UTF-8 is what a game's text input converts with, and ASCII passes
+        // through unchanged. Both must produce readable bytes.
+        for encoding in [4, 1] {
+            let ptr = ask(&mut reg, &mut mem, encoding);
+            assert_ne!(ptr, 0);
+            assert_eq!(mem.read_cstring(ptr, 40).unwrap(), "typed");
+        }
+        // An encoding we cannot represent is nil, not a bogus pointer.
+        assert_eq!(ask(&mut reg, &mut mem, 2), 0);
+        assert!(delete_backward != 0);
+    }
+
     #[test]
     fn guest_super_init_with_frame_preserves_drawable_bounds_and_scale() {
         let state = Arc::new(Mutex::new(FrameworkState::new()));

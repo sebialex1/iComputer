@@ -164,19 +164,40 @@ pub fn share_text(app: &AndroidApp, text: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- keyboard
 
-/// Text typed on the platform keyboard, waiting for the guest worker to pick it
-/// up. Each entry is the full contents of the focused field, which is what the
-/// input method reports, so deleting and autocorrect need no special casing.
-static KEYBOARD_TEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// One keyboard event from the platform input method, waiting for the guest
+/// worker. `Text` carries the full contents of the focused field, which is what
+/// the input method reports, so deleting and autocorrect need no special
+/// casing. `Reset` marks a new editing session whose field started empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyboardEvent {
+    Text(String),
+    Reset,
+}
 
-/// Takes the newest typed text, if the keyboard sent any since the last frame.
-pub fn take_keyboard_text() -> Option<String> {
-    let mut queue = KEYBOARD_TEXT.lock().ok()?;
-    // Only the latest contents matter: an older snapshot would overwrite newer
-    // typing with stale text.
-    let latest = queue.pop();
-    queue.clear();
-    latest
+/// Keyboard events in the order the input method produced them.
+static KEYBOARD_EVENTS: Mutex<Vec<KeyboardEvent>> = Mutex::new(Vec::new());
+
+/// Takes every keyboard event since the last frame, oldest first. Order matters:
+/// a reset must reach the guest worker before the text typed after it, and each
+/// snapshot is the whole field, so replaying them in order yields the same edits
+/// the user made.
+pub fn take_keyboard_events() -> Vec<KeyboardEvent> {
+    match KEYBOARD_EVENTS.lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Set when the user put the platform keyboard away, so the host clears guest
+/// focus and the next focus request is a real change again. Without this the
+/// guest kept believing it was focused after the first dismissal and the
+/// keyboard could never be shown a second time.
+static KEYBOARD_DISMISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the pending dismissal, if the user closed the keyboard since the last
+/// frame.
+pub fn take_keyboard_dismissed() -> bool {
+    KEYBOARD_DISMISSED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Shows or hides the system keyboard. The Java side owns the input view, so a
@@ -297,9 +318,37 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
         log_line("keyboard: typed text was unreadable");
         return;
     };
-    if let Ok(mut queue) = KEYBOARD_TEXT.lock() {
-        queue.push(text);
+    if let Ok(mut queue) = KEYBOARD_EVENTS.lock() {
+        // The input method can report the same contents twice; a repeat would
+        // diff to nothing anyway, so it only costs a lock and a wake-up.
+        if queue.last() == Some(&KeyboardEvent::Text(text.clone())) {
+            return;
+        }
+        queue.push(KeyboardEvent::Text(text));
     }
+}
+
+/// Called by `WineglassActivity` when a new keyboard session starts: the input
+/// view is empty, so the guest-side diff has to start from empty too.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardReset(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    if let Ok(mut queue) = KEYBOARD_EVENTS.lock() {
+        queue.push(KeyboardEvent::Reset);
+    }
+}
+
+/// Called by `WineglassActivity` when the user put the keyboard away (Done, the
+/// back gesture, or focus loss). The host clears guest focus so the next tap on
+/// a text field asks for the keyboard again.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardDismissed(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    KEYBOARD_DISMISSED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Called by `WineglassActivity` when the system keyboard could not be shown or

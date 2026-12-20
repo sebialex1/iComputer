@@ -36,18 +36,36 @@ struct Snapshot {
 /// This is a conservative snapshot predicate for an immediately following,
 /// direct dial of the *same* numeric address and port. It doesn't filter
 /// packets or establish a security boundary against a privileged host or
-/// a gateway that redirects traffic. Unsupported OS and failed observations
-/// deny authorization; no reachability/address-only fallback is used.
+/// a gateway that redirects traffic. Failed observations deny authorization;
+/// no address-only fallback is used. Android has no route-table snapshot API
+/// and uses the kernel's own route selection instead.
 pub fn authorize(address: SocketAddr) -> bool {
     #[cfg(windows)]
     {
         authorize_using(address, windows_observe)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        android_authorize(address)
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = address;
         false
     }
+}
+
+/// Android exposes no portable route table, so the kernel's source-address
+/// selection stands in for the snapshot above. A UDP connect to the exact
+/// numeric destination fails only when this namespace has no route to it, and
+/// it sends no packet. The public-address precheck still rejects loopback,
+/// private, link-local, multicast, and shared address space before the probe.
+/// Unlike the Windows snapshot this cannot see a public destination that the
+/// host itself owns on a local interface.
+#[cfg(target_os = "android")]
+fn android_authorize(address: SocketAddr) -> bool {
+    super::TcpAccess::PublicOnly.check_target(address).is_ok()
+        && crate::reachability::has_route(address.ip()) == Some(true)
 }
 
 fn authorize_using(address: SocketAddr, observe: impl FnOnce(IpAddr) -> Option<Snapshot>) -> bool {

@@ -8,9 +8,9 @@
 
 /// Whether a real host PCM output provider should be opened for the guest.
 ///
-/// Mirrors the CLI's `WINEGLASS_ENABLE_AUDIO` opt-in. When this is false the
-/// guest audio bridge is disabled and advertises no output; when true the
-/// Android AAudio sink is used.
+/// A phone always has an output device and there is no command line to opt in,
+/// so the Android host always offers the AAudio sink. Opened lazily, so a guest
+/// that never plays a sound costs nothing.
 pub fn host_output_available() -> bool {
-    std::env::var_os("WINEGLASS_ENABLE_AUDIO").is_some()
+    true
 }

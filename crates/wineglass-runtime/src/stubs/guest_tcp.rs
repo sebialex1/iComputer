@@ -2,7 +2,8 @@
 //! not installed by the default registry and cannot expose host handles.
 
 use super::{
-    stub_handler, GuestMemory, GuestWait, GuestWaitResult, StubArgs, StubOutcome, StubRegistry,
+    guest_network_trace::{failure, mark}, stub_handler, GuestMemory, GuestWait, GuestWaitResult, StubArgs,
+    StubOutcome, StubRegistry,
 };
 use std::{
     collections::HashMap,
@@ -213,6 +214,9 @@ fn query_readiness<T: Transport>(
     });
     drop(owned);
     if result != Err(ENOTSUP) || probe_error || a.on_main_thread {
+        if result == Err(ENOTSUP) {
+            failure(|| format!("{op} returned ENOTSUP to the guest"));
+        }
         return outcome(result);
     }
     let snapshot = match readiness::Snapshot::capture(op, mem, a.args) {
@@ -273,9 +277,13 @@ impl<T: Transport> GuestSockets<T> {
             let family = match x as u32 {
                 n if n == AF_INET as u32 => TcpFamily::Ipv4,
                 n if n == AF_INET6 as u32 => TcpFamily::Ipv6,
-                _ => return Err(EAFNOSUPPORT),
+                _ => {
+                    failure(|| format!("socket refused family={}", x as u32));
+                    return Err(EAFNOSUPPORT);
+                }
             };
             if y as u32 != SOCK_STREAM {
+                failure(|| format!("socket refused type={} (only SOCK_STREAM)", y as u32));
                 return Err(ESOCKTNOSUPPORT);
             }
             if !matches!(z as u32, 0 | IPPROTO_TCP) {
@@ -287,6 +295,7 @@ impl<T: Transport> GuestSockets<T> {
             if !BoundedTcp::handles(fd) || self.settings.contains_key(&fd) {
                 return Err(EIO);
             }
+            mark("tcp socket opened for the guest");
             self.next_generation = next_generation;
             self.settings.insert(
                 fd,
@@ -334,10 +343,20 @@ impl<T: Transport> GuestSockets<T> {
             }
             "connect" => {
                 if !settings.nonblock {
+                    failure(|| "connect refused: socket is blocking".to_string());
                     return Err(ENOTSUP); // no pretending a blocking call connected
                 }
                 let addr = decode_sockaddr(mem, y, z as u32)?;
-                host(self.transport.connect(fd, addr))?;
+                // EINPROGRESS is the normal nonblocking result, not a failure.
+                if let Err(error) = self.transport.connect(fd, addr) {
+                    let errno = error as u32;
+                    if error != DarwinNetError::InProgress {
+                        failure(|| format!("connect not pending errno={errno}"));
+                    } else {
+                        mark("tcp connect pending on the host");
+                    }
+                    return Err(errno);
+                }
             }
             "send" | "recv" | "read" | "write" => {
                 let flags = if matches!(op, "send" | "recv") {
@@ -352,10 +371,37 @@ impl<T: Transport> GuestSockets<T> {
                 checked_output(mem, y, n)?;
                 if matches!(op, "send" | "write") {
                     let bytes = mem.read_bytes(y, n).map_err(|_| EFAULT)?;
-                    return Ok(host(self.transport.send(fd, &bytes))? as u64);
+                    return match self.transport.send(fd, &bytes) {
+                        Ok(sent) => {
+                            mark("tcp send accepted guest bytes");
+                            Ok(sent as u64)
+                        }
+                        // A nonblocking write that would block is not a failure.
+                        Err(DarwinNetError::WouldBlock) => Err(DarwinNetError::WouldBlock as u32),
+                        Err(error) => {
+                            let errno = error as u32;
+                            failure(|| format!("{op} failed errno={errno} len={n}"));
+                            Err(errno)
+                        }
+                    };
                 }
                 let mut bytes = vec![0; n];
-                let copied = host(self.transport.recv(fd, &mut bytes))?;
+                let copied = match self.transport.recv(fd, &mut bytes) {
+                    Ok(copied) => copied,
+                    Err(DarwinNetError::WouldBlock) => {
+                        return Err(DarwinNetError::WouldBlock as u32)
+                    }
+                    Err(error) => {
+                        let errno = error as u32;
+                        failure(|| format!("{op} failed errno={errno} len={n}"));
+                        return Err(errno);
+                    }
+                };
+                if copied == 0 {
+                    failure(|| format!("{op} returned 0 bytes (end of stream)"));
+                } else {
+                    mark("tcp receive delivered bytes to the guest");
+                }
                 let prefix = bytes.get(..copied).ok_or(EIO)?;
                 mem.write_bytes(y, prefix).map_err(|_| EFAULT)?;
                 return Ok(copied as u64);

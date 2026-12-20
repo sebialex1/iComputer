@@ -1,7 +1,10 @@
 //! Darwin LP64 addrinfo marshalling. Resolvers return only typed numeric
 //! candidates; host pointers, guest strings, and network authority never cross.
 
-use super::{guest_tcp::encode_sockaddr, stub_handler, GuestMemory, StubOutcome, StubRegistry};
+use super::{
+    guest_network_trace::failure, guest_tcp::encode_sockaddr, stub_handler, GuestMemory,
+    StubOutcome, StubRegistry,
+};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -350,11 +353,16 @@ pub(super) fn install(
                 return Error::System.outcome();
             }
             if results.lock().unwrap().0.len() >= MAX_LIVE_LISTS {
+                failure(|| "getaddrinfo refused: live result budget exhausted".to_string());
                 return Error::Memory.outcome();
             }
             let request = match Request::parse(mem, a.args, &lookup) {
                 Ok(request) => request,
-                Err(error) => return error.outcome(),
+                Err(error) => {
+                    let eai = error as u64;
+                    failure(|| format!("getaddrinfo failed eai={eai}"));
+                    return error.outcome();
+                }
             };
             let published = results.lock().unwrap().publish(mem, &request, out);
             if let Err(error) = published {

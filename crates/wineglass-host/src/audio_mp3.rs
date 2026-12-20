@@ -1,6 +1,8 @@
-//! Device-free MP3 decoding through the Windows software Media Foundation decoder.
-//! This accepts original compressed frames and returns real interleaved Float32
-//! PCM. No render endpoint, resampler, network, guest pointer or audio file is used.
+//! Device-free compressed-audio decoding. Windows uses the software Media
+//! Foundation decoder; every other platform uses the pure-Rust decoders in
+//! `audio_decode`. This accepts original compressed frames and returns real
+//! interleaved Float32 PCM. No render endpoint, resampler, network, guest
+//! pointer or audio file is used.
 use crate::audio_output::PcmFormat;
 use std::fmt;
 
@@ -55,6 +57,8 @@ pub struct Mp3Decoder {
     format: PcmFormat,
     #[cfg(windows)]
     worker: win::Worker,
+    #[cfg(not(windows))]
+    native: crate::audio_decode::Decoder,
 }
 
 impl Mp3Decoder {
@@ -74,8 +78,12 @@ impl Mp3Decoder {
         }
         #[cfg(not(windows))]
         {
-            let _ = format;
-            Err(Mp3DecodeError::UnsupportedPlatform)
+            // Rate and channel acceptance is decided per decoded frame here,
+            // because the container is unknown until the first packet.
+            Ok(Self {
+                format,
+                native: crate::audio_decode::Decoder::new(format)?,
+            })
         }
     }
 
@@ -93,8 +101,7 @@ impl Mp3Decoder {
         }
         #[cfg(not(windows))]
         {
-            let _ = packet;
-            Err(Mp3DecodeError::UnsupportedPlatform)
+            self.native.push(packet)
         }
     }
 
@@ -105,7 +112,7 @@ impl Mp3Decoder {
         }
         #[cfg(not(windows))]
         {
-            Err(Mp3DecodeError::UnsupportedPlatform)
+            self.native.finish()
         }
     }
 
@@ -116,15 +123,14 @@ impl Mp3Decoder {
         }
         #[cfg(not(windows))]
         {
-            Err(Mp3DecodeError::UnsupportedPlatform)
+            self.native.reset()
         }
     }
 }
 
 /// Validate structural frame size and format before handing bytes to the codec.
 /// Free-bitrate and rate/channel changes within a stream are not supported.
-#[cfg(any(windows, test))]
-fn packet_frames(bytes: &[u8], format: PcmFormat) -> Result<u32, Mp3DecodeError> {
+pub(crate) fn packet_frames(bytes: &[u8], format: PcmFormat) -> Result<u32, Mp3DecodeError> {
     if !(4..=MAX_PACKET_BYTES).contains(&bytes.len()) || bytes[0] != 0xff || bytes[1] & 0xe6 != 0xe2
     {
         return Err(Mp3DecodeError::InvalidPacket);
@@ -640,6 +646,35 @@ mod tests {
         assert_eq!(bit, 288);
         put(&mut frame, &mut bit, 3, 0b010);
         frame
+    }
+
+    /// The same authored frame through the pure-Rust path: proves the Android
+    /// decoder produces real signal without a device or an audio asset.
+    #[cfg(not(windows))]
+    #[test]
+    fn software_decodes_authored_mp3_to_nonzero_pcm_without_device() {
+        let config = PcmFormat::new(44_100, 2).unwrap();
+        let packet = synthetic_frame();
+        let mut decoder = Mp3Decoder::new(config).unwrap();
+        assert_eq!(decoder.format(), config);
+        assert!(decoder.push_packet(&[0; 8]).is_err());
+        let mut samples = Vec::new();
+        for _ in 0..8 {
+            samples.extend(decoder.push_packet(&packet).unwrap());
+        }
+        samples.extend(decoder.finish().unwrap());
+        assert_eq!(samples.len() % 2, 0);
+        assert!(samples.len() >= 1152 * 2);
+        assert!(samples
+            .iter()
+            .all(|x| x.is_finite() && (-1.0..=1.0).contains(x)));
+        assert!(
+            samples.iter().any(|&x| x != 0.0),
+            "real decoder returned no signal"
+        );
+        assert!(decoder.push_packet(&packet).is_err());
+        decoder.reset().unwrap();
+        decoder.push_packet(&packet).unwrap();
     }
 
     #[cfg(windows)]

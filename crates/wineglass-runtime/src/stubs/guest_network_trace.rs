@@ -7,6 +7,48 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Always-on failure diagnostics for the guest network stubs. Not gated on an
+/// environment variable, because a guest app cannot set one and a device log
+/// otherwise shows nothing when a request dies. One line per distinct
+/// failure, capped, and only errno-class detail: no guest names, endpoints,
+/// or payload bytes.
+static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const MAX_FAILURE_LINES: usize = 16;
+
+pub(super) fn failure(describe: impl FnOnce() -> String) {
+    let message = describe();
+    let Ok(mut seen) = FAILURES.lock() else {
+        return;
+    };
+    if seen.len() >= MAX_FAILURE_LINES || seen.iter().any(|line| line == &message) {
+        return;
+    }
+    seen.push(message.clone());
+    drop(seen);
+    eprintln!("[wineglass:guest-net] {message}");
+}
+
+/// One-shot progress marks for the guest network path.
+///
+/// Failures alone cannot explain a request that produces no result, because a
+/// request can also stop before it ever fails: no socket, no connect, or a
+/// stream that closes early. These marks say how far a session actually got,
+/// each printed once, with byte counts only - never endpoints or payload.
+static MARKS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+const MAX_MARKS: usize = 8;
+
+pub(super) fn mark(name: &'static str) {
+    let Ok(mut seen) = MARKS.lock() else {
+        return;
+    };
+    if seen.len() >= MAX_MARKS || seen.contains(&name) {
+        return;
+    }
+    seen.push(name);
+    drop(seen);
+    eprintln!("[wineglass:guest-net] {name}");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Dns,

@@ -8,7 +8,6 @@ mod frame_capture;
 mod headless_tap;
 mod input_timing;
 mod launcher;
-mod public_network;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -571,7 +570,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     }
     let allow_local_network = args.iter().any(|a| a == "--allow-local-network");
     let offline = std::env::var_os("WINEGLASS_OFFLINE").is_some();
-    let public_network = match public_network::PublicNetwork::from_args(args, offline, headless) {
+    let public_network = match wineglass_host::net::public_access::PublicNetwork::from_args(args, offline, headless) {
         Ok(network) => network.map(Arc::new),
         Err(error) => {
             eprintln!("run: {error}");

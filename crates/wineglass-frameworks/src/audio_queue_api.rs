@@ -28,6 +28,11 @@ const AUDIO_TIMESTAMP_BYTES: u64 = 64;
 const PACKET_BUDGET: u16 = 512;
 const REFILL_BUDGET: u8 = 32;
 
+// One line each per process, so a device log shows whether the software
+// decoder opened and whether it ever produced signal, without per-packet noise.
+static DECODER_OPENED: AtomicBool = AtomicBool::new(false);
+static DECODED_PCM: AtomicBool = AtomicBool::new(false);
+
 /// Opt-in, bounded metadata only; high-rate successes can't eat the error budget.
 pub(super) struct ApiTrace {
     pub enabled: bool,
@@ -223,6 +228,13 @@ pub(super) fn install(r: &mut StubRegistry) {
                     other => backend_status(other),
                 }
             })?;
+            if !DECODER_OPENED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[AudioQueue] software decoder opened rate={} channels={}",
+                    pcm.sample_rate(),
+                    pcm.channels()
+                );
+            }
             mem.write_u64(out, id).map_err(|_| PARAM)?;
             b.backend.insert(
                 id,
@@ -528,6 +540,17 @@ fn step(
             Some(data) => decoder.push_packet(&data),
             None => decoder.finish(),
         };
+        if !DECODED_PCM.load(Ordering::Relaxed) {
+            if let Ok(samples) = &decoded {
+                if samples.iter().any(|&sample| sample != 0.0) {
+                    DECODED_PCM.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "[AudioQueue] first nonzero PCM decoded: {} samples",
+                        samples.len()
+                    );
+                }
+            }
+        }
         let pcm = decoded.as_deref().map_err(|&err| {
             eprintln!("[AudioQueue] MP3 decode failed: {err}");
             backend_status(err)

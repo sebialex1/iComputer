@@ -2,6 +2,28 @@
 
 Updated after every meaningful step. Newest first.
 
+## 2026-12-20 21:00 - entropy stubs, viewport/resume fixes, awaiting CI APK
+
+Checkout is /home/mxxme/iComputer (the -eys path is an empty dir). Branch android-port.
+
+Done: /dev/urandom, /dev/random (virtual read-only fds in posix_bundle_io.rs), getentropy (<=256B),
+arc4random, arc4random_buf, arc4random_uniform, all backed by the getrandom crate; 2 new tests;
+frameworks 160 + host 53 tests pass. guest.rs now logs ALL unresolved imports (not 8).
+Also in this commit: in-process rustls transport, [wineglass:guest-https] log, surface reattach
+fix, SHORT_EDGES cutout fix.
+
+Device finding on the OLD installed APK (no [wineglass:guest-https] in it): opening Online Levels
+produced Reachability GetFlags only; NO [wineglass:guest-net] socket/connect lines and no
+guest-https lines. getenv("OPENSSL_CONF") appears at startup, so in-guest OpenSSL is present.
+Viewport on old APK still offset ~81px (fix not in that APK).
+Logs are readable with: adb logcat -d -s RustStdoutStderr
+
+Next command: gh workflow run android.yml --ref android-port, download artifact
+Wineglass-Android-arm64, adb install -r, open GD > Play > creator/online, then
+adb logcat -d -s RustStdoutStderr | grep -E "guest-net|guest-https|unresolved|stub".
+If still empty with no guest-net lines, the CCHttpClient worker thread or getaddrinfo is the
+suspect (check unresolved list for getaddrinfo/curl symbols).
+
 ## 2026-12-20 — launcher polish session
 
 ### Completed on `android-port`
@@ -132,3 +154,81 @@ BLOCKERS.md.
 Next step if resuming: find or build a guest that focuses a text field, confirm
 the Android keyboard appears and that typed text reaches the field, then finish
 the handoff notes for it.
+
+## 2026-12-20 late: keyboard typing fixed, audio cushion, network marks
+
+Verified on the Galaxy S22 (SM-S901B, Android 16, arm64) with the release APK:
+
+- Keyboard works end to end. On Geometry Dash's level-name field the IME opens
+  inline (no fullscreen extract panel), typed text appears in the game's field
+  with a live caret, `adb shell input keyevent 67` deletes characters back, and
+  the log shows `keyboard: N character(s) typed, 1 guest edit(s) delivered to
+  EAGLView` for every edit. Root cause of "typing does nothing": the guest turns
+  its `NSString` into a C string with `-[NSString cStringUsingEncoding:]`
+  before handing it to the cocos2d-x input dispatcher, and we had no stub for
+  that selector, so the dispatcher received no bytes and dropped the keystroke
+  silently. Added the stub in `crates/wineglass-frameworks/src/lib.rs`
+  (encodings 4/1 answer our UTF-8 bytes, anything else is nil) plus a unit test
+  `nsstring_c_string_using_encoding_answers_utf8_and_refuses_others`.
+- Audio is audible but stuttered. Cause: the PCM ring held 1024 frames (~23 ms)
+  and AAudio ran with its default buffer, while the guest is only pumped once
+  per display tick, so the device drained the ring dry between pumps. Android
+  now uses a 32-block ring (`audio_bridge.rs`, `cfg(target_os = "android")`),
+  AAudio gets an explicit buffer capacity plus frames-per-callback
+  (`audio_h_aaudio.rs::start`), and the Android pump fills up to 32 render calls
+  per pass instead of 4. The loop also logs
+  `guest audio: output underran N more frame(s)` at most every 4 s so a stutter
+  is measurable from logcat. Callback depth was reduced after that measurement;
+  see EVIDENCE.md for the numbers.
+- Network: added always-on progress marks (`tcp socket opened for the guest`,
+  `tcp connect pending on the host`, `tcp send accepted guest bytes`,
+  `tcp receive delivered bytes to the guest`) in
+  `crates/wineglass-runtime/src/stubs/guest_network_trace.rs` and
+  `guest_tcp.rs`. No request was produced in this session's device runs, so the
+  stall point is still unknown; see BLOCKERS.md.
+
+Where work stopped: nothing is uncommitted. Next command to run:
+`cd /home/mxxme/iComputer && CARGO_BUILD_JOBS=2 cargo test --offline --locked --workspace`
+after any change, then open Geometry Dash's online levels screen on the phone
+and read `adb logcat -d | grep guest-net` to see how far a request gets.
+
+## 2026-12-20 evening: guest HTTPS had no Android transport (root cause found)
+
+- Real root cause of "online levels list nothing": guest HTTPS ran through
+  `wineglass_host::net::https`, which completes the hop with the host's OS curl
+  (`/usr/bin/curl` or `%SystemRoot%\System32\curl.exe`). Android ships no curl
+  (`which curl` and `/system/bin/curl` are both absent on the S22), so every
+  request failed as `TlsUnavailable` before any socket existed. The guest saw
+  NSError -1004 and drew an empty list. The lack of guest socket activity was
+  never evidence of "no request": the curl path dials from the host, never
+  through guest socket stubs.
+- Fix in progress, verified on desktop: `crates/wineglass-host/src/net/https.rs`
+  now hands a validated `Hop` (canonical URL, pinned numeric address, method,
+  headers, body, deadline) to a platform transport. `https_transport` keeps the
+  existing curl path everywhere except Android, where the new
+  `crates/wineglass-host/src/net/https_tls.rs` completes the hop in-process with
+  rustls 0.23 (ring provider, webpki-roots) over the same pinned address, with
+  TLS verification still against the URL hostname. Request serialization lives
+  in `https::serialize_request` so it is unit-tested on desktop; two tests cover
+  authority pinning, `Connection: close`, Content-Length and IPv6 bracketing.
+- Pre-flight security is unchanged: URL validation, one bounded DNS resolution,
+  address policy checks, and `public_route::authorize` all still run before the
+  transport, and Android's reachability-based route check is already in place.
+- Verified: `cargo test -p wineglass-host --offline --locked` passes 53 tests;
+  `cargo ndk -t arm64-v8a -P 26 check` and the release build succeed with
+  rustls/ring compiled for aarch64-linux-android; APK builds and installs.
+- Device evidence after installing that build: guest reachability reports
+  `[wineglass:reachability-net] GetFlags result=1 class=route-present`, so the
+  app believes it is online, yet the online levels screen is still empty and
+  logcat shows only `objc_allocWithZone("Reachability")` traffic. There is no
+  device-visible log yet proving whether the Foundation sync request was
+  attempted or what the transport returned, so the remaining failure point is
+  not yet known.
+
+Where work stopped: three subagents are running on (1) instrumenting and
+hardening the guest HTTPS transport, (2) auditing Foundation response semantics
+(gzip/Content-Encoding, headers, cookies, redirects) and researching what a real
+Geometry Dash client receives, and (3) the Android surface lifecycle black
+screen plus viewport centering/aspect. No files from those tasks are integrated
+yet. Next command after their changes land:
+`cd /home/mxxme/iComputer && CARGO_BUILD_JOBS=2 cargo test --offline --locked --workspace`

@@ -30,7 +30,19 @@ const LAYOUT_STABLE: i32 = 0x100;
 const LAYOUT_HIDE_NAVIGATION: i32 = 0x200;
 const LAYOUT_FULLSCREEN: i32 = 0x400;
 
-/// Hides the status and navigation bars for the whole activity.
+/// `WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`.
+///
+/// The phone's camera hole is a display cutout, and a window that does not
+/// opt into laying out through it is inset by it. On this device that is an
+/// 81 px strip, which in landscape comes off one side: the window ends up
+/// 2259x1080 instead of 2340x1080, so every frame is both narrower than the
+/// screen and pushed off centre. Extending through the cutout on the short
+/// edges is what a fullscreen game does, and it is what gives the window the
+/// screen's own size and aspect ratio.
+const LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES: i32 = 1;
+
+/// Hides the status and navigation bars and lays the window out into the
+/// display cutout, for the whole activity.
 ///
 /// The surface is resized as a result, which the host already handles through
 /// its `WindowResized` path. Re-applying it after the window is recreated is
@@ -54,6 +66,28 @@ pub fn enter_fullscreen(app: &AndroidApp) -> Result<(), String> {
             "setSystemUiVisibility",
             "(I)V",
             &[JValue::Int(flags)],
+        )?;
+        // Opt the window into the display cutout, so its frame is the whole
+        // screen instead of the screen minus the camera hole.
+        let attributes = env
+            .call_method(
+                &window,
+                "getAttributes",
+                "()Landroid/view/WindowManager$LayoutParams;",
+                &[],
+            )?
+            .l()?;
+        env.set_field(
+            &attributes,
+            "layoutInDisplayCutoutMode",
+            "I",
+            JValue::Int(LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES),
+        )?;
+        env.call_method(
+            &window,
+            "setAttributes",
+            "(Landroid/view/WindowManager$LayoutParams;)V",
+            &[JValue::Object(&attributes)],
         )?;
         Ok(())
     })
