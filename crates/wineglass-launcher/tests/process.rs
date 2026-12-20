@@ -62,6 +62,12 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         audio: true,
         wasapi: true,
         startup_steps: Some(500_000_000),
+        live_display_timeout_ms: Some(30_000),
+        trace_rejected_shaders: true,
+        profile_asset_loading: true,
+        profile_guest_callbacks: true,
+        experimental_sampled_uv_effects: true,
+        experimental_vulkan_fbo: true,
         ..Preferences::default()
     };
     let stale = "WINEGLASS_FAKE_STALE_PROBE";
@@ -92,6 +98,12 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         "WINEGLASS_ENABLE_AUDIO=1",
         "WINEGLASS_OFFLINE=1",
         "WINEGLASS_STARTUP_STEP_LIMIT=500000000",
+        "WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS=30000",
+        "WINEGLASS_SHADER_DRAW_TRACE=1",
+        "WINEGLASS_RESOURCE_PHASE_TRACE=1",
+        "WINEGLASS_GUEST_CALLBACK_PROFILE=1",
+        "WINEGLASS_EXPERIMENTAL_SAMPLED_UV_EFFECTS=1",
+        "WINEGLASS_VULKAN_FBO_PROBE=1",
         "WINEGLASS_GUEST_SCALE=2",
     ] {
         assert!(
@@ -108,14 +120,21 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
     assert!(!output.contains(stale), "{output}");
     let budget = "WINEGLASS_STARTUP_STEP_LIMIT";
     std::env::set_var(budget, "199");
+    let watchdog = "WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS";
+    std::env::set_var(watchdog, "60000");
     let default = LaunchPlan::new(&exe, &ipa, &Preferences::default())
         .unwrap()
         .command()
         .output();
     std::env::remove_var(budget);
-    assert!(!String::from_utf8(default.unwrap().stdout)
-        .unwrap()
-        .contains(budget));
+    std::env::remove_var(watchdog);
+    let default = String::from_utf8(default.unwrap().stdout).unwrap();
+    assert!(!default.contains(budget) && !default.contains(watchdog));
+    let invalid_watchdog = Preferences {
+        live_display_timeout_ms: Some(60_001),
+        ..Preferences::default()
+    };
+    assert!(LaunchPlan::new(&exe, &ipa, &invalid_watchdog).is_err());
     let invalid = Preferences {
         startup_steps: Some(500_000_001),
         ..Preferences::default()
