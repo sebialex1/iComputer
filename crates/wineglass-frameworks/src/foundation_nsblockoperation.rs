@@ -335,7 +335,7 @@ impl BlockOperation {
 }
 
 /// Every block operation in the session.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Registry {
     operations: HashMap<u64, BlockOperation>,
 }
@@ -415,7 +415,7 @@ impl MissingEntry {
 }
 
 /// Deduplicated, impact-ranked record of unsupported paths on this class.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MissingLog {
     entries: Vec<MissingEntry>,
 }

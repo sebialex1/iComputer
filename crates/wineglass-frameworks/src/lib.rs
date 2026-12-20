@@ -29,6 +29,7 @@ pub use display_profile::DisplayProfile;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
+mod foundation_nsblockoperation;
 mod foundation_nscache;
 mod foundation_nscondition;
 mod foundation_nscountedset;
@@ -372,6 +373,8 @@ pub struct FrameworkState {
     map_tables: HashMap<u64, Arc<Mutex<foundation_nsmaptable::Table>>>,
     hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
     stream_pairs: foundation_nsstream_pair::Pairs,
+    block_operations: foundation_nsblockoperation::Registry,
+    block_op_missing: foundation_nsblockoperation::MissingLog,
     timers: foundation_nstimer::Timers,
     units: foundation_nsunit::Units,
     resource_phase_profile: resource_phase_profile::Profiler,
@@ -1262,6 +1265,35 @@ impl foundation_nsunit::UnitHost for UnitCtx<'_> {
     }
 }
 
+/// Disjoint borrows of the framework fields `NSBlockOperation` needs.
+struct BlockOpCtx<'a> {
+    objc: &'a mut ObjcRuntime,
+    strings: &'a mut HashMap<u64, String>,
+    arrays: &'a mut HashMap<u64, Vec<u64>>,
+}
+
+impl foundation_nsblockoperation::DispatchHost for BlockOpCtx<'_> {
+    fn class_of(&self, object: u64) -> Option<String> {
+        self.objc.object_class(object).map(str::to_owned)
+    }
+    fn text_value(&self, object: u64) -> Option<String> {
+        self.strings.get(&object).cloned()
+    }
+    fn alloc_object(&mut self, class: &str) -> u64 {
+        self.objc.alloc_object(class)
+    }
+    fn alloc_array(&mut self, items: Vec<u64>) -> u64 {
+        let id = self.objc.alloc_object("NSArray");
+        self.arrays.insert(id, items);
+        id
+    }
+    fn alloc_string(&mut self, text: &str) -> u64 {
+        let id = self.objc.alloc_object("NSString");
+        self.strings.insert(id, text.to_string());
+        id
+    }
+}
+
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     {
         let st = state.clone();
@@ -1964,6 +1996,46 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    {
+                        let FrameworkState {
+                            objc,
+                            strings,
+                            arrays,
+                            log,
+                            block_operations,
+                            block_op_missing,
+                            ..
+                        } = &mut *g;
+                        let mut ctx = BlockOpCtx {
+                            objc,
+                            strings,
+                            arrays,
+                        };
+                        let handled = foundation_nsblockoperation::class_message(
+                            block_operations,
+                            block_op_missing,
+                            &mut ctx,
+                            &cls_name,
+                            &sel_name,
+                            &a.args,
+                            a.on_main_thread,
+                            a.call_site,
+                        );
+                        for line in &handled.log {
+                            eprintln!("{line}");
+                            log.push(line.clone());
+                        }
+                        match handled.reply {
+                            foundation_nsblockoperation::Reply::Value(v) => {
+                                return StubOutcome::Return(v)
+                            }
+                            foundation_nsblockoperation::Reply::Missing
+                            | foundation_nsblockoperation::Reply::Start(_) => {
+                                return StubOutcome::Return(0)
+                            }
+                            foundation_nsblockoperation::Reply::NotHandled => {}
+                        }
+                    }
                     if let Some(result) = foundation_nstimer::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -2446,6 +2518,46 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     &mut g, receiver, &sel_name, a,
                 ) {
                     return result;
+                }
+                {
+                    let FrameworkState {
+                        objc,
+                        strings,
+                        arrays,
+                        log,
+                        block_operations,
+                        block_op_missing,
+                        ..
+                    } = &mut *g;
+                    let mut ctx = BlockOpCtx {
+                        objc,
+                        strings,
+                        arrays,
+                    };
+                    let handled = foundation_nsblockoperation::instance_message(
+                        block_operations,
+                        block_op_missing,
+                        &mut ctx,
+                        receiver,
+                        &sel_name,
+                        &a.args,
+                        a.on_main_thread,
+                        a.call_site,
+                    );
+                    for line in &handled.log {
+                        eprintln!("{line}");
+                        log.push(line.clone());
+                    }
+                    match handled.reply {
+                        foundation_nsblockoperation::Reply::Value(v) => {
+                            return StubOutcome::Return(v)
+                        }
+                        foundation_nsblockoperation::Reply::Missing
+                        | foundation_nsblockoperation::Reply::Start(_) => {
+                            return StubOutcome::Return(0)
+                        }
+                        foundation_nsblockoperation::Reply::NotHandled => {}
+                    }
                 }
                 if let Some(result) = foundation_nstimer::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
