@@ -144,7 +144,12 @@ mod tests {
         assert_eq!(q(&m, 2), s4([3; 4]));
         m.cpu.x[0] = A;
         m.memory
-            .write_bytes(A, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0, 0, 0, 0, 0, 0])
+            .write_bytes(
+                A,
+                &[
+                    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0, 0, 0, 0, 0, 0,
+                ],
+            )
             .unwrap();
         run(&mut m, 0x4d60_ec00); // LD4R {V0.2D..V3.2D}, [X0]: needs 32 bytes
         assert_eq!(q(&m, 0), d2([0x8877_6655_4433_2211; 2]));

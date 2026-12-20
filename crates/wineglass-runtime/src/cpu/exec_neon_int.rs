@@ -54,7 +54,11 @@ fn shift_lane(x: i128, sh: i32, bits: usize, round: bool, sat: bool, signed: boo
             0
         } else if sh >= 64 {
             if sat {
-                if x > 0 { i128::MAX / 2 } else { i128::MIN / 2 }
+                if x > 0 {
+                    i128::MAX / 2
+                } else {
+                    i128::MIN / 2
+                }
             } else {
                 0
             }
@@ -70,7 +74,11 @@ fn shift_lane(x: i128, sh: i32, bits: usize, round: bool, sat: bool, signed: boo
         }
     };
     if sat {
-        let r = if signed { sat_s(r, bits) } else { sat_u(r, bits) };
+        let r = if signed {
+            sat_s(r, bits)
+        } else {
+            sat_u(r, bits)
+        };
         trunc(r, bits)
     } else {
         trunc(r, bits)
@@ -111,7 +119,11 @@ impl CpuState {
         if !matches!(op, 9 | 11 | 13) || size == 0 || size == 3 {
             return None;
         }
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         let e = 8 << size;
         let wide = 2 * e;
         let a = val(get(self.get_q(rn), 0, e), e, true);
@@ -189,13 +201,23 @@ impl CpuState {
                 return None;
             }
         }
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         let (n, m, d) = (self.get_q(rn), self.get_q(rm), self.get_q(rd));
         let lanes = if scalar { 1 } else { (64 << q as usize) / bits };
         let mut out = 0u128;
         if matches!(op, 20 | 21 | 23) {
             // Pairwise: concatenate (m:n) and combine adjacent elements.
-            let cat = |i: usize| if i < lanes { get(n, i, bits) } else { get(m, i - lanes, bits) };
+            let cat = |i: usize| {
+                if i < lanes {
+                    get(n, i, bits)
+                } else {
+                    get(m, i - lanes, bits)
+                }
+            };
             for i in 0..lanes {
                 let (a, b) = (cat(2 * i), cat(2 * i + 1));
                 let (x, y) = (val(a, bits, !u), val(b, bits, !u));
@@ -216,12 +238,38 @@ impl CpuState {
             let sh = (b & 0xff) as u8 as i8 as i32;
             let r: u128 = match op {
                 0 => trunc((x + y) >> 1, bits),
-                1 => trunc(if u { sat_u(x + y, bits) } else { sat_s(x + y, bits) }, bits),
+                1 => trunc(
+                    if u {
+                        sat_u(x + y, bits)
+                    } else {
+                        sat_s(x + y, bits)
+                    },
+                    bits,
+                ),
                 2 => trunc((x + y + 1) >> 1, bits),
                 4 => trunc((x - y) >> 1, bits),
-                5 => trunc(if u { sat_u(x - y, bits) } else { sat_s(x - y, bits) }, bits),
-                6 => if x > y { mask(bits) } else { 0 },
-                7 => if x >= y { mask(bits) } else { 0 },
+                5 => trunc(
+                    if u {
+                        sat_u(x - y, bits)
+                    } else {
+                        sat_s(x - y, bits)
+                    },
+                    bits,
+                ),
+                6 => {
+                    if x > y {
+                        mask(bits)
+                    } else {
+                        0
+                    }
+                }
+                7 => {
+                    if x >= y {
+                        mask(bits)
+                    } else {
+                        0
+                    }
+                }
                 8 => shift_lane(x, sh, bits, false, false, !u),
                 9 => shift_lane(x, sh, bits, false, true, !u),
                 10 => shift_lane(x, sh, bits, true, false, !u),
@@ -230,14 +278,28 @@ impl CpuState {
                 13 => trunc(x.min(y), bits),
                 14 => trunc((x - y).abs(), bits),
                 15 => trunc(c as i128 + (x - y).abs(), bits),
-                16 => if u { trunc(a as i128 - b as i128, bits) } else { trunc(a as i128 + b as i128, bits) },
+                16 => {
+                    if u {
+                        trunc(a as i128 - b as i128, bits)
+                    } else {
+                        trunc(a as i128 + b as i128, bits)
+                    }
+                }
                 17 => {
                     let t = if u { a == b } else { a & b != 0 };
-                    if t { mask(bits) } else { 0 }
+                    if t {
+                        mask(bits)
+                    } else {
+                        0
+                    }
                 }
                 18 => {
                     let p = (a * b) & mask(bits);
-                    if u { c.wrapping_sub(p) & mask(bits) } else { c.wrapping_add(p) & mask(bits) }
+                    if u {
+                        c.wrapping_sub(p) & mask(bits)
+                    } else {
+                        c.wrapping_add(p) & mask(bits)
+                    }
                 }
                 19 => {
                     if u {
@@ -279,7 +341,11 @@ impl CpuState {
         if (matches!(op, 9 | 11 | 13)) && (u || size == 0) {
             return None;
         }
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         let (n, m, d) = (self.get_q(rn), self.get_q(rm), self.get_q(rd));
         let e = 8 << size; // narrow element width
         let wide = 2 * e;
@@ -331,8 +397,14 @@ impl CpuState {
                 8 => trunc(acc as i128 + narrow(n, i) * narrow(m, i), wide),
                 10 => trunc(acc as i128 - narrow(n, i) * narrow(m, i), wide),
                 12 => trunc(narrow(n, i) * narrow(m, i), wide),
-                9 => trunc(sat_s(accs + sat_s(2 * narrow(n, i) * narrow(m, i), wide), wide), wide),
-                11 => trunc(sat_s(accs - sat_s(2 * narrow(n, i) * narrow(m, i), wide), wide), wide),
+                9 => trunc(
+                    sat_s(accs + sat_s(2 * narrow(n, i) * narrow(m, i), wide), wide),
+                    wide,
+                ),
+                11 => trunc(
+                    sat_s(accs - sat_s(2 * narrow(n, i) * narrow(m, i), wide), wide),
+                    wide,
+                ),
                 _ => trunc(sat_s(2 * narrow(n, i) * narrow(m, i), wide), wide), // 13
             };
             out |= r << (i * wide);
@@ -363,8 +435,13 @@ impl CpuState {
                 let lanes = (64 << q as usize) / (2 * bits);
                 let mut out = 0u128;
                 for i in 0..lanes {
-                    let s = val(get(n, 2 * i, bits), bits, !u) + val(get(n, 2 * i + 1, bits), bits, !u);
-                    let acc = if op == 6 { get(d, i, 2 * bits) as i128 } else { 0 };
+                    let s =
+                        val(get(n, 2 * i, bits), bits, !u) + val(get(n, 2 * i + 1, bits), bits, !u);
+                    let acc = if op == 6 {
+                        get(d, i, 2 * bits) as i128
+                    } else {
+                        0
+                    };
                     out |= trunc(s + acc, 2 * bits) << (i * 2 * bits);
                 }
                 self.put_vec(rd, out, q);
@@ -562,13 +639,28 @@ impl CpuState {
                     let x = val(a, bits, !u);
                     let r = match op {
                         0 => shift_lane(x, -right, bits, false, false, !u),
-                        2 => trunc(c as i128 + val(shift_lane(x, -right, bits, false, false, !u), bits, !u), bits),
+                        2 => trunc(
+                            c as i128
+                                + val(shift_lane(x, -right, bits, false, false, !u), bits, !u),
+                            bits,
+                        ),
                         4 => shift_lane(x, -right, bits, true, false, !u),
-                        6 => trunc(c as i128 + val(shift_lane(x, -right, bits, true, false, !u), bits, !u), bits),
+                        6 => trunc(
+                            c as i128 + val(shift_lane(x, -right, bits, true, false, !u), bits, !u),
+                            bits,
+                        ),
                         8 => {
                             // SRI: keep top `right` bits of the destination.
-                            let keep = if right as usize >= bits { mask(bits) } else { !(mask(bits) >> right) & mask(bits) };
-                            let sh = if right as usize >= bits { 0 } else { a >> right };
+                            let keep = if right as usize >= bits {
+                                mask(bits)
+                            } else {
+                                !(mask(bits) >> right) & mask(bits)
+                            };
+                            let sh = if right as usize >= bits {
+                                0
+                            } else {
+                                a >> right
+                            };
                             (c & keep) | sh
                         }
                         10 => {
@@ -612,8 +704,12 @@ impl CpuState {
                             let v = shift_lane_wide(sx(a, wide), sh, round);
                             trunc(sat_u(v, bits), bits)
                         }
-                        (_, false) => trunc(sat_s(shift_lane_wide(sx(a, wide), sh, round), bits), bits),
-                        (_, true) => trunc(sat_u(shift_lane_wide(a as i128, sh, round), bits), bits),
+                        (_, false) => {
+                            trunc(sat_s(shift_lane_wide(sx(a, wide), sh, round), bits), bits)
+                        }
+                        (_, true) => {
+                            trunc(sat_u(shift_lane_wide(a as i128, sh, round), bits), bits)
+                        }
                     };
                     out |= r << (i * bits);
                 }
@@ -691,13 +787,19 @@ impl CpuState {
                         (4, _) => c.wrapping_sub(a * e) & mask(bits),
                         (8, _) => (a * e) & mask(bits),
                         (12, _) => trunc(sat_s((2 * sx(a, bits) * es) >> bits, bits), bits),
-                        (13, false) => trunc(sat_s((2 * sx(a, bits) * es + (1i128 << (bits - 1))) >> bits, bits), bits),
+                        (13, false) => trunc(
+                            sat_s((2 * sx(a, bits) * es + (1i128 << (bits - 1))) >> bits, bits),
+                            bits,
+                        ),
                         (13, true) => {
-                            let p = (sx(c, bits) << bits) + 2 * sx(a, bits) * es + (1i128 << (bits - 1));
+                            let p = (sx(c, bits) << bits)
+                                + 2 * sx(a, bits) * es
+                                + (1i128 << (bits - 1));
                             trunc(sat_s(p >> bits, bits), bits)
                         }
                         _ => {
-                            let p = (sx(c, bits) << bits) - 2 * sx(a, bits) * es + (1i128 << (bits - 1));
+                            let p = (sx(c, bits) << bits) - 2 * sx(a, bits) * es
+                                + (1i128 << (bits - 1));
                             trunc(sat_s(p >> bits, bits), bits)
                         }
                     };
@@ -770,7 +872,11 @@ impl CpuState {
         let size = ((w >> 22) & 3) as usize;
         let op = (w >> 11) & 15;
         let q = !scalar && (w >> 30) & 1 != 0;
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         let (n, m, d) = (self.get_q(rn), self.get_q(rm), self.get_q(rd));
         match (u, op) {
             (true, 0) | (true, 1) => {
@@ -782,8 +888,14 @@ impl CpuState {
                 let lanes = if scalar { 1 } else { (64 << q as usize) / bits };
                 let mut out = 0u128;
                 for i in 0..lanes {
-                    let (a, b, c) = (sx(get(n, i, bits), bits), sx(get(m, i, bits), bits), sx(get(d, i, bits), bits));
-                    let p = (c << bits) + if op == 0 { 2 * a * b } else { -2 * a * b } + (1i128 << (bits - 1));
+                    let (a, b, c) = (
+                        sx(get(n, i, bits), bits),
+                        sx(get(m, i, bits), bits),
+                        sx(get(d, i, bits), bits),
+                    );
+                    let p = (c << bits)
+                        + if op == 0 { 2 * a * b } else { -2 * a * b }
+                        + (1i128 << (bits - 1));
                     out |= trunc(sat_s(p >> bits, bits), bits) << (i * bits);
                 }
                 self.put_vec(rd, out, q);

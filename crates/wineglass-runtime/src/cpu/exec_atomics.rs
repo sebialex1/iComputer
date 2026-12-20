@@ -86,8 +86,7 @@ impl Machine {
                 // SWP
                 0 => {
                     let old = self.memory.read_scalar(addr, bytes)?;
-                    self.memory
-                        .write_bytes(addr, &rs.to_le_bytes()[..bytes])?;
+                    self.memory.write_bytes(addr, &rs.to_le_bytes()[..bytes])?;
                     self.cpu.write(rt, old);
                     Ok(())
                 }
@@ -97,7 +96,10 @@ impl Machine {
                     self.cpu.write(rt, v);
                     Ok(())
                 }
-                _ => Err(ExecError::UnsupportedInstruction { pc: self.cpu.pc.wrapping_sub(4), word: w }),
+                _ => Err(ExecError::UnsupportedInstruction {
+                    pc: self.cpu.pc.wrapping_sub(4),
+                    word: w,
+                }),
             };
         }
         let old = self.memory.read_scalar(addr, bytes)?;
@@ -107,8 +109,20 @@ impl Machine {
             1 => old & !s,
             2 => old ^ s,
             3 => old | s,
-            4 => if sext(old, bytes) >= sext(s, bytes) { old } else { s },
-            5 => if sext(old, bytes) <= sext(s, bytes) { old } else { s },
+            4 => {
+                if sext(old, bytes) >= sext(s, bytes) {
+                    old
+                } else {
+                    s
+                }
+            }
+            5 => {
+                if sext(old, bytes) <= sext(s, bytes) {
+                    old
+                } else {
+                    s
+                }
+            }
             6 => old.max(s),
             _ => old.min(s),
         };
@@ -136,16 +150,26 @@ impl Machine {
         let rs = (w >> 16) & 31;
         let rt = w & 31;
         if rs & 1 != 0 || rt & 1 != 0 {
-            return Err(ExecError::UnsupportedInstruction { pc: self.cpu.pc.wrapping_sub(4), word: w });
+            return Err(ExecError::UnsupportedInstruction {
+                pc: self.cpu.pc.wrapping_sub(4),
+                word: w,
+            });
         }
         let addr = self.cpu.read_sp((w >> 5) & 31);
         let lo = self.memory.read_scalar(addr, bytes)?;
         let hi = self.memory.read_scalar(addr + bytes as u64, bytes)?;
-        let (cl, ch) = (trunc(self.cpu.read(rs), bytes), trunc(self.cpu.read(rs + 1), bytes));
+        let (cl, ch) = (
+            trunc(self.cpu.read(rs), bytes),
+            trunc(self.cpu.read(rs + 1), bytes),
+        );
         if lo == cl && hi == ch {
-            let (nl, nh) = (trunc(self.cpu.read(rt), bytes), trunc(self.cpu.read(rt + 1), bytes));
+            let (nl, nh) = (
+                trunc(self.cpu.read(rt), bytes),
+                trunc(self.cpu.read(rt + 1), bytes),
+            );
             self.memory.write_bytes(addr, &nl.to_le_bytes()[..bytes])?;
-            self.memory.write_bytes(addr + bytes as u64, &nh.to_le_bytes()[..bytes])?;
+            self.memory
+                .write_bytes(addr + bytes as u64, &nh.to_le_bytes()[..bytes])?;
         }
         self.cpu.write(rs, lo);
         self.cpu.write(rs + 1, hi);
@@ -176,7 +200,12 @@ impl Machine {
                 let v = self.memory.read_scalar(addr, bytes)?;
                 self.cpu.write(rt, u64::from(sext(v, bytes) as u32));
             }
-            _ => return Err(ExecError::UnsupportedInstruction { pc: self.cpu.pc.wrapping_sub(4), word: w }),
+            _ => {
+                return Err(ExecError::UnsupportedInstruction {
+                    pc: self.cpu.pc.wrapping_sub(4),
+                    word: w,
+                })
+            }
         }
         Ok(())
     }
@@ -225,13 +254,13 @@ mod tests {
     #[test]
     fn logical_and_minmax_ops() {
         let cases: [(u32, u64, u64, u64); 7] = [
-            (1, 0xff00, 0x0ff0, 0xf000),          // LDCLR: old & !s
-            (2, 0xff00, 0x0ff0, 0xf0f0),          // LDEOR
-            (3, 0xff00, 0x0ff0, 0xfff0),          // LDSET
-            (4, u64::MAX - 2, 2, 2),              // LDSMAX: -3 vs 2 -> 2
-            (5, u64::MAX - 2, 2, u64::MAX - 2),   // LDSMIN: -3
-            (6, u64::MAX - 2, 2, u64::MAX - 2),   // LDUMAX
-            (7, u64::MAX - 2, 2, 2),              // LDUMIN
+            (1, 0xff00, 0x0ff0, 0xf000),        // LDCLR: old & !s
+            (2, 0xff00, 0x0ff0, 0xf0f0),        // LDEOR
+            (3, 0xff00, 0x0ff0, 0xfff0),        // LDSET
+            (4, u64::MAX - 2, 2, 2),            // LDSMAX: -3 vs 2 -> 2
+            (5, u64::MAX - 2, 2, u64::MAX - 2), // LDSMIN: -3
+            (6, u64::MAX - 2, 2, u64::MAX - 2), // LDUMAX
+            (7, u64::MAX - 2, 2, 2),            // LDUMIN
         ];
         for (opc, init, s, want) in cases {
             let mut m = setup(init);
@@ -313,7 +342,9 @@ mod tests {
     fn rcpc_forms() {
         let mut m = setup(0x8070_ff80_7ffe_fffe);
         m.cpu.x[2] = A;
-        m.memory.write_bytes(A + 8, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        m.memory
+            .write_bytes(A + 8, &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
         run(&mut m, 0xd940_3041); // LDAPUR X1, [X2, #3]
         assert_eq!(m.cpu.x[1], 0x3322_1180_70ff_807f);
         run(&mut m, 0x19c0_1041 | 0); // LDAPURSB W1, [X2, #1]: byte 0xff
@@ -342,7 +373,7 @@ mod tests {
             assert_eq!(m.cpu.x[0], 0xdead_0000_0000_0000);
         }
         run(&mut m, 0xd800_0040); // PRFM literal
-        // Plain loads stay on the legacy path.
+                                  // Plain loads stay on the legacy path.
         assert!(!super::super::Machine::is_extra_integer_memory(0xf940_0020)); // LDR X0,[X1]
         assert!(!super::super::Machine::is_extra_integer_memory(0xf861_6800)); // LDR X0,[X0,X1]
         assert!(!super::super::Machine::is_extra_integer_memory(0xb980_0020)); // LDRSW

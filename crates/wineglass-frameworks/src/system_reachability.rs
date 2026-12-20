@@ -142,19 +142,16 @@ impl Reference {
                 return status;
             }
         }
-        let routed = match (self.target, wineglass_host::reachability::has_route(address)) {
+        let routed = match (
+            self.target,
+            wineglass_host::reachability::has_route(address),
+        ) {
             (Target::UnresolvedName, Some(false) | None) => {
                 wineglass_host::reachability::has_route(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
             }
             (_, r) => r,
         };
-        let status = routed.map(|routable| {
-            if routable {
-                REACHABLE
-            } else {
-                0
-            }
-        });
+        let status = routed.map(|routable| if routable { REACHABLE } else { 0 });
         self.sampled = Some((now, status));
         status
     }

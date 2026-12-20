@@ -456,8 +456,10 @@ impl<T: Transport> GuestSockets<T> {
                 let key = (y as u32, z as u32);
                 let tuning = matches!(
                     key,
-                    (SOL_SOCKET, SO_KEEPALIVE | SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF)
-                        | (IPPROTO_TCP, TCP_KEEPALIVE | TCP_KEEPINTVL | TCP_KEEPCNT)
+                    (
+                        SOL_SOCKET,
+                        SO_KEEPALIVE | SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF
+                    ) | (IPPROTO_TCP, TCP_KEEPALIVE | TCP_KEEPINTVL | TCP_KEEPCNT)
                 );
                 if !tuning
                     && !matches!(key, (IPPROTO_TCP, TCP_NODELAY) | (SOL_SOCKET, SO_NOSIGPIPE))
@@ -832,12 +834,22 @@ mod tests {
         mem.write_u32(0x1080, 1).unwrap();
         for (level, opt) in [(0xffff, 0x8), (0xffff, 0x1002), (6, 0x10), (6, 0x101)] {
             assert_eq!(
-                call(&mut reg, &mut mem, "setsockopt", &[100, level, opt, 0x1080, 4]),
+                call(
+                    &mut reg,
+                    &mut mem,
+                    "setsockopt",
+                    &[100, level, opt, 0x1080, 4]
+                ),
                 StubOutcome::Return(0)
             );
         }
         assert_eq!(
-            call(&mut reg, &mut mem, "setsockopt", &[100, 0xffff, 0x8, 0x1080, 2]),
+            call(
+                &mut reg,
+                &mut mem,
+                "setsockopt",
+                &[100, 0xffff, 0x8, 0x1080, 2]
+            ),
             err(22)
         );
         assert_eq!(
@@ -845,7 +857,12 @@ mod tests {
             err(14)
         );
         assert_eq!(
-            call(&mut reg, &mut mem, "setsockopt", &[100, 0xffff, 0x1234, 0x1080, 4]),
+            call(
+                &mut reg,
+                &mut mem,
+                "setsockopt",
+                &[100, 0xffff, 0x1234, 0x1080, 4]
+            ),
             err(42)
         );
     }

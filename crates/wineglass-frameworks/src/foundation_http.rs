@@ -240,7 +240,8 @@ impl Plan {
             };
             let status = response.status_code;
             let post_to_get = status == 303
-                || (matches!(status, 301 | 302) && !matches!(current.method.as_str(), "GET" | "HEAD"));
+                || (matches!(status, 301 | 302)
+                    && !matches!(current.method.as_str(), "GET" | "HEAD"));
             if post_to_get {
                 if current.method != "HEAD" {
                     current.method = "GET".into();
@@ -384,19 +385,36 @@ fn classify(error: &NetworkError) -> i64 {
         NetworkError::TlsUnavailable(_) => -1200,
         NetworkError::Io(message) => {
             let m = message.to_ascii_lowercase();
-            if ["deadline exceeded", "timed out", "timeout", "temporarily unavailable"]
-                .iter()
-                .any(|k| m.contains(k))
+            if [
+                "deadline exceeded",
+                "timed out",
+                "timeout",
+                "temporarily unavailable",
+            ]
+            .iter()
+            .any(|k| m.contains(k))
             {
                 -1001
-            } else if ["resolution failed", "could not resolve", "lookup", "name or service", "no bounded route", "no such host"]
-                .iter()
-                .any(|k| m.contains(k))
+            } else if [
+                "resolution failed",
+                "could not resolve",
+                "lookup",
+                "name or service",
+                "no bounded route",
+                "no such host",
+            ]
+            .iter()
+            .any(|k| m.contains(k))
             {
                 -1003
-            } else if ["network is unreachable", "no route", "not connected", "network is down"]
-                .iter()
-                .any(|k| m.contains(k))
+            } else if [
+                "network is unreachable",
+                "no route",
+                "not connected",
+                "network is down",
+            ]
+            .iter()
+            .any(|k| m.contains(k))
             {
                 -1009
             } else if ["ssl", "tls handshake", "certificate"]
@@ -572,11 +590,28 @@ fn is_family(class: &str) -> bool {
 fn is_generic(sel: &str) -> bool {
     matches!(
         sel,
-        "retain" | "release" | "autorelease" | "class" | "superclass" | "self" | "init"
-            | "isKindOfClass:" | "isMemberOfClass:" | "respondsToSelector:"
-            | "conformsToProtocol:" | "description" | "debugDescription" | "hash"
-            | "isEqual:" | "dealloc" | "alloc" | "new" | "retainCount" | "isProxy"
-            | "performSelector:" | "zone"
+        "retain"
+            | "release"
+            | "autorelease"
+            | "class"
+            | "superclass"
+            | "self"
+            | "init"
+            | "isKindOfClass:"
+            | "isMemberOfClass:"
+            | "respondsToSelector:"
+            | "conformsToProtocol:"
+            | "description"
+            | "debugDescription"
+            | "hash"
+            | "isEqual:"
+            | "dealloc"
+            | "alloc"
+            | "new"
+            | "retainCount"
+            | "isProxy"
+            | "performSelector:"
+            | "zone"
     )
 }
 
@@ -676,12 +711,16 @@ fn request_message(
 ) -> Option<StubOutcome> {
     // Allocated-but-uninitialised requests get an empty record on demand.
     if !g.requests.contains_key(&receiver) {
-        if !matches!(sel, "initWithURL:" | "initWithURL:cachePolicy:timeoutInterval:" | "init")
-        {
+        if !matches!(
+            sel,
+            "initWithURL:" | "initWithURL:cachePolicy:timeoutInterval:" | "init"
+        ) {
             if is_generic(sel) {
                 return None;
             }
-            log(format!("request.uninitialised class={class} selector={sel}"));
+            log(format!(
+                "request.uninitialised class={class} selector={sel}"
+            ));
         }
         init_request(g, receiver, String::new(), 0, DEFAULT_TIMEOUT);
         if sel == "init" {
@@ -730,8 +769,11 @@ fn request_message(
             }
             ret(0)
         }
-        "setMainDocumentURL:" | "setHTTPShouldHandleCookies:" | "setHTTPShouldUsePipelining:"
-        | "setNetworkServiceType:" | "setAllowsCellularAccess:" => ret(0),
+        "setMainDocumentURL:"
+        | "setHTTPShouldHandleCookies:"
+        | "setHTTPShouldUsePipelining:"
+        | "setNetworkServiceType:"
+        | "setAllowsCellularAccess:" => ret(0),
         "HTTPShouldHandleCookies" => ret(1),
         "HTTPShouldUsePipelining" | "networkServiceType" => ret(0),
         "allowsCellularAccess" => ret(1),
@@ -764,7 +806,10 @@ fn request_message(
             } else if let Some(bytes) = g.data_blobs.get(&a[2]) {
                 bytes.clone()
             } else {
-                log(format!("request.unknown-body class={class} object={:#x}", a[2]));
+                log(format!(
+                    "request.unknown-body class={class} object={:#x}",
+                    a[2]
+                ));
                 Vec::new()
             };
             g.requests.get_mut(&receiver)?.body = body;
@@ -788,7 +833,9 @@ fn request_message(
             if sel == "addValue:forHTTPHeaderField:" {
                 if let (Some(add), Some(existing)) = (
                     &value,
-                    headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&name)),
+                    headers
+                        .iter_mut()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&name)),
                 ) {
                     existing.1 = format!("{}, {add}", existing.1);
                     return ret(0);
@@ -837,17 +884,27 @@ fn request_message(
             }
             let timeout = clamp_timeout(timeout);
             g.requests.get_mut(&receiver)?.timeout_secs = (timeout.ceil() as u64).max(1);
-            g.foundation_http.req_meta.entry(receiver).or_default().timeout = timeout;
+            g.foundation_http
+                .req_meta
+                .entry(receiver)
+                .or_default()
+                .timeout = timeout;
             ret(0)
         }
         "cachePolicy" => ret(meta.cache_policy as u64),
         "setCachePolicy:" => {
             let policy = a[2] as i64;
             if !(0..=6).contains(&policy) {
-                log(format!("request.options-rejected selector=setCachePolicy: value={policy}"));
+                log(format!(
+                    "request.options-rejected selector=setCachePolicy: value={policy}"
+                ));
                 return ret(0);
             }
-            g.foundation_http.req_meta.entry(receiver).or_default().cache_policy = policy;
+            g.foundation_http
+                .req_meta
+                .entry(receiver)
+                .or_default()
+                .cache_policy = policy;
             ret(0)
         }
         "copy" | "mutableCopy" | "copyWithZone:" | "mutableCopyWithZone:" => {
@@ -869,7 +926,6 @@ fn request_message(
         }
     }
 }
-
 
 fn mime_and_charset(headers: &HashMap<String, String>) -> (Option<String>, Option<String>) {
     let Some(ct) = header_ci(headers, "content-type") else {
@@ -1288,7 +1344,11 @@ mod tests {
         });
         let url = f.url("https://fixture.invalid/");
         for policy in 3..=6 {
-            assert_ne!(f.request(url, policy, 12.5), 0, "policy {policy} must not be nil");
+            assert_ne!(
+                f.request(url, policy, 12.5),
+                0,
+                "policy {policy} must not be nil"
+            );
         }
         assert_eq!(f.request(url, 7, 12.5), 0);
         assert_eq!(f.request(url, 0, f64::NAN), 0);
@@ -1387,7 +1447,10 @@ mod tests {
             assert_eq!(req.method, "POST");
             assert_eq!(req.body, b"a=1");
             assert_eq!(req.headers, [("Content-Type".to_owned(), "x/y".to_owned())]);
-            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")));
+            assert!(!req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent")));
             Ok(HttpResponse {
                 status_code: 200,
                 headers: HashMap::from([
@@ -1440,7 +1503,11 @@ mod tests {
             if req.url.ends_with("/final") {
                 assert_eq!(req.method, "GET");
                 assert!(req.body.is_empty());
-                return Ok(HttpResponse { status_code: 200, headers: HashMap::new(), body: vec![1] });
+                return Ok(HttpResponse {
+                    status_code: 200,
+                    headers: HashMap::new(),
+                    body: vec![1],
+                });
             }
             Ok(HttpResponse {
                 status_code: 302,
@@ -1478,7 +1545,10 @@ mod tests {
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(b"hello deflate").unwrap();
         let z = z.finish().unwrap();
-        for (enc, body, want) in [("gzip", gz, &b"hello gzip"[..]), ("deflate", z, b"hello deflate")] {
+        for (enc, body, want) in [
+            ("gzip", gz, &b"hello gzip"[..]),
+            ("deflate", z, b"hello deflate"),
+        ] {
             let payload = body.clone();
             f.fake_transport(move |_, _| {
                 Ok(HttpResponse {
@@ -1509,9 +1579,15 @@ mod tests {
     #[test]
     fn transport_errors_have_distinct_codes_domain_and_user_info() {
         let cases = [
-            (NetworkError::Io("HTTPS transfer deadline exceeded".into()), -1001),
+            (
+                NetworkError::Io("HTTPS transfer deadline exceeded".into()),
+                -1001,
+            ),
             (NetworkError::Io("HTTPS resolution failed".into()), -1003),
-            (NetworkError::Io("Connection refused (os error 111)".into()), -1004),
+            (
+                NetworkError::Io("Connection refused (os error 111)".into()),
+                -1004,
+            ),
             (NetworkError::BlockedByPolicy("x".into()), -1009),
             (NetworkError::TlsUnavailable("x".into()), -1200),
             (NetworkError::InvalidUrl("x".into()), -1002),
@@ -1532,7 +1608,10 @@ mod tests {
                 assert_eq!(f.state.lock().unwrap().strings[&domain], "NSURLErrorDomain");
                 let info = f.send(err, "userInfo", [0; 3], 0.);
                 let g = f.state.lock().unwrap();
-                let keys: Vec<_> = g.dictionaries[&info].iter().map(|(k, _)| g.strings[k].clone()).collect();
+                let keys: Vec<_> = g.dictionaries[&info]
+                    .iter()
+                    .map(|(k, _)| g.strings[k].clone())
+                    .collect();
                 assert!(keys.contains(&"NSLocalizedDescription".to_owned()));
                 assert!(keys.contains(&"NSErrorFailingURLKey".to_owned()));
             }

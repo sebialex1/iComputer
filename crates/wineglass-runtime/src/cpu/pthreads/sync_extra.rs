@@ -276,7 +276,11 @@ impl Machine {
             "pthread_rwlock_init" => {
                 if a == 0 || !self.memory.is_mapped(a, 16) {
                     EINVAL
-                } else if self.threads.rwlocks.get(&a).is_some_and(|s| s.readers != 0 || s.writer != 0)
+                } else if self
+                    .threads
+                    .rwlocks
+                    .get(&a)
+                    .is_some_and(|s| s.readers != 0 || s.writer != 0)
                     || self.rw_has_waiters(a)
                 {
                     EBUSY
@@ -298,7 +302,9 @@ impl Machine {
                     0
                 }
             }
-            "pthread_rwlock_rdlock" | "pthread_rwlock_tryrdlock" | "pthread_rwlock_wrlock"
+            "pthread_rwlock_rdlock"
+            | "pthread_rwlock_tryrdlock"
+            | "pthread_rwlock_wrlock"
             | "pthread_rwlock_trywrlock" => {
                 if !self.rw_resolve(a) {
                     EINVAL
@@ -382,9 +388,15 @@ mod tests {
         memory.map_region(CODE, 0x1000);
         memory.write_u32(CODE, 0xd65f_03c0).unwrap();
         // void inc(void *block): ++*(u32 *)block->captured
-        for (i, word) in [0xf940_1001u32, 0xb940_0022, 0x1100_0442, 0xb900_0022, 0xd65f_03c0]
-            .into_iter()
-            .enumerate()
+        for (i, word) in [
+            0xf940_1001u32,
+            0xb940_0022,
+            0x1100_0442,
+            0xb900_0022,
+            0xd65f_03c0,
+        ]
+        .into_iter()
+        .enumerate()
         {
             memory.write_u32(FN_INC + 4 * i as u64, word).unwrap();
         }
@@ -392,7 +404,12 @@ mod tests {
         memory.write_u64(BLOCK + 24, DESC).unwrap();
         memory.write_u64(BLOCK + 32, DATA).unwrap();
         memory.write_u64(DESC + 8, 40).unwrap();
-        Machine::new(CpuState::new(CODE, 0), memory, StubRegistry::with_builtins(), vec![])
+        Machine::new(
+            CpuState::new(CODE, 0),
+            memory,
+            StubRegistry::with_builtins(),
+            vec![],
+        )
     }
 
     fn call(m: &mut Machine, op: &str, args: &[u64]) -> u64 {
@@ -406,7 +423,10 @@ mod tests {
         let start = Instant::now();
         while !done(m) {
             m.pump_pthreads().unwrap();
-            assert!(start.elapsed() < Duration::from_secs(5), "scheduler stalled");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "scheduler stalled"
+            );
         }
     }
 
@@ -423,7 +443,11 @@ mod tests {
         m.memory.write_u64(TS + 8, 8_000_000).unwrap(); // 8 ms relative
         assert_eq!(call(&mut m, "pthread_mutex_lock", &[MUTEX]), 0);
         let started = Instant::now();
-        call(&mut m, "pthread_cond_timedwait_relative_np", &[COND, MUTEX, TS]);
+        call(
+            &mut m,
+            "pthread_cond_timedwait_relative_np",
+            &[COND, MUTEX, TS],
+        );
         assert!(m.threads.main_waiting());
         pump_until(&mut m, |m| !m.threads.main_waiting());
         assert_eq!(m.cpu.x[0], ETIMEDOUT);
@@ -440,11 +464,22 @@ mod tests {
         m.memory.write_u64(TS, 30).unwrap();
         m.memory.write_u64(TS + 8, 1_000_000_000).unwrap();
         call(&mut m, "pthread_mutex_lock", &[MUTEX]);
-        assert_eq!(call(&mut m, "pthread_cond_timedwait_relative_np", &[COND, MUTEX, TS]), EINVAL);
+        assert_eq!(
+            call(
+                &mut m,
+                "pthread_cond_timedwait_relative_np",
+                &[COND, MUTEX, TS]
+            ),
+            EINVAL
+        );
         m.memory.write_u64(TS + 8, 0).unwrap();
         call(&mut m, "pthread_create", &[OUT, 0, CODE]);
         let tid = m.memory.read_u64(OUT).unwrap();
-        call(&mut m, "pthread_cond_timedwait_relative_np", &[COND, MUTEX, TS]);
+        call(
+            &mut m,
+            "pthread_cond_timedwait_relative_np",
+            &[COND, MUTEX, TS],
+        );
         assert!(m.threads.main_waiting());
         m.threads.active = tid;
         call(&mut m, "pthread_mutex_lock", &[MUTEX]);
@@ -464,7 +499,10 @@ mod tests {
         m.memory.write_u64(TS, 1).unwrap(); // 1970
         m.memory.write_u64(TS + 8, 0).unwrap();
         call(&mut m, "pthread_mutex_lock", &[MUTEX]);
-        assert_eq!(call(&mut m, "pthread_cond_timedwait", &[COND, MUTEX, TS]), ETIMEDOUT);
+        assert_eq!(
+            call(&mut m, "pthread_cond_timedwait", &[COND, MUTEX, TS]),
+            ETIMEDOUT
+        );
         assert!(!m.threads.main_waiting());
     }
 
@@ -487,7 +525,11 @@ mod tests {
         assert_eq!(call(&mut m, "pthread_rwlock_unlock", &[RW]), 0);
         assert!(!m.threads.waiting(tid), "writer was granted");
         assert_eq!(m.threads.rwlocks[&RW].writer, tid);
-        assert_eq!(call(&mut m, "pthread_rwlock_rdlock", &[RW]), 0, "parks behind writer");
+        assert_eq!(
+            call(&mut m, "pthread_rwlock_rdlock", &[RW]),
+            0,
+            "parks behind writer"
+        );
         assert!(m.threads.main_waiting());
     }
 
@@ -495,9 +537,11 @@ mod tests {
     fn pthread_once_runs_the_routine_exactly_once() {
         let mut m = machine();
         m.memory.write_u64(ONCE, DARWIN_ONCE_INIT).unwrap();
-        m.pthread_call("pthread_once", [ONCE, FN_INC, 0, 0, 0, 0, 0, 0], 0x2000).unwrap();
+        m.pthread_call("pthread_once", [ONCE, FN_INC, 0, 0, 0, 0, 0, 0], 0x2000)
+            .unwrap();
         assert_eq!((m.cpu.pc, m.cpu.x[30]), (FN_INC, 0x2000));
-        m.pthread_call("pthread_once", [ONCE, FN_INC, 0, 0, 0, 0, 0, 0], 0x2000).unwrap();
+        m.pthread_call("pthread_once", [ONCE, FN_INC, 0, 0, 0, 0, 0, 0], 0x2000)
+            .unwrap();
         assert_eq!((m.cpu.pc, m.cpu.x[0]), (0x2000, 0));
     }
 
@@ -511,7 +555,10 @@ mod tests {
             call(&mut m, "dispatch_group_async", &[group, queue, BLOCK]);
         }
         assert_eq!(counter(&m), 0, "blocks run on workers, not inline");
-        assert_eq!(m.threads.dispatch.queues[&queue].running, 1, "serial: one at a time");
+        assert_eq!(
+            m.threads.dispatch.queues[&queue].running, 1,
+            "serial: one at a time"
+        );
         call(&mut m, "dispatch_group_wait", &[group, u64::MAX]);
         assert!(m.threads.main_waiting());
         pump_until(&mut m, |m| !m.threads.main_waiting());
@@ -527,13 +574,18 @@ mod tests {
     fn dispatch_sync_on_idle_queue_runs_inline_and_busy_queue_blocks_caller() {
         let mut m = machine();
         let queue = call(&mut m, "dispatch_queue_create", &[0, 0]);
-        m.pthread_call("dispatch_sync", [queue, BLOCK, 0, 0, 0, 0, 0, 0], 0x2000).unwrap();
+        m.pthread_call("dispatch_sync", [queue, BLOCK, 0, 0, 0, 0, 0, 0], 0x2000)
+            .unwrap();
         assert_eq!((m.cpu.pc, m.cpu.x[0]), (FN_INC, BLOCK), "inline tail call");
         call(&mut m, "dispatch_async", &[queue, BLOCK]);
         call(&mut m, "dispatch_sync", &[queue, BLOCK]);
         assert!(m.threads.main_waiting());
         pump_until(&mut m, |m| !m.threads.main_waiting());
-        assert_eq!(counter(&m), 2, "async block, then the sync block, ran on workers");
+        assert_eq!(
+            counter(&m),
+            2,
+            "async block, then the sync block, ran on workers"
+        );
     }
 
     #[test]
@@ -556,8 +608,14 @@ mod tests {
     fn dispatch_semaphore_signal_wakes_and_timeout_returns_nonzero() {
         let mut m = machine();
         let sem = call(&mut m, "dispatch_semaphore_create", &[0]);
-        assert_eq!(call(&mut m, "dispatch_semaphore_wait", &[sem, 0]), dispatch_timeout());
-        assert_eq!(m.threads.dispatch.sems[&sem].value, 0, "failed try-wait restores count");
+        assert_eq!(
+            call(&mut m, "dispatch_semaphore_wait", &[sem, 0]),
+            dispatch_timeout()
+        );
+        assert_eq!(
+            m.threads.dispatch.sems[&sem].value, 0,
+            "failed try-wait restores count"
+        );
         let when = wineglass_host::monotonic_nanos() + 6_000_000;
         call(&mut m, "dispatch_semaphore_wait", &[sem, when]);
         assert!(m.threads.main_waiting());

@@ -67,7 +67,10 @@ const FIRST_DIR: u64 = 0x4000_2000;
 const DIRENT_SIZE: u64 = 1048;
 
 fn fail(errno: u32) -> StubOutcome {
-    StubOutcome::ReturnWithErrno { value: u64::MAX, errno }
+    StubOutcome::ReturnWithErrno {
+        value: u64::MAX,
+        errno,
+    }
 }
 
 enum Fd {
@@ -174,7 +177,13 @@ fn delegate(
     }
 }
 
-fn stat_bytes(kind: Option<Kind>, chr: Option<u32>, size: u64, ino: u64, mt: (i64, i64)) -> [u8; 144] {
+fn stat_bytes(
+    kind: Option<Kind>,
+    chr: Option<u32>,
+    size: u64,
+    ino: u64,
+    mt: (i64, i64),
+) -> [u8; 144] {
     let mut s = [0u8; 144];
     let mode: u16 = match (kind, chr) {
         (_, Some(_)) => 0o020666,
@@ -208,7 +217,13 @@ fn fd_stat(fd: &Fd) -> Result<[u8; 144], u32> {
         Fd::File { file, .. } => {
             let m = file.metadata().map_err(|e| sbx::darwin_errno(&e))?;
             use std::os::unix::fs::MetadataExt;
-            stat_bytes(Some(Kind::File), None, m.len(), m.ino(), (m.mtime(), m.mtime_nsec()))
+            stat_bytes(
+                Some(Kind::File),
+                None,
+                m.len(),
+                m.ino(),
+                (m.mtime(), m.mtime_nsec()),
+            )
         }
     })
 }
@@ -244,7 +259,9 @@ fn do_read(fd: &mut Fd, a: &StubArgs, mem: &mut GuestMemory, at: Option<u64>) ->
             }
         }
         Fd::Dir { .. } => fail(EISDIR),
-        Fd::File { file, offset, read, .. } => {
+        Fd::File {
+            file, offset, read, ..
+        } => {
             if !*read {
                 return fail(EBADF);
             }
@@ -279,7 +296,13 @@ fn do_write(fd: &mut Fd, a: &StubArgs, mem: &mut GuestMemory, at: Option<u64>) -
     match fd {
         Fd::Null | Fd::Zero => StubOutcome::Return(count),
         Fd::Dir { .. } => fail(EBADF),
-        Fd::File { file, offset, append, write, .. } => {
+        Fd::File {
+            file,
+            offset,
+            append,
+            write,
+            ..
+        } => {
             if !*write {
                 return fail(EBADF);
             }
@@ -380,7 +403,10 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                             cloexec: flags & O_CLOEXEC != 0,
                             vpath: raw,
                         },
-                        Ok(Opened::Dir) => Fd::Dir { vpath: raw, cloexec: flags & O_CLOEXEC != 0 },
+                        Ok(Opened::Dir) => Fd::Dir {
+                            vpath: raw,
+                            cloexec: flags & O_CLOEXEC != 0,
+                        },
                         Err(e) => return fail(e),
                     }
                 };
@@ -410,7 +436,16 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
     }
 
     // ---- read / write / pread / pwrite -----------------------------------
-    for name in ["read", "read$NOCANCEL", "write", "write$NOCANCEL", "pread", "pread$NOCANCEL", "pwrite", "pwrite$NOCANCEL"] {
+    for name in [
+        "read",
+        "read$NOCANCEL",
+        "write",
+        "write$NOCANCEL",
+        "pread",
+        "pread$NOCANCEL",
+        "pwrite",
+        "pwrite$NOCANCEL",
+    ] {
         let prior = reg.registered_handler(name);
         let t = table.clone();
         let writing = name.starts_with("pwrite") || name.starts_with("write");
@@ -422,7 +457,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     return delegate(&prior, a, mem, out, EBADF);
                 };
                 let mut t = t.lock().unwrap();
-                let Some(fd) = t.fds[i].as_mut() else { return fail(EBADF) };
+                let Some(fd) = t.fds[i].as_mut() else {
+                    return fail(EBADF);
+                };
                 let at = if positional {
                     if (a.args[3] as i64) < 0 {
                         return fail(EINVAL);
@@ -491,7 +528,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     return delegate(&prior, a, mem, out, EBADF);
                 };
                 let t = t.lock().unwrap();
-                let Some(fd) = t.fds[i].as_ref() else { return fail(EBADF) };
+                let Some(fd) = t.fds[i].as_ref() else {
+                    return fail(EBADF);
+                };
                 match fd_stat(fd) {
                     Ok(s) => put(mem, a.args[1], &s),
                     Err(e) => fail(e),
@@ -501,7 +540,14 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
     }
 
     // ---- stat / lstat / access (path based) --------------------------------
-    for name in ["stat", "stat$INODE64", "lstat", "lstat$INODE64", "stat64", "lstat64"] {
+    for name in [
+        "stat",
+        "stat$INODE64",
+        "lstat",
+        "lstat$INODE64",
+        "stat64",
+        "lstat64",
+    ] {
         let prior = reg.registered_handler(name);
         let (t, st) = (table.clone(), state.clone());
         reg.register(
@@ -525,7 +571,11 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     Err(e) => return fail(e),
                 };
                 match sb.stat(&raw) {
-                    Ok(m) => put(mem, a.args[1], &stat_bytes(Some(m.kind), None, m.size, m.ino, (m.mtime, m.mtime_nsec))),
+                    Ok(m) => put(
+                        mem,
+                        a.args[1],
+                        &stat_bytes(Some(m.kind), None, m.size, m.ino, (m.mtime, m.mtime_nsec)),
+                    ),
                     Err(e) => fail(e),
                 }
             }),
@@ -542,7 +592,11 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                 };
                 let mode = a.args[1] as u32;
                 if device(&raw).is_some() {
-                    return if mode & !7 != 0 { fail(EINVAL) } else { StubOutcome::Return(0) };
+                    return if mode & !7 != 0 {
+                        fail(EINVAL)
+                    } else {
+                        StubOutcome::Return(0)
+                    };
                 }
                 if !in_home(&raw) {
                     return delegate(&prior, a, mem, out, ENOENT);
@@ -607,7 +661,8 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
         reg.register(
             "rename",
             stub_handler(move |a, mem, out| {
-                let (Ok(from), Ok(to)) = (guest_path(mem, a.args[0]), guest_path(mem, a.args[1])) else {
+                let (Ok(from), Ok(to)) = (guest_path(mem, a.args[0]), guest_path(mem, a.args[1]))
+                else {
                     return delegate(&prior, a, mem, out, EFAULT);
                 };
                 match (in_home(&from), in_home(&to)) {
@@ -642,7 +697,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                 let t = t.lock().unwrap();
                 match t.fds[i].as_ref() {
                     None => fail(EBADF),
-                    Some(Fd::File { file, write: true, .. }) => {
+                    Some(Fd::File {
+                        file, write: true, ..
+                    }) => {
                         let len = a.args[1];
                         if (len as i64) < 0 {
                             return fail(EINVAL);
@@ -707,17 +764,30 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     return delegate(&prior, a, mem, out, EBADF);
                 };
                 let mut t = t.lock().unwrap();
-                let Some(fd) = t.fds[i].as_mut() else { return fail(EBADF) };
+                let Some(fd) = t.fds[i].as_mut() else {
+                    return fail(EBADF);
+                };
                 let arg = a.args[2];
                 match (a.args[1] as i32, fd) {
-                    (1, Fd::File { cloexec, .. } | Fd::Dir { cloexec, .. }) => StubOutcome::Return(u64::from(*cloexec)),
+                    (1, Fd::File { cloexec, .. } | Fd::Dir { cloexec, .. }) => {
+                        StubOutcome::Return(u64::from(*cloexec))
+                    }
                     (2, Fd::File { cloexec, .. } | Fd::Dir { cloexec, .. }) => {
                         *cloexec = arg & 1 != 0;
                         StubOutcome::Return(0)
                     }
                     (1, _) => StubOutcome::Return(0),
                     (2, _) => StubOutcome::Return(0),
-                    (3, Fd::File { read, write, append, nonblock, .. }) => {
+                    (
+                        3,
+                        Fd::File {
+                            read,
+                            write,
+                            append,
+                            nonblock,
+                            ..
+                        },
+                    ) => {
                         let acc = match (*read, *write) {
                             (true, true) => 2,
                             (false, true) => 1,
@@ -734,7 +804,12 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     }
                     (3, Fd::Null | Fd::Zero) => StubOutcome::Return(2),
                     (3, Fd::Dir { .. }) => StubOutcome::Return(0),
-                    (4, Fd::File { append, nonblock, .. }) => {
+                    (
+                        4,
+                        Fd::File {
+                            append, nonblock, ..
+                        },
+                    ) => {
                         *append = arg as u32 & O_APPEND != 0;
                         *nonblock = arg as u32 & O_NONBLOCK != 0;
                         StubOutcome::Return(0)
@@ -793,7 +868,11 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                 };
                 let mut entries = vec![(".".to_owned(), Kind::Dir), ("..".to_owned(), Kind::Dir)];
                 entries.extend(listing);
-                t.dirs[slot] = Some(DirStream { entries, pos: 0, dirent });
+                t.dirs[slot] = Some(DirStream {
+                    entries,
+                    pos: 0,
+                    dirent,
+                });
                 StubOutcome::Return(FIRST_DIR + slot as u64)
             }),
         );
@@ -817,7 +896,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     return delegate(&prior, a, mem, out, EBADF);
                 };
                 let mut t = t.lock().unwrap();
-                let Some(d) = t.dirs[i].as_mut() else { return fail_null(EBADF) };
+                let Some(d) = t.dirs[i].as_mut() else {
+                    return fail_null(EBADF);
+                };
                 let Some((name, kind)) = d.entries.get(d.pos).cloned() else {
                     return StubOutcome::Return(0); // end of stream, errno untouched
                 };
@@ -838,7 +919,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                     return delegate(&prior, a, mem, out, EBADF);
                 };
                 let mut t = t.lock().unwrap();
-                let Some(d) = t.dirs[i].as_mut() else { return StubOutcome::Return(u64::from(EBADF)) };
+                let Some(d) = t.dirs[i].as_mut() else {
+                    return StubOutcome::Return(u64::from(EBADF));
+                };
                 let (entry, result) = (a.args[1], a.args[2]);
                 let next = d.entries.get(d.pos).cloned();
                 let ok = match next {
@@ -935,13 +1018,25 @@ mod tests {
         install(&mut reg, st);
         let mut mem = GuestMemory::new();
         mem.map_region(0x1000, 0x10000);
-        Env { reg, mem, root, outside }
+        Env {
+            reg,
+            mem,
+            root,
+            outside,
+        }
     }
 
     impl Env {
         fn c(&mut self, sym: &str, a: [u64; 4]) -> StubOutcome {
             self.reg
-                .dispatch(sym, [a[0], a[1], a[2], a[3], 0, 0, 0, 0], 0, 0, 0, &mut self.mem)
+                .dispatch(
+                    sym,
+                    [a[0], a[1], a[2], a[3], 0, 0, 0, 0],
+                    0,
+                    0,
+                    0,
+                    &mut self.mem,
+                )
                 .unwrap()
         }
         fn path(&mut self, slot: u64, p: &str) -> u64 {
@@ -966,7 +1061,9 @@ mod tests {
             self.c("write", [fd, 0x8000, data.len() as u64, 0])
         }
         fn read(&mut self, fd: u64, n: u64) -> Vec<u8> {
-            let StubOutcome::Return(got) = self.c("read", [fd, 0x9000, n, 0]) else { panic!() };
+            let StubOutcome::Return(got) = self.c("read", [fd, 0x9000, n, 0]) else {
+                panic!()
+            };
             self.mem.read_bytes(0x9000, got as usize).unwrap()
         }
     }
@@ -983,14 +1080,20 @@ mod tests {
         assert_eq!(e.c("fcntl", [fd, 51, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.c("lseek", [fd, 6, 0, 0]), StubOutcome::Return(6));
         assert_eq!(e.read(fd, 100), b"world");
-        assert_eq!(e.c("lseek", [fd, (-5i64) as u64, 2, 0]), StubOutcome::Return(6));
+        assert_eq!(
+            e.c("lseek", [fd, (-5i64) as u64, 2, 0]),
+            StubOutcome::Return(6)
+        );
         assert_eq!(e.c("lseek", [fd, (-99i64) as u64, 1, 0]), fail(EINVAL));
         assert_eq!(e.c("fstat", [fd, 0xa000, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.mem.read_u64(0xa000 + 96).unwrap(), 11);
         assert_eq!(e.c("ftruncate", [fd, 5, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.c("fstat", [fd, 0xa000, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.mem.read_u64(0xa000 + 96).unwrap(), 5);
-        assert_eq!(e.c("ftruncate", [fd, sbx::MAX_FILE_BYTES + 1, 0, 0]), fail(EFBIG));
+        assert_eq!(
+            e.c("ftruncate", [fd, sbx::MAX_FILE_BYTES + 1, 0, 0]),
+            fail(EFBIG)
+        );
         assert_eq!(e.c("ftruncate", [fd, (-1i64) as u64, 0, 0]), fail(EINVAL));
         // pwrite/pread do not move the offset.
         e.mem.write_bytes(0x8000, b"XY").unwrap();
@@ -1005,12 +1108,18 @@ mod tests {
         assert_eq!(e.c("lseek", [fd, 0, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.write(fd, b"++"), StubOutcome::Return(2));
         e.c("close", [fd, 0, 0, 0]);
-        assert_eq!(std::fs::read(e.root.join("Documents/a.txt")).unwrap(), b"hXYlo++");
+        assert_eq!(
+            std::fs::read(e.root.join("Documents/a.txt")).unwrap(),
+            b"hXYlo++"
+        );
         // O_TRUNC and O_EXCL.
         let fd = e.fd("/home/Documents/a.txt", 2 | O_TRUNC);
         assert_eq!(std::fs::read(e.root.join("Documents/a.txt")).unwrap(), b"");
         e.c("close", [fd, 0, 0, 0]);
-        assert_eq!(e.open("/home/Documents/a.txt", 2 | O_CREAT | O_EXCL), fail(EEXIST));
+        assert_eq!(
+            e.open("/home/Documents/a.txt", 2 | O_CREAT | O_EXCL),
+            fail(EEXIST)
+        );
         assert_eq!(e.open("/home/Documents/zz", 2), fail(ENOENT));
         assert_eq!(e.open("/home/Documents/a.txt", 3), fail(EINVAL));
         assert_eq!(e.open("/home/Documents/a.txt", 0x4000_0000), fail(EINVAL));
@@ -1046,14 +1155,20 @@ mod tests {
         let to = e.path(2, "/home/Documents/sub/two");
         assert_eq!(e.c("rename", [from, to, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.c("stat", [from, 0xa000, 0, 0]), fail(ENOENT));
-        assert_eq!(e.c("lstat$INODE64", [to, 0xa000, 0, 0]), StubOutcome::Return(0));
+        assert_eq!(
+            e.c("lstat$INODE64", [to, 0xa000, 0, 0]),
+            StubOutcome::Return(0)
+        );
         assert_eq!(e.mem.read_u64(0xa000 + 96).unwrap(), 5);
         let mode = u16::from_le_bytes(e.mem.read_bytes(0xa004, 2).unwrap().try_into().unwrap());
         assert_eq!(mode & 0o170000, 0o100000);
         assert_eq!(e.c("access", [to, 6, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.c("access", [to, 1, 0, 0]), fail(EACCES));
         assert_eq!(e.c("truncate", [to, 2, 0, 0]), StubOutcome::Return(0));
-        assert_eq!(std::fs::read(e.root.join("Documents/sub/two")).unwrap(), b"12");
+        assert_eq!(
+            std::fs::read(e.root.join("Documents/sub/two")).unwrap(),
+            b"12"
+        );
         // opendir / readdir
         let dh = match e.c("opendir", [d, 0, 0, 0]) {
             StubOutcome::Return(h) => h,
@@ -1064,14 +1179,22 @@ mod tests {
             match e.c("readdir", [dh, 0, 0, 0]) {
                 StubOutcome::Return(0) => break,
                 StubOutcome::Return(p) => {
-                    let n = u16::from_le_bytes(e.mem.read_bytes(p + 18, 2).unwrap().try_into().unwrap()) as usize;
+                    let n = u16::from_le_bytes(
+                        e.mem.read_bytes(p + 18, 2).unwrap().try_into().unwrap(),
+                    ) as usize;
                     let ty = e.mem.read_bytes(p + 20, 1).unwrap()[0];
-                    names.push((String::from_utf8(e.mem.read_bytes(p + 21, n).unwrap()).unwrap(), ty));
+                    names.push((
+                        String::from_utf8(e.mem.read_bytes(p + 21, n).unwrap()).unwrap(),
+                        ty,
+                    ));
                 }
                 o => panic!("{o:?}"),
             }
         }
-        assert_eq!(names, vec![(".".into(), 4), ("..".into(), 4), ("two".into(), 8)]);
+        assert_eq!(
+            names,
+            vec![(".".into(), 4), ("..".into(), 4), ("two".into(), 8)]
+        );
         assert_eq!(e.c("rewinddir", [dh, 0, 0, 0]), StubOutcome::Return(0));
         assert!(matches!(e.c("readdir", [dh, 0, 0, 0]), StubOutcome::Return(p) if p != 0));
         assert_eq!(e.c("closedir", [dh, 0, 0, 0]), StubOutcome::Return(0));
@@ -1085,7 +1208,13 @@ mod tests {
         let docs = e.path(3, "/home/Documents");
         assert_eq!(e.c("rmdir", [docs, 0, 0, 0]), fail(1));
         let nf = e.path(3, "/home/Documents/none");
-        assert!(matches!(e.c("opendir", [nf, 0, 0, 0]), StubOutcome::ReturnWithErrno { value: 0, errno: ENOENT }));
+        assert!(matches!(
+            e.c("opendir", [nf, 0, 0, 0]),
+            StubOutcome::ReturnWithErrno {
+                value: 0,
+                errno: ENOENT
+            }
+        ));
         // rename across the sandbox boundary is refused.
         let outside = e.path(4, "/tmp/elsewhere");
         let src = e.path(5, "/home/tmp/x");
@@ -1111,7 +1240,10 @@ mod tests {
         assert_eq!(e.read(z, 64), vec![0u8; 64]);
         assert_eq!(e.write(z, b"x"), StubOutcome::Return(1));
         e.mem.map_region(0x40_0000, 0x20_0000);
-        assert_eq!(e.c("read", [z, 0x40_0000, 1 << 30, 0]), StubOutcome::Return(MAX_ZERO));
+        assert_eq!(
+            e.c("read", [z, 0x40_0000, 1 << 30, 0]),
+            StubOutcome::Return(MAX_ZERO)
+        );
         assert_eq!(e.c("lseek", [z, 100, 0, 0]), StubOutcome::Return(0));
         assert_eq!(e.c("fstat", [n, 0xa000, 0, 0]), StubOutcome::Return(0));
         let mode = u16::from_le_bytes(e.mem.read_bytes(0xa004, 2).unwrap().try_into().unwrap());
@@ -1133,7 +1265,8 @@ mod tests {
         let fd = e.fd("/home/tmp/init", RW_C); // materialise the skeleton first
         e.c("close", [fd, 0, 0, 0]);
         std::os::unix::fs::symlink(&e.outside, e.root.join("Documents/dirlink")).unwrap();
-        std::os::unix::fs::symlink(e.outside.join("secret"), e.root.join("Documents/filelink")).unwrap();
+        std::os::unix::fs::symlink(e.outside.join("secret"), e.root.join("Documents/filelink"))
+            .unwrap();
         std::fs::write(e.root.join("hostfile"), b"app-private").unwrap();
         for p in [
             "/home/Documents/../hostfile",
@@ -1146,31 +1279,79 @@ mod tests {
         ] {
             for flags in [0u32, 2, RW_C | O_TRUNC] {
                 match e.open(p, flags) {
-                    StubOutcome::ReturnWithErrno { value: u64::MAX, errno } => {
+                    StubOutcome::ReturnWithErrno {
+                        value: u64::MAX,
+                        errno,
+                    } => {
                         assert!(matches!(errno, 2 | 13 | 62), "{p}: errno {errno}");
                     }
                     o => panic!("{p} flags {flags:#x} escaped: {o:?}"),
                 }
             }
             let a = e.path(1, p);
-            assert!(matches!(e.c("stat", [a, 0xa000, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
+            assert!(
+                matches!(
+                    e.c("stat", [a, 0xa000, 0, 0]),
+                    StubOutcome::ReturnWithErrno { .. }
+                ),
+                "{p}"
+            );
             if !p.ends_with("filelink") {
-                assert!(matches!(e.c("unlink", [a, 0, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
+                assert!(
+                    matches!(
+                        e.c("unlink", [a, 0, 0, 0]),
+                        StubOutcome::ReturnWithErrno { .. }
+                    ),
+                    "{p}"
+                );
             }
-            assert!(matches!(e.c("truncate", [a, 0, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
-            assert!(matches!(e.c("mkdir", [a, 0, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
+            assert!(
+                matches!(
+                    e.c("truncate", [a, 0, 0, 0]),
+                    StubOutcome::ReturnWithErrno { .. }
+                ),
+                "{p}"
+            );
+            assert!(
+                matches!(
+                    e.c("mkdir", [a, 0, 0, 0]),
+                    StubOutcome::ReturnWithErrno { .. }
+                ),
+                "{p}"
+            );
             let b = e.path(2, "/home/tmp/dst");
-            assert!(matches!(e.c("rename", [a, b, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
-            assert!(matches!(e.c("rename", [b, a, 0, 0]), StubOutcome::ReturnWithErrno { .. }), "{p}");
+            assert!(
+                matches!(
+                    e.c("rename", [a, b, 0, 0]),
+                    StubOutcome::ReturnWithErrno { .. }
+                ),
+                "{p}"
+            );
+            assert!(
+                matches!(
+                    e.c("rename", [b, a, 0, 0]),
+                    StubOutcome::ReturnWithErrno { .. }
+                ),
+                "{p}"
+            );
         }
         // Unlinking a planted link removes only the link, never its target.
         let fl = e.path(1, "/home/Documents/filelink");
         assert_eq!(e.c("unlink", [fl, 0, 0, 0]), StubOutcome::Return(0));
-        assert_eq!(std::fs::read(e.outside.join("secret")).unwrap(), b"top-secret");
-        assert_eq!(std::fs::read(e.root.join("hostfile")).unwrap(), b"app-private");
+        assert_eq!(
+            std::fs::read(e.outside.join("secret")).unwrap(),
+            b"top-secret"
+        );
+        assert_eq!(
+            std::fs::read(e.root.join("hostfile")).unwrap(),
+            b"app-private"
+        );
         assert!(!e.root.join("tmp/dst").exists());
         let dl = e.path(1, "/home/Documents/dirlink");
-        assert!(matches!(e.c("opendir", [dl, 0, 0, 0]), StubOutcome::ReturnWithErrno { value: 0, .. }));
+        assert!(matches!(
+            e.c("opendir", [dl, 0, 0, 0]),
+            StubOutcome::ReturnWithErrno { value: 0, .. }
+        ));
         // The guest can read a legit fd, nothing leaks via /home listing.
         let h = e.path(1, "/home");
         let r = e.c("opendir", [h, 0, 0, 0]);
@@ -1190,7 +1371,9 @@ mod tests {
     fn coexists_with_bundle_files_and_descriptor_ranges() {
         let mut e = env("co");
         let b = e.path(1, "/app/b.bin");
-        let StubOutcome::Return(bfd) = e.c("open", [b, 0, 0, 0]) else { panic!() };
+        let StubOutcome::Return(bfd) = e.c("open", [b, 0, 0, 0]) else {
+            panic!()
+        };
         let fd = e.fd("/home/tmp/f", RW_C);
         assert_ne!(bfd, fd);
         assert_eq!(e.read(bfd, 3), b"bun");
@@ -1217,7 +1400,10 @@ mod tests {
     fn size_cap_and_no_container() {
         let mut e = env("cap");
         let fd = e.fd("/home/tmp/big", RW_C);
-        assert_eq!(e.c("lseek", [fd, sbx::MAX_FILE_BYTES - 1, 0, 0]), StubOutcome::Return(sbx::MAX_FILE_BYTES - 1));
+        assert_eq!(
+            e.c("lseek", [fd, sbx::MAX_FILE_BYTES - 1, 0, 0]),
+            StubOutcome::Return(sbx::MAX_FILE_BYTES - 1)
+        );
         assert_eq!(e.write(fd, b"xx"), fail(EFBIG));
         // No container: /home is ENOENT, never a host path.
         let mut reg = StubRegistry::new();
@@ -1226,7 +1412,15 @@ mod tests {
         m.map_region(0x1000, 0x1000);
         m.write_bytes(0x1000, b"/home/Documents/x\0").unwrap();
         assert_eq!(
-            reg.dispatch("open", [0x1000, u64::from(RW_C), 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut m).unwrap(),
+            reg.dispatch(
+                "open",
+                [0x1000, u64::from(RW_C), 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut m
+            )
+            .unwrap(),
             fail(ENOENT)
         );
     }

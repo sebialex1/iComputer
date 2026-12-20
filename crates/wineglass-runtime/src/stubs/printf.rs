@@ -47,7 +47,11 @@ fn exp_form(d: f64, p: usize, upper: bool) -> String {
     let (m, e) = raw.split_once('e').unwrap_or((&raw, "0"));
     let e: i32 = e.parse().unwrap_or(0);
     let s = format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
-    if upper { s.to_uppercase() } else { s }
+    if upper {
+        s.to_uppercase()
+    } else {
+        s
+    }
 }
 
 fn strip_zeros(s: &str) -> String {
@@ -68,7 +72,11 @@ fn hex_float(d: f64, prec: Option<usize>, alt: bool, upper: bool) -> String {
     let exp_bits = ((bits >> 52) & 0x7ff) as i64;
     let mut frac = bits & ((1u64 << 52) - 1);
     let (mut lead, mut exp) = if exp_bits == 0 {
-        if frac == 0 { (0u64, 0i64) } else { (0, -1022) }
+        if frac == 0 {
+            (0u64, 0i64)
+        } else {
+            (0, -1022)
+        }
     } else {
         (1, exp_bits - 1023)
     };
@@ -93,15 +101,27 @@ fn hex_float(d: f64, prec: Option<usize>, alt: bool, upper: bool) -> String {
             digits = p;
         }
     }
-    let mut f = if digits == 0 { String::new() } else { format!("{:0w$x}", frac, w = digits) };
+    let mut f = if digits == 0 {
+        String::new()
+    } else {
+        format!("{:0w$x}", frac, w = digits)
+    };
     match prec {
         None => f = f.trim_end_matches('0').to_string(),
         Some(p) if p > 13 => f.push_str(&"0".repeat(p - 13)),
         _ => {}
     }
     let dot = if f.is_empty() && !alt { "" } else { "." };
-    let s = format!("0x{lead}{dot}{f}p{}{}", if exp < 0 { '-' } else { '+' }, exp.abs());
-    if upper { s.to_uppercase() } else { s }
+    let s = format!(
+        "0x{lead}{dot}{f}p{}{}",
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    );
+    if upper {
+        s.to_uppercase()
+    } else {
+        s
+    }
 }
 
 fn format_float(out: &mut Vec<u8>, s: Spec, conv: u8, d: f64) {
@@ -138,7 +158,11 @@ fn format_float(out: &mut Vec<u8>, s: Spec, conv: u8, d: f64) {
         b'e' => {
             let mut t = exp_form(d, p, upper);
             if p == 0 && s.alt {
-                t = t.replacen(if upper { "E" } else { "e" }, if upper { ".E" } else { ".e" }, 1);
+                t = t.replacen(
+                    if upper { "E" } else { "e" },
+                    if upper { ".E" } else { ".e" },
+                    1,
+                );
             }
             (b"", t)
         }
@@ -301,7 +325,11 @@ pub fn format_c(
         loop {
             match fmt.get(i) {
                 Some(b'h') => {
-                    len = if matches!(len, Len::H) { Len::Hh } else { Len::H };
+                    len = if matches!(len, Len::H) {
+                        Len::Hh
+                    } else {
+                        Len::H
+                    };
                 }
                 Some(b'l' | b'z' | b'j' | b't' | b'q' | b'L') => len = Len::L,
                 _ => break,
@@ -374,7 +402,12 @@ fn guest_reader(mem: &GuestMemory) -> impl Fn(u64, Option<usize>, bool) -> Optio
                     break;
                 }
                 let mut b = [0u8; 4];
-                v.extend_from_slice(char::from_u32(w).unwrap_or('?').encode_utf8(&mut b).as_bytes());
+                v.extend_from_slice(
+                    char::from_u32(w)
+                        .unwrap_or('?')
+                        .encode_utf8(&mut b)
+                        .as_bytes(),
+                );
             }
         } else {
             for k in 0..limit as u64 {
@@ -399,7 +432,11 @@ fn fmt_stack(a: &StubArgs, mem: &GuestMemory, fmt_idx: usize) -> Vec<u8> {
     let mut slot = 0u64;
     let sp = a.sp;
     format_c(&fmt, &guest_reader(mem), &mut || {
-        let v = if sp == 0 { 0 } else { mem.read_u64(sp.wrapping_add(slot * 8)).unwrap_or(0) };
+        let v = if sp == 0 {
+            0
+        } else {
+            mem.read_u64(sp.wrapping_add(slot * 8)).unwrap_or(0)
+        };
         slot += 1;
         v
     })
@@ -431,93 +468,142 @@ fn ret(text: &[u8]) -> StubOutcome {
 fn emit_stream(fp: u64, text: &[u8]) {
     if fp <= 2 {
         let n = text.len().min(4096);
-        eprintln!("[guest-stdio] {}", String::from_utf8_lossy(&text[..n]).trim_end());
+        eprintln!(
+            "[guest-stdio] {}",
+            String::from_utf8_lossy(&text[..n]).trim_end()
+        );
     }
 }
 
 pub(crate) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     // Same opt-in success trace as the legacy handlers, so diagnostics and the
     // hot_libc_success_trace_is_opt_in contract are unchanged.
-    let verbose = std::env::var_os("WINEGLASS_VERBOSE_RUNTIME_TRACE")
-        .is_some_and(|value| value == "1");
-    reg.register("printf", stub_handler(|a, mem, out| {
-        let t = fmt_stack(a, mem, 0);
-        out.extend_from_slice(&t);
-        ret(&t)
-    }));
-    reg.register("vprintf", stub_handler(|a, mem, out| {
-        let t = fmt_va(a, mem, 0, 1);
-        out.extend_from_slice(&t);
-        ret(&t)
-    }));
-    reg.register("fprintf", stub_handler(|a, mem, _| {
-        let t = fmt_stack(a, mem, 1);
-        emit_stream(a.args[0], &t);
-        ret(&t)
-    }));
-    reg.register("vfprintf", stub_handler(|a, mem, _| {
-        let t = fmt_va(a, mem, 1, 2);
-        emit_stream(a.args[0], &t);
-        ret(&t)
-    }));
-    reg.register("dprintf", stub_handler(|a, mem, out| {
-        let t = fmt_stack(a, mem, 1);
-        if a.args[0] == 1 {
+    let verbose =
+        std::env::var_os("WINEGLASS_VERBOSE_RUNTIME_TRACE").is_some_and(|value| value == "1");
+    reg.register(
+        "printf",
+        stub_handler(|a, mem, out| {
+            let t = fmt_stack(a, mem, 0);
             out.extend_from_slice(&t);
-        } else {
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "vprintf",
+        stub_handler(|a, mem, out| {
+            let t = fmt_va(a, mem, 0, 1);
+            out.extend_from_slice(&t);
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "fprintf",
+        stub_handler(|a, mem, _| {
+            let t = fmt_stack(a, mem, 1);
             emit_stream(a.args[0], &t);
-        }
-        ret(&t)
-    }));
-    reg.register("snprintf", stub_handler(move |a, mem, _| {
-        let t = fmt_stack(a, mem, 2);
-        store_bounded(mem, a.args[0], a.args[1] as usize, &t);
-        if verbose {
-            let shown = String::from_utf8_lossy(&t);
-            eprintln!("[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}", a.call_site);
-        }
-        ret(&t)
-    }));
-    reg.register("vsnprintf", stub_handler(move |a, mem, _| {
-        let t = fmt_va(a, mem, 2, 3);
-        store_bounded(mem, a.args[0], a.args[1] as usize, &t);
-        if verbose {
-            let shown = String::from_utf8_lossy(&t);
-            eprintln!("[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}", a.call_site);
-        }
-        ret(&t)
-    }));
-    reg.register("sprintf", stub_handler(move |a, mem, _| {
-        let t = fmt_stack(a, mem, 1);
-        store_bounded(mem, a.args[0], t.len() + 1, &t);
-        if verbose {
-            let shown = String::from_utf8_lossy(&t);
-            eprintln!("[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}", a.call_site);
-        }
-        ret(&t)
-    }));
-    reg.register("vsprintf", stub_handler(|a, mem, _| {
-        let t = fmt_va(a, mem, 1, 2);
-        store_bounded(mem, a.args[0], t.len() + 1, &t);
-        ret(&t)
-    }));
-    for (name, va) in [("asprintf", false), ("vasprintf", true)] {
-        let heap = heap.clone();
-        reg.register(name, stub_handler(move |a, mem, _| {
-            let t = if va { fmt_va(a, mem, 1, 2) } else { fmt_stack(a, mem, 1) };
-            let fail = |errno| StubOutcome::ReturnWithErrno { value: u64::MAX, errno };
-            let p = heap.lock().unwrap().alloc(t.len() as u64 + 1);
-            if p == 0 {
-                return fail(12);
-            }
-            let mut z = t.clone();
-            z.push(0);
-            if mem.write_bytes(p, &z).is_err() || mem.write_u64(a.args[0], p).is_err() {
-                heap.lock().unwrap().free(p);
-                return fail(14);
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "vfprintf",
+        stub_handler(|a, mem, _| {
+            let t = fmt_va(a, mem, 1, 2);
+            emit_stream(a.args[0], &t);
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "dprintf",
+        stub_handler(|a, mem, out| {
+            let t = fmt_stack(a, mem, 1);
+            if a.args[0] == 1 {
+                out.extend_from_slice(&t);
+            } else {
+                emit_stream(a.args[0], &t);
             }
             ret(&t)
-        }));
+        }),
+    );
+    reg.register(
+        "snprintf",
+        stub_handler(move |a, mem, _| {
+            let t = fmt_stack(a, mem, 2);
+            store_bounded(mem, a.args[0], a.args[1] as usize, &t);
+            if verbose {
+                let shown = String::from_utf8_lossy(&t);
+                eprintln!(
+                    "[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}",
+                    a.call_site
+                );
+            }
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "vsnprintf",
+        stub_handler(move |a, mem, _| {
+            let t = fmt_va(a, mem, 2, 3);
+            store_bounded(mem, a.args[0], a.args[1] as usize, &t);
+            if verbose {
+                let shown = String::from_utf8_lossy(&t);
+                eprintln!(
+                    "[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}",
+                    a.call_site
+                );
+            }
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "sprintf",
+        stub_handler(move |a, mem, _| {
+            let t = fmt_stack(a, mem, 1);
+            store_bounded(mem, a.args[0], t.len() + 1, &t);
+            if verbose {
+                let shown = String::from_utf8_lossy(&t);
+                eprintln!(
+                    "[wineglass:stub] snprintf -> {shown:?} call_site=0x{:x}",
+                    a.call_site
+                );
+            }
+            ret(&t)
+        }),
+    );
+    reg.register(
+        "vsprintf",
+        stub_handler(|a, mem, _| {
+            let t = fmt_va(a, mem, 1, 2);
+            store_bounded(mem, a.args[0], t.len() + 1, &t);
+            ret(&t)
+        }),
+    );
+    for (name, va) in [("asprintf", false), ("vasprintf", true)] {
+        let heap = heap.clone();
+        reg.register(
+            name,
+            stub_handler(move |a, mem, _| {
+                let t = if va {
+                    fmt_va(a, mem, 1, 2)
+                } else {
+                    fmt_stack(a, mem, 1)
+                };
+                let fail = |errno| StubOutcome::ReturnWithErrno {
+                    value: u64::MAX,
+                    errno,
+                };
+                let p = heap.lock().unwrap().alloc(t.len() as u64 + 1);
+                if p == 0 {
+                    return fail(12);
+                }
+                let mut z = t.clone();
+                z.push(0);
+                if mem.write_bytes(p, &z).is_err() || mem.write_u64(a.args[0], p).is_err() {
+                    heap.lock().unwrap().free(p);
+                    return fail(14);
+                }
+                ret(&t)
+            }),
+        );
     }
 }
 
@@ -528,7 +614,10 @@ mod tests {
     fn f(fmt: &str, args: &[u64]) -> String {
         let mut it = args.iter().copied();
         let rd = |_p: u64, _m: Option<usize>, _w: bool| Some(b"hello".to_vec());
-        String::from_utf8(format_c(fmt.as_bytes(), &rd, &mut || it.next().unwrap_or(0))).unwrap()
+        String::from_utf8(format_c(fmt.as_bytes(), &rd, &mut || {
+            it.next().unwrap_or(0)
+        }))
+        .unwrap()
     }
     fn d(x: f64) -> u64 {
         x.to_bits()
@@ -536,13 +625,34 @@ mod tests {
 
     #[test]
     fn integers() {
-        assert_eq!(f("%d|%5d|%-5d|%05d|%+d|% d", &[(-42i32) as u32 as u64, 42, 42, 42, 42, 42]), "-42|   42|42   |00042|+42| 42");
+        assert_eq!(
+            f(
+                "%d|%5d|%-5d|%05d|%+d|% d",
+                &[(-42i32) as u32 as u64, 42, 42, 42, 42, 42]
+            ),
+            "-42|   42|42   |00042|+42| 42"
+        );
         assert_eq!(f("%ld", &[i64::MIN as u64]), "-9223372036854775808");
-        assert_eq!(f("%lld %llu", &[u64::MAX, u64::MAX]), "-1 18446744073709551615");
-        assert_eq!(f("%zu %zx %jd %td", &[1 << 40, 255, 7, 8]), "1099511627776 ff 7 8");
-        assert_eq!(f("%hhd %hd %hu", &[0x1ff, 0x18000, 0x1ffff]), "-1 -32768 65535");
-        assert_eq!(f("%x %X %#x %#X %#o %o", &[255, 255, 255, 255, 8, 8]), "ff FF 0xff 0XFF 010 10");
-        assert_eq!(f("%#x|%.0d|%.3d|%8.3d|%-8.3d|", &[0, 0, 5, 5, 5]), "0||005|     005|005     |");
+        assert_eq!(
+            f("%lld %llu", &[u64::MAX, u64::MAX]),
+            "-1 18446744073709551615"
+        );
+        assert_eq!(
+            f("%zu %zx %jd %td", &[1 << 40, 255, 7, 8]),
+            "1099511627776 ff 7 8"
+        );
+        assert_eq!(
+            f("%hhd %hd %hu", &[0x1ff, 0x18000, 0x1ffff]),
+            "-1 -32768 65535"
+        );
+        assert_eq!(
+            f("%x %X %#x %#X %#o %o", &[255, 255, 255, 255, 8, 8]),
+            "ff FF 0xff 0XFF 010 10"
+        );
+        assert_eq!(
+            f("%#x|%.0d|%.3d|%8.3d|%-8.3d|", &[0, 0, 5, 5, 5]),
+            "0||005|     005|005     |"
+        );
         assert_eq!(f("%08.3d", &[5]), "     005");
         assert_eq!(f("%*d|%-*d|%.*d", &[4, 7, 4, 7, 3, 7]), "   7|7   |007");
         assert_eq!(f("%*d", &[(-4i32) as u32 as u64, 7]), "7   ");
@@ -555,43 +665,86 @@ mod tests {
         assert_eq!(f("%p", &[0x1234abcd]), "0x1234abcd");
         assert_eq!(f("%p", &[0]), "0x0");
         assert_eq!(f("%c%c|%3c|%-3c|", &[65, 66, 67, 68]), "AB|  C|D  |");
-        assert_eq!(f("%s|%8s|%-8s|%.2s", &[1, 1, 1, 1]), "hello|   hello|hello   |he");
+        assert_eq!(
+            f("%s|%8s|%-8s|%.2s", &[1, 1, 1, 1]),
+            "hello|   hello|hello   |he"
+        );
         assert_eq!(f("%s|%.3s", &[0, 0]), "(null)|(nu");
     }
 
     #[test]
     fn floats_fixed_exp() {
         assert_eq!(f("%f", &[d(3.14159265)]), "3.141593");
-        assert_eq!(f("%.2f|%.0f|%#.0f", &[d(2.675), d(2.5), d(2.5)]), "2.67|2|2.");
-        assert_eq!(f("%8.3f|%-8.3f|%08.3f|%+.1f", &[d(-1.5), d(1.5), d(-1.5), d(1.0)]), "  -1.500|1.500   |-001.500|+1.0");
+        assert_eq!(
+            f("%.2f|%.0f|%#.0f", &[d(2.675), d(2.5), d(2.5)]),
+            "2.67|2|2."
+        );
+        assert_eq!(
+            f(
+                "%8.3f|%-8.3f|%08.3f|%+.1f",
+                &[d(-1.5), d(1.5), d(-1.5), d(1.0)]
+            ),
+            "  -1.500|1.500   |-001.500|+1.0"
+        );
         assert_eq!(f("%e", &[d(12345.678)]), "1.234568e+04");
         assert_eq!(f("%E", &[d(0.000123)]), "1.230000E-04");
         assert_eq!(f("%.0e|%.3e", &[d(5.0), d(0.0)]), "5e+00|0.000e+00");
         assert_eq!(f("%e", &[d(1e100)]), "1.000000e+100");
-        assert_eq!(f("%f|%F|%e|%E", &[d(f64::INFINITY), d(f64::NEG_INFINITY), d(f64::NAN), d(f64::NAN)]), "inf|-INF|nan|NAN");
+        assert_eq!(
+            f(
+                "%f|%F|%e|%E",
+                &[
+                    d(f64::INFINITY),
+                    d(f64::NEG_INFINITY),
+                    d(f64::NAN),
+                    d(f64::NAN)
+                ]
+            ),
+            "inf|-INF|nan|NAN"
+        );
         assert_eq!(f("%06f", &[d(f64::INFINITY)]), "   inf");
         assert_eq!(f("%f", &[d(-0.0)]), "-0.000000");
     }
 
     #[test]
     fn floats_g() {
-        assert_eq!(f("%g|%g|%g", &[d(100000.0), d(1000000.0), d(0.0001)]), "100000|1e+06|0.0001");
+        assert_eq!(
+            f("%g|%g|%g", &[d(100000.0), d(1000000.0), d(0.0001)]),
+            "100000|1e+06|0.0001"
+        );
         assert_eq!(f("%g|%g", &[d(0.00001), d(0.5)]), "1e-05|0.5");
         assert_eq!(f("%g|%G", &[d(1234567.0), d(1e-10)]), "1.23457e+06|1E-10");
-        assert_eq!(f("%.3g|%.10g|%#g|%g", &[d(3.14159), d(3.14159), d(1.0), d(0.0)]), "3.14|3.14159|1.00000|0");
-        assert_eq!(f("%.0g|%10g|%-10g|", &[d(2.5), d(1.5), d(1.5)]), "2|       1.5|1.5       |");
+        assert_eq!(
+            f(
+                "%.3g|%.10g|%#g|%g",
+                &[d(3.14159), d(3.14159), d(1.0), d(0.0)]
+            ),
+            "3.14|3.14159|1.00000|0"
+        );
+        assert_eq!(
+            f("%.0g|%10g|%-10g|", &[d(2.5), d(1.5), d(1.5)]),
+            "2|       1.5|1.5       |"
+        );
     }
 
     #[test]
     fn floats_hex() {
-        assert_eq!(f("%a|%a|%a", &[d(1.0), d(0.5), d(-3.5)]), "0x1p+0|0x1p-1|-0x1.cp+1");
+        assert_eq!(
+            f("%a|%a|%a", &[d(1.0), d(0.5), d(-3.5)]),
+            "0x1p+0|0x1p-1|-0x1.cp+1"
+        );
         assert_eq!(f("%A", &[d(255.0)]), "0X1.FEP+7");
-        assert_eq!(f("%.2a|%.0a|%a", &[d(1.999), d(1.5), d(0.0)]), "0x1.00p+1|0x1p+1|0x0p+0");
+        assert_eq!(
+            f("%.2a|%.0a|%a", &[d(1.999), d(1.5), d(0.0)]),
+            "0x1.00p+1|0x1p+1|0x0p+0"
+        );
     }
 
     #[test]
     fn non_ascii_wide() {
-        let rd = |_p: u64, _m: Option<usize>, w: bool| Some(if w { b"w".to_vec() } else { b"n".to_vec() });
+        let rd = |_p: u64, _m: Option<usize>, w: bool| {
+            Some(if w { b"w".to_vec() } else { b"n".to_vec() })
+        };
         let mut it = [1u64, 2].into_iter();
         let o = format_c(b"%ls%s", &rd, &mut || it.next().unwrap());
         assert_eq!(o, b"wn");

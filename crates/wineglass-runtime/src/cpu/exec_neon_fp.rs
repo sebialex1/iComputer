@@ -10,7 +10,13 @@ use super::CpuState;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 pub(super) trait Fl:
-    Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self>
+    Copy
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
 {
     const QBIT: u64;
     const DNAN: u64;
@@ -51,7 +57,14 @@ macro_rules! impl_fl {
     };
 }
 impl_fl!(f32, u32, 1 << 22, 0x7fc0_0000, 0x7f80_0000, 1 << 31);
-impl_fl!(f64, u64, 1 << 51, 0x7ff8_0000_0000_0000, 0x7ff0_0000_0000_0000, 1 << 63);
+impl_fl!(
+    f64,
+    u64,
+    1 << 51,
+    0x7ff8_0000_0000_0000,
+    0x7ff0_0000_0000_0000,
+    1 << 63
+);
 
 fn is_nan_b<F: Fl>(b: u64) -> bool {
     F::from_b(b).is_nan_()
@@ -96,12 +109,24 @@ fn fmax_min<F: Fl>(a: u64, b: u64, max: bool, num: bool) -> u64 {
         return n;
     }
     if x > y {
-        if max { a } else { b }
+        if max {
+            a
+        } else {
+            b
+        }
     } else if x < y {
-        if max { b } else { a }
+        if max {
+            b
+        } else {
+            a
+        }
     } else if is_zero::<F>(a) && is_zero::<F>(b) {
         // +0 vs -0: max prefers +0, min prefers -0.
-        if max { a & b } else { a | b }
+        if max {
+            a & b
+        } else {
+            a | b
+        }
     } else {
         a
     }
@@ -122,7 +147,11 @@ fn fcmp<F: Fl>(a: u64, b: u64, kind: u32, abs: bool) -> u64 {
         1 => x >= y,
         _ => x > y,
     };
-    if t { u64::MAX } else { 0 }
+    if t {
+        u64::MAX
+    } else {
+        0
+    }
 }
 
 /// Binary/ternary FP op selected by the three-same opcode.
@@ -297,9 +326,23 @@ pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
 /// Convert an IEEE value (given as sign, unbiased pieces) to binary16, RNE.
 fn to_f16(bits: u64, double: bool) -> u16 {
     let (sign, exp, frac, ebits, fbits, bias) = if double {
-        ((bits >> 63) as u16, ((bits >> 52) & 0x7ff) as i32, bits & ((1 << 52) - 1), 11, 52, 1023)
+        (
+            (bits >> 63) as u16,
+            ((bits >> 52) & 0x7ff) as i32,
+            bits & ((1 << 52) - 1),
+            11,
+            52,
+            1023,
+        )
     } else {
-        ((bits >> 31) as u16, ((bits >> 23) & 0xff) as i32, bits & ((1 << 23) - 1), 8, 23, 127)
+        (
+            (bits >> 31) as u16,
+            ((bits >> 23) & 0xff) as i32,
+            bits & ((1 << 23) - 1),
+            8,
+            23,
+            127,
+        )
     };
     let sign = sign << 15;
     if exp == (1 << ebits) - 1 {
@@ -340,7 +383,11 @@ fn to_f16(bits: u64, double: bool) -> u16 {
         q += 1;
     }
     // q holds (implicit bit included for normals)
-    let mut out: u32 = if e16 == 0 { q as u32 } else { ((e16 as u32 - 1) << 10) + q as u32 };
+    let mut out: u32 = if e16 == 0 {
+        q as u32
+    } else {
+        ((e16 as u32 - 1) << 10) + q as u32
+    };
     if out >= 0x7c00 {
         out = 0x7c00;
     }
@@ -401,12 +448,24 @@ impl CpuState {
         }
         // scalar encodings exist only for a subset
         if scalar {
-            let ok = matches!((u, op), (false, 0x1b) | (false, 0x1c) | (false, 0x1f) | (true, 0x1a) | (true, 0x1c) | (true, 0x1d));
+            let ok = matches!(
+                (u, op),
+                (false, 0x1b)
+                    | (false, 0x1c)
+                    | (false, 0x1f)
+                    | (true, 0x1a)
+                    | (true, 0x1c)
+                    | (true, 0x1d)
+            );
             if !ok || (u && op == 0x1a && !a) {
                 return None;
             }
         }
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         let (n, m, d) = (self.get_q(rn), self.get_q(rm), self.get_q(rd));
         let bits = if double { 64 } else { 32 };
         let lanes = if scalar { 1 } else { (64 << q as usize) / bits };
@@ -416,13 +475,27 @@ impl CpuState {
         let call = |x: u64, y: u64, z: u64, pair_add: bool| -> Option<u64> {
             if pair_add {
                 // FADDP
-                return Some(if double { fin::<f64>(f64::from_b(x) + f64::from_b(y), &[x, y]) } else { fin::<f32>(f32::from_b(x) + f32::from_b(y), &[x, y]) });
+                return Some(if double {
+                    fin::<f64>(f64::from_b(x) + f64::from_b(y), &[x, y])
+                } else {
+                    fin::<f32>(f32::from_b(x) + f32::from_b(y), &[x, y])
+                });
             }
-            if double { fp3::<f64>(op, u, a, x, y, z) } else { fp3::<f32>(op, u, a, x, y, z) }
+            if double {
+                fp3::<f64>(op, u, a, x, y, z)
+            } else {
+                fp3::<f32>(op, u, a, x, y, z)
+            }
         };
         for i in 0..lanes {
             let r = if pairwise {
-                let cat = |k: usize| if k < lanes { mk(n, k) } else { mk(m, k - lanes) };
+                let cat = |k: usize| {
+                    if k < lanes {
+                        mk(n, k)
+                    } else {
+                        mk(m, k - lanes)
+                    }
+                };
                 let (x, y) = (cat(2 * i), cat(2 * i + 1));
                 call(x, y, 0, op == 0x1a)?
             } else {
@@ -496,7 +569,11 @@ impl CpuState {
         };
         for i in 0..lanes {
             let x = ((n >> (i * bits)) & ((1u128 << bits) - 1)) as u64;
-            let xf = if double { f64::from_bits(x) } else { f64::from(f32::from_bits(x as u32)) };
+            let xf = if double {
+                f64::from_bits(x)
+            } else {
+                f64::from(f32::from_bits(x as u32))
+            };
             let r: u64 = if let Some((mode, signed)) = rmode(op, u, a) {
                 f2i(xf, mode, bits, signed)
             } else {
@@ -504,29 +581,61 @@ impl CpuState {
                     (_, 0x1d, false) => {
                         // SCVTF / UCVTF
                         if double {
-                            if u { (x as f64).to_bits() } else { (x as i64 as f64).to_bits() }
+                            if u {
+                                (x as f64).to_bits()
+                            } else {
+                                (x as i64 as f64).to_bits()
+                            }
                         } else if u {
                             (x as u32 as f32).to_bits() as u64
                         } else {
                             (x as u32 as i32 as f32).to_bits() as u64
                         }
                     }
-                    (false, 0x1d, true) => if double { frecpe::<f64>(x, 11, 52) } else { frecpe::<f32>(x, 8, 23) },
-                    (true, 0x1d, true) => if double { frsqrte::<f64>(x, 11, 52) } else { frsqrte::<f32>(x, 8, 23) },
+                    (false, 0x1d, true) => {
+                        if double {
+                            frecpe::<f64>(x, 11, 52)
+                        } else {
+                            frecpe::<f32>(x, 8, 23)
+                        }
+                    }
+                    (true, 0x1d, true) => {
+                        if double {
+                            frsqrte::<f64>(x, 11, 52)
+                        } else {
+                            frsqrte::<f32>(x, 8, 23)
+                        }
+                    }
                     (false, 0x1c, true) => {
                         // URECPE
-                        if double { return None }
+                        if double {
+                            return None;
+                        }
                         let v = x as u32;
-                        if v >> 31 == 0 { 0xffff_ffff } else { (recip_estimate(v >> 23) as u64 & 0x1ff) << 23 }
+                        if v >> 31 == 0 {
+                            0xffff_ffff
+                        } else {
+                            (recip_estimate(v >> 23) as u64 & 0x1ff) << 23
+                        }
                     }
                     (true, 0x1c, true) => {
-                        if double { return None }
+                        if double {
+                            return None;
+                        }
                         let v = x as u32;
-                        if v >> 30 == 0 { 0xffff_ffff } else { (rsqrt_estimate(v >> 23) as u64 & 0x1ff) << 23 }
+                        if v >> 30 == 0 {
+                            0xffff_ffff
+                        } else {
+                            (rsqrt_estimate(v >> 23) as u64 & 0x1ff) << 23
+                        }
                     }
                     (false, 0x1f, true) if scalar => {
                         // FRECPX
-                        if let Some(p) = if double { propagate::<f64>(&[x]) } else { propagate::<f32>(&[x]) } {
+                        if let Some(p) = if double {
+                            propagate::<f64>(&[x])
+                        } else {
+                            propagate::<f32>(&[x])
+                        } {
                             p
                         } else if double {
                             let e = (x >> 52) & 0x7ff;
@@ -538,7 +647,11 @@ impl CpuState {
                     }
                     (true, 0x1f, true) => {
                         // FSQRT
-                        if double { fin::<f64>(f64::from_bits(x).sqrt(), &[x]) } else { fin::<f32>(f32::from_bits(x as u32).sqrt(), &[x]) }
+                        if double {
+                            fin::<f64>(f64::from_bits(x).sqrt(), &[x])
+                        } else {
+                            fin::<f32>(f32::from_bits(x as u32).sqrt(), &[x])
+                        }
                     }
                     (_, 0x18 | 0x19, _) => {
                         let mode = match (u, op, a) {
@@ -555,33 +668,61 @@ impl CpuState {
                         }
                         if mode == 5 {
                             self.fp_environment.round_to_integral(x, double, !a)
-                        } else if let Some(p) = if double { propagate::<f64>(&[x]) } else { propagate::<f32>(&[x]) } {
+                        } else if let Some(p) = if double {
+                            propagate::<f64>(&[x])
+                        } else {
+                            propagate::<f32>(&[x])
+                        } {
                             p
                         } else {
                             let r = round_f64(xf, mode);
-                            let r = if r == 0.0 && xf.is_sign_negative() { -0.0 } else { r };
-                            if double { r.to_bits() } else { (r as f32).to_bits() as u64 }
+                            let r = if r == 0.0 && xf.is_sign_negative() {
+                                -0.0
+                            } else {
+                                r
+                            };
+                            if double {
+                                r.to_bits()
+                            } else {
+                                (r as f32).to_bits() as u64
+                            }
                         }
                     }
                     // compares against zero, ABS/NEG (vector forms; scalar zero-compare too)
-                    (false, 0x0c, true) | (false, 0x0d, true) | (false, 0x0e, true) | (true, 0x0c, true) | (true, 0x0d, true) => {
+                    (false, 0x0c, true)
+                    | (false, 0x0d, true)
+                    | (false, 0x0e, true)
+                    | (true, 0x0c, true)
+                    | (true, 0x0d, true) => {
                         let z = 0u64;
                         let (kind, swap) = match (u, op) {
-                            (false, 0x0c) => (2, false),       // FCMGT #0
-                            (false, 0x0d) => (0, false),       // FCMEQ #0
-                            (false, 0x0e) => (2, true),        // FCMLT #0 : 0 > x
-                            (true, 0x0c) => (1, false),        // FCMGE #0
-                            _ => (1, true),                    // FCMLE #0 : 0 >= x
+                            (false, 0x0c) => (2, false), // FCMGT #0
+                            (false, 0x0d) => (0, false), // FCMEQ #0
+                            (false, 0x0e) => (2, true),  // FCMLT #0 : 0 > x
+                            (true, 0x0c) => (1, false),  // FCMGE #0
+                            _ => (1, true),              // FCMLE #0 : 0 >= x
                         };
                         let (l, r) = if swap { (z, x) } else { (x, z) };
-                        if double { fcmp::<f64>(l, r, kind, false) } else { fcmp::<f32>(l, r, kind, false) }
+                        if double {
+                            fcmp::<f64>(l, r, kind, false)
+                        } else {
+                            fcmp::<f32>(l, r, kind, false)
+                        }
                     }
                     (false, 0x0f, true) if !scalar => {
-                        let nanp = if double { propagate::<f64>(&[x]) } else { propagate::<f32>(&[x]) };
+                        let nanp = if double {
+                            propagate::<f64>(&[x])
+                        } else {
+                            propagate::<f32>(&[x])
+                        };
                         nanp.unwrap_or(x & !(if double { 1 << 63 } else { 1 << 31 }))
                     }
                     (true, 0x0f, true) if !scalar => {
-                        let nanp = if double { propagate::<f64>(&[x]) } else { propagate::<f32>(&[x]) };
+                        let nanp = if double {
+                            propagate::<f64>(&[x])
+                        } else {
+                            propagate::<f32>(&[x])
+                        };
                         nanp.unwrap_or(x ^ (if double { 1 << 63 } else { 1 << 31 }))
                     }
                     _ => return None,
@@ -594,7 +735,17 @@ impl CpuState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fp_fcvtn(&mut self, _w: u32, scalar: bool, q: bool, double: bool, rd: usize, n: u128, d: u128, odd: bool) -> Option<()> {
+    fn fp_fcvtn(
+        &mut self,
+        _w: u32,
+        scalar: bool,
+        q: bool,
+        double: bool,
+        rd: usize,
+        n: u128,
+        d: u128,
+        odd: bool,
+    ) -> Option<()> {
         // FCVTN: !odd. sz=0: 4S -> 4H, sz=1: 2D -> 2S.  FCVTXN (odd): 2D -> 2S round-to-odd.
         if odd && !double {
             return None;
@@ -609,11 +760,20 @@ impl CpuState {
                 let x = ((n >> (64 * i)) & u128::from(u64::MAX)) as u64;
                 let f = f64::from_bits(x);
                 let r: u32 = if f.is_nan() {
-                    (((x >> 29) as u32) & 0x7fff_ffff | 0x7fc0_0000) | ((x >> 32) as u32 & 0x8000_0000)
+                    (((x >> 29) as u32) & 0x7fff_ffff | 0x7fc0_0000)
+                        | ((x >> 32) as u32 & 0x8000_0000)
                 } else if odd {
                     let rn = f as f32;
-                    let t = if f64::from(rn).abs() > f.abs() { rn.to_bits() - 1 } else { rn.to_bits() };
-                    if f64::from(f32::from_bits(t)) != f { t | 1 } else { t }
+                    let t = if f64::from(rn).abs() > f.abs() {
+                        rn.to_bits() - 1
+                    } else {
+                        rn.to_bits()
+                    };
+                    if f64::from(f32::from_bits(t)) != f {
+                        t | 1
+                    } else {
+                        t
+                    }
                 } else {
                     (f as f32).to_bits()
                 };
@@ -658,8 +818,14 @@ impl CpuState {
         let x = (n & ((1u128 << bits) - 1)) as u64;
         let y = ((n >> bits) & ((1u128 << bits) - 1)) as u64;
         let r = if op == 0x0d {
-            if a { return None }
-            if double { fin::<f64>(f64::from_bits(x) + f64::from_bits(y), &[x, y]) } else { fin::<f32>(f32::from_bits(x as u32) + f32::from_bits(y as u32), &[x, y]) }
+            if a {
+                return None;
+            }
+            if double {
+                fin::<f64>(f64::from_bits(x) + f64::from_bits(y), &[x, y])
+            } else {
+                fin::<f32>(f32::from_bits(x as u32) + f32::from_bits(y as u32), &[x, y])
+            }
         } else if double {
             fmax_min::<f64>(x, y, !a, op == 0x0c)
         } else {
@@ -720,11 +886,19 @@ impl CpuState {
                     let v = if u { x as f64 } else { x as i64 as f64 };
                     (v / scale).to_bits()
                 } else {
-                    let v = if u { x as u32 as f64 } else { x as u32 as i32 as f64 };
+                    let v = if u {
+                        x as u32 as f64
+                    } else {
+                        x as u32 as i32 as f64
+                    };
                     ((v / scale) as f32).to_bits() as u64
                 }
             } else {
-                let f = if double { f64::from_bits(x) } else { f64::from(f32::from_bits(x as u32)) };
+                let f = if double {
+                    f64::from_bits(x)
+                } else {
+                    f64::from(f32::from_bits(x as u32))
+                };
                 f2i(f * scale, 3, bits, !u)
             };
             out |= (r as u128) << (i * bits);
@@ -774,9 +948,27 @@ impl CpuState {
             let c = ((d >> (i * bits)) & ((1u128 << bits) - 1)) as u64;
             let sub = op == 5;
             let r = match op {
-                9 if u => if double { fp3::<f64>(0x1b, false, false, x, e, 0) } else { fp3::<f32>(0x1b, false, false, x, e, 0) },
-                9 => if double { fp3::<f64>(0x1b, true, false, x, e, 0) } else { fp3::<f32>(0x1b, true, false, x, e, 0) },
-                _ => if double { fp3::<f64>(0x19, false, sub, x, e, c) } else { fp3::<f32>(0x19, false, sub, x, e, c) },
+                9 if u => {
+                    if double {
+                        fp3::<f64>(0x1b, false, false, x, e, 0)
+                    } else {
+                        fp3::<f32>(0x1b, false, false, x, e, 0)
+                    }
+                }
+                9 => {
+                    if double {
+                        fp3::<f64>(0x1b, true, false, x, e, 0)
+                    } else {
+                        fp3::<f32>(0x1b, true, false, x, e, 0)
+                    }
+                }
+                _ => {
+                    if double {
+                        fp3::<f64>(0x19, false, sub, x, e, c)
+                    } else {
+                        fp3::<f32>(0x19, false, sub, x, e, c)
+                    }
+                }
             }?;
             out |= (r as u128) << (i * bits);
         }
@@ -807,7 +999,10 @@ impl CpuState {
             } else {
                 let t = x.trunc();
                 let m = t.rem_euclid(4294967296.0);
-                (m as u64 as u32, t == x && t >= -2147483648.0 && t <= 2147483647.0)
+                (
+                    m as u64 as u32,
+                    t == x && t >= -2147483648.0 && t <= 2147483647.0,
+                )
             };
             self.write(w & 31, u64::from(res));
             self.n = false;

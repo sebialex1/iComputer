@@ -2,9 +2,9 @@
 //! and small hand-written test programs. This is a spike, not Dynarmic:
 //! see docs/ARCHITECTURE.md for the documented migration path.
 
-mod diagnostic_markers;
 #[cfg(test)]
 mod block_cache;
+mod diagnostic_markers;
 mod exec_atomics;
 mod exec_crypto;
 mod exec_extra;
@@ -13,11 +13,11 @@ mod exec_neon_int;
 mod exec_structs;
 mod exec_system;
 mod fp_environment;
+#[cfg(test)]
+mod hotloop_bench_tests;
 mod int_bitops;
 #[cfg(test)]
 mod memory_perf_tests;
-#[cfg(test)]
-mod hotloop_bench_tests;
 mod performance;
 mod pthreads;
 mod scalar_fp_route;
@@ -799,8 +799,8 @@ impl Machine {
                     SLICE_CAP
                 };
                 let until = self.next_thread_slice.min(step_limit.unwrap_or(u64::MAX));
-                let count =
-                    u64::from(watchdog_room.min(SLICE_CAP)).min(until.saturating_sub(self.steps)) as u32;
+                let count = u64::from(watchdog_room.min(SLICE_CAP))
+                    .min(until.saturating_sub(self.steps)) as u32;
                 let done = self.try_unobserved_slice(count)?;
                 if done != 0 {
                     if watchdog.is_some() {
@@ -1211,7 +1211,6 @@ impl Machine {
         }
     }
 
-
     /// Fast decode for the most common integer/branch encodings. Each arm is
     /// a verbatim copy of the semantics in `execute_legacy`; anything unusual
     /// (reserved encodings, errors) returns false and takes the general path.
@@ -1260,7 +1259,14 @@ impl Machine {
                             0b10 => imm16 << shift,
                             _ => (cpu.read(rd) & !(0xFFFFu64 << shift)) | (imm16 << shift),
                         };
-                        cpu.write(rd, if w >> 31 != 0 { val } else { u64::from(val as u32) });
+                        cpu.write(
+                            rd,
+                            if w >> 31 != 0 {
+                                val
+                            } else {
+                                u64::from(val as u32)
+                            },
+                        );
                         true
                     }
                     // Logical immediate
@@ -1284,7 +1290,11 @@ impl Machine {
                         let rd = w & 0x1F;
                         if opc == 0b11 {
                             cpu.z = r == 0;
-                            cpu.n = if sf64 { r >> 63 != 0 } else { (r >> 31) & 1 != 0 };
+                            cpu.n = if sf64 {
+                                r >> 63 != 0
+                            } else {
+                                (r >> 31) & 1 != 0
+                            };
                             cpu.c = false;
                             cpu.v = false;
                             cpu.write(rd, r);
@@ -1405,7 +1415,11 @@ impl Machine {
                         let out = if sf64 { r } else { u64::from(r as u32) };
                         if opc == 0b11 {
                             cpu.z = out == 0;
-                            cpu.n = if sf64 { (r >> 63) & 1 == 1 } else { (r >> 31) & 1 == 1 };
+                            cpu.n = if sf64 {
+                                (r >> 63) & 1 == 1
+                            } else {
+                                (r >> 31) & 1 == 1
+                            };
                             cpu.c = false;
                             cpu.v = false;
                         }
@@ -1659,100 +1673,100 @@ impl Machine {
         // Branch/system encodings all have bits 28:26 == 0b101; skip those
         // tests entirely for data-processing and other groups.
         'branches: {
-        if (w >> 26) & 7 != 0b101 {
-            break 'branches;
-        }
-        // NOP
-        if w == 0xD503_201F {
-            return Ok(());
-        }
-        // SVC
-        if (w & 0xFFE0_001F) == 0xD400_0001 {
-            let imm = (w >> 5) & 0xFFFF;
-            // Darwin convention: SVC #0x80 with syscall number in x16 (BSD class in low bits).
-            let num = self.cpu.x[16] & 0xFFFF_FFFF;
-            eprintln!(
-                "[wineglass:svc] svc #{imm:#x} x16={num} (x0={:#x}) at pc=0x{pc:x}",
-                self.cpu.x[0]
-            );
-            if num == 4 || imm == 0x80 {
-                // Treat as BSD write(1, x1, x2) best-effort.
-                let (fd, buf, len) = (self.cpu.x[0], self.cpu.x[1], self.cpu.x[2] as usize);
-                if fd == 1 || fd == 2 {
-                    if let Ok(bytes) = self.memory.read_bytes(buf, len) {
-                        self.stubs.stdout.extend_from_slice(&bytes);
-                        self.cpu.x[0] = len as u64;
+            if (w >> 26) & 7 != 0b101 {
+                break 'branches;
+            }
+            // NOP
+            if w == 0xD503_201F {
+                return Ok(());
+            }
+            // SVC
+            if (w & 0xFFE0_001F) == 0xD400_0001 {
+                let imm = (w >> 5) & 0xFFFF;
+                // Darwin convention: SVC #0x80 with syscall number in x16 (BSD class in low bits).
+                let num = self.cpu.x[16] & 0xFFFF_FFFF;
+                eprintln!(
+                    "[wineglass:svc] svc #{imm:#x} x16={num} (x0={:#x}) at pc=0x{pc:x}",
+                    self.cpu.x[0]
+                );
+                if num == 4 || imm == 0x80 {
+                    // Treat as BSD write(1, x1, x2) best-effort.
+                    let (fd, buf, len) = (self.cpu.x[0], self.cpu.x[1], self.cpu.x[2] as usize);
+                    if fd == 1 || fd == 2 {
+                        if let Ok(bytes) = self.memory.read_bytes(buf, len) {
+                            self.stubs.stdout.extend_from_slice(&bytes);
+                            self.cpu.x[0] = len as u64;
+                        }
                     }
                 }
+                return Ok(());
             }
-            return Ok(());
-        }
-        // RET / BR / BLR
-        if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.pc = if rn == 30 {
-                self.cpu.x[30]
-            } else {
-                self.cpu.read(rn)
-            };
-            return Ok(());
-        }
-        if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.pc = self.cpu.read(rn);
-            return Ok(());
-        }
-        if (w & 0xFFFF_FC1F) == 0xD63F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.x[30] = next;
-            self.cpu.pc = self.cpu.read(rn);
-            return Ok(());
-        }
-        // B / BL
-        if (w & 0x7C00_0000) == 0x1400_0000 {
-            let link = (w >> 31) & 1 == 1;
-            let imm = sign_extend((w & 0x03FF_FFFF) as i64, 26) << 2;
-            if link {
+            // RET / BR / BLR
+            if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
+                let rn = (w >> 5) & 0x1F;
+                self.cpu.pc = if rn == 30 {
+                    self.cpu.x[30]
+                } else {
+                    self.cpu.read(rn)
+                };
+                return Ok(());
+            }
+            if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+                let rn = (w >> 5) & 0x1F;
+                self.cpu.pc = self.cpu.read(rn);
+                return Ok(());
+            }
+            if (w & 0xFFFF_FC1F) == 0xD63F_0000 {
+                let rn = (w >> 5) & 0x1F;
                 self.cpu.x[30] = next;
+                self.cpu.pc = self.cpu.read(rn);
+                return Ok(());
             }
-            self.cpu.pc = pc.wrapping_add(imm as u64);
-            return Ok(());
-        }
-        // B.cond
-        if (w & 0xFF00_0010) == 0x5400_0000 {
-            let imm = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
-            if self.cpu.cond(w & 0xF) {
+            // B / BL
+            if (w & 0x7C00_0000) == 0x1400_0000 {
+                let link = (w >> 31) & 1 == 1;
+                let imm = sign_extend((w & 0x03FF_FFFF) as i64, 26) << 2;
+                if link {
+                    self.cpu.x[30] = next;
+                }
                 self.cpu.pc = pc.wrapping_add(imm as u64);
+                return Ok(());
             }
-            return Ok(());
-        }
-        // CBZ / CBNZ
-        if (w & 0x7E00_0000) == 0x3400_0000 {
-            let sf = (w >> 31) & 1;
-            let nz = (w >> 24) & 1 == 1;
-            let rt = w & 0x1F;
-            let v = self.cpu.read(rt);
-            let is_zero = if sf == 1 { v == 0 } else { (v as u32) == 0 };
-            if is_zero != nz {
+            // B.cond
+            if (w & 0xFF00_0010) == 0x5400_0000 {
                 let imm = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
-                self.cpu.pc = pc.wrapping_add(imm as u64);
+                if self.cpu.cond(w & 0xF) {
+                    self.cpu.pc = pc.wrapping_add(imm as u64);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        // TBZ / TBNZ
-        if (w & 0x7E00_0000) == 0x3600_0000 {
-            let b5 = (w >> 31) & 1;
-            let nz = (w >> 24) & 1 == 1;
-            let b40 = (w >> 19) & 0x1F;
-            let bit = (b5 << 5) | b40;
-            let imm = sign_extend(((w >> 5) & 0x3FFF) as i64, 14) << 2;
-            let rt = w & 0x1F;
-            let set = ((self.cpu.read(rt) >> bit) & 1) == 1;
-            if set == nz {
-                self.cpu.pc = pc.wrapping_add(imm as u64);
+            // CBZ / CBNZ
+            if (w & 0x7E00_0000) == 0x3400_0000 {
+                let sf = (w >> 31) & 1;
+                let nz = (w >> 24) & 1 == 1;
+                let rt = w & 0x1F;
+                let v = self.cpu.read(rt);
+                let is_zero = if sf == 1 { v == 0 } else { (v as u32) == 0 };
+                if is_zero != nz {
+                    let imm = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
+                    self.cpu.pc = pc.wrapping_add(imm as u64);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+            // TBZ / TBNZ
+            if (w & 0x7E00_0000) == 0x3600_0000 {
+                let b5 = (w >> 31) & 1;
+                let nz = (w >> 24) & 1 == 1;
+                let b40 = (w >> 19) & 0x1F;
+                let bit = (b5 << 5) | b40;
+                let imm = sign_extend(((w >> 5) & 0x3FFF) as i64, 14) << 2;
+                let rt = w & 0x1F;
+                let set = ((self.cpu.read(rt) >> bit) & 1) == 1;
+                if set == nz {
+                    self.cpu.pc = pc.wrapping_add(imm as u64);
+                }
+                return Ok(());
+            }
         }
         // ADRP / ADR
         if (w & 0x9F00_0000) == 0x9000_0000 || (w & 0x9F00_0000) == 0x1000_0000 {

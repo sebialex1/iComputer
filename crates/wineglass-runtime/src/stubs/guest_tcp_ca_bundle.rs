@@ -27,7 +27,9 @@ pub fn pem_blocks(input: &str) -> Vec<String> {
         let block = &after[..end + END.len()];
         let body = &block[BEGIN.len()..block.len() - END.len()];
         if !body.trim().is_empty()
-            && body.chars().all(|c| c.is_ascii_alphanumeric() || "+/=\r\n ".contains(c))
+            && body
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=\r\n ".contains(c))
         {
             out.push(format!("{block}\n"));
         }
@@ -79,13 +81,19 @@ pub fn install_stat(reg: &mut StubRegistry) {
                         return if mem.write_bytes(a.args[1], &st).is_ok() {
                             StubOutcome::Return(0)
                         } else {
-                            StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 14 }
+                            StubOutcome::ReturnWithErrno {
+                                value: u64::MAX,
+                                errno: 14,
+                            }
                         };
                     }
                 }
                 match &prior {
                     Some(p) => p.lock().unwrap()(a, mem, out),
-                    None => StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 2 },
+                    None => StubOutcome::ReturnWithErrno {
+                        value: u64::MAX,
+                        errno: 2,
+                    },
                 }
             }),
         );
@@ -110,19 +118,40 @@ mod tests {
     #[test]
     fn stat_reports_regular_file_only_when_bundle_loaded() {
         let mut reg = StubRegistry::new();
-        reg.register("stat", stub_handler(|_, _, _| StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 2 }));
+        reg.register(
+            "stat",
+            stub_handler(|_, _, _| StubOutcome::ReturnWithErrno {
+                value: u64::MAX,
+                errno: 2,
+            }),
+        );
         install_stat(&mut reg);
         let mut mem = GuestMemory::new();
         mem.map_region(0x1000, 0x1000);
         mem.write_bytes(0x1000, b"/etc/ssl/cert.pem\0").unwrap();
         let args = [0x1000, 0x1100, 0, 0, 0, 0, 0, 0];
-        let enoent = StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 2 };
-        assert_eq!(reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(), enoent);
+        let enoent = StubOutcome::ReturnWithErrno {
+            value: u64::MAX,
+            errno: 2,
+        };
+        assert_eq!(
+            reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(),
+            enoent
+        );
         set_bundle(build_bundle([A]));
-        assert_eq!(reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(), StubOutcome::Return(0));
+        assert_eq!(
+            reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(),
+            StubOutcome::Return(0)
+        );
         assert_eq!(mem.read_u32(0x1104).unwrap() & 0xffff, 0o100444);
-        assert_eq!(mem.read_u64(0x1160).unwrap(), bundle().unwrap().len() as u64);
+        assert_eq!(
+            mem.read_u64(0x1160).unwrap(),
+            bundle().unwrap().len() as u64
+        );
         mem.write_bytes(0x1000, b"/other\0").unwrap();
-        assert_eq!(reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(), enoent);
+        assert_eq!(
+            reg.dispatch("stat", args, 0, 0, 0, &mut mem).unwrap(),
+            enoent
+        );
     }
 }

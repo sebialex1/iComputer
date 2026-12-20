@@ -150,7 +150,10 @@ impl VaList<'_> {
         if self.used == MAX_ARGS || self.sp == 0 {
             return None;
         }
-        let word = self.mem.read_u64(self.sp.checked_add((self.used as u64) * 8)?).ok()?;
+        let word = self
+            .mem
+            .read_u64(self.sp.checked_add((self.used as u64) * 8)?)
+            .ok()?;
         self.used += 1;
         Some(word)
     }
@@ -197,7 +200,10 @@ fn c_general(value: f64, precision: Option<usize>, alternate: bool, upper: bool)
     let mut s = if exp < -4 || exp >= p as i32 {
         c_exp(value, p - 1, upper)
     } else {
-        format!("{value:.prec$}", prec = (p as i32 - 1 - exp).max(0) as usize)
+        format!(
+            "{value:.prec$}",
+            prec = (p as i32 - 1 - exp).max(0) as usize
+        )
     };
     if !alternate {
         let (mant, tail) = match s.find(['e', 'E']) {
@@ -214,12 +220,7 @@ fn c_general(value: f64, precision: Option<usize>, alternate: bool, upper: bool)
     s
 }
 
-fn format_ints(
-    state: &FrameworkState,
-    format: &str,
-    mem: &GuestMemory,
-    sp: u64,
-) -> Option<String> {
+fn format_ints(state: &FrameworkState, format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
     let mut out = String::new();
     let mut chars = format.chars().peekable();
     let mut va = VaList { mem, sp, used: 0 };
@@ -311,11 +312,7 @@ fn format_ints(
                     }
                 };
                 let mut zeros = precision.unwrap_or(0).saturating_sub(digits.len());
-                if conversion == 'o'
-                    && flags.alternate
-                    && zeros == 0
-                    && !digits.starts_with('0')
-                {
+                if conversion == 'o' && flags.alternate && zeros == 0 && !digits.starts_with('0') {
                     if digits.is_empty() {
                         digits.push('0');
                     } else {
@@ -359,7 +356,11 @@ fn format_ints(
             }
             'C' => {
                 let unit = va.next()? as u16;
-                ("", char::decode_utf16([unit]).next()?.ok()?.to_string(), false)
+                (
+                    "",
+                    char::decode_utf16([unit]).next()?.ok()?.to_string(),
+                    false,
+                )
             }
             's' => {
                 let ptr = va.next()?;
@@ -579,7 +580,11 @@ mod tests {
     #[test]
     fn foundation_format_star_width_and_precision() {
         let mut f = Fixture::new();
-        let fmt = f.state.lock().unwrap().ns_string("[%*d][%-*d][%.*f]".into());
+        let fmt = f
+            .state
+            .lock()
+            .unwrap()
+            .ns_string("[%*d][%-*d][%.*f]".into());
         let slots = [5u64, 42, (-4i32) as u32 as u64, 7, 1, 1.25f64.to_bits()];
         for (i, v) in slots.into_iter().enumerate() {
             f.mem.write_u64(0x1200 + i as u64 * 8, v).unwrap();

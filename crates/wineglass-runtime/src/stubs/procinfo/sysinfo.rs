@@ -156,7 +156,11 @@ fn answer(
     }
     let bytes = encode(&value);
     if oldlenp == 0 {
-        return if oldp == 0 { StubOutcome::Return(0) } else { err(EFAULT) };
+        return if oldp == 0 {
+            StubOutcome::Return(0)
+        } else {
+            err(EFAULT)
+        };
     }
     let Ok(capacity) = mem.read_u64(oldlenp) else {
         return err(EFAULT);
@@ -188,15 +192,15 @@ fn answer(
 
 fn sysconf(name: i32) -> Option<i64> {
     Some(match name {
-        1 => 262_144,         // _SC_ARG_MAX
-        2 => 2_000,           // _SC_CHILD_MAX
-        3 => 100,             // _SC_CLK_TCK
-        4 => 16,              // _SC_NGROUPS_MAX
-        5 => 10_240,          // _SC_OPEN_MAX
-        29 => PAGE_SIZE as i64, // _SC_PAGESIZE
-        57 | 58 => i64::from(NCPU), // _SC_NPROCESSORS_CONF / ONLN
-        72 => 255,            // _SC_HOST_NAME_MAX
-        71 => 255,            // _SC_LOGIN_NAME_MAX
+        1 => 262_144,                        // _SC_ARG_MAX
+        2 => 2_000,                          // _SC_CHILD_MAX
+        3 => 100,                            // _SC_CLK_TCK
+        4 => 16,                             // _SC_NGROUPS_MAX
+        5 => 10_240,                         // _SC_OPEN_MAX
+        29 => PAGE_SIZE as i64,              // _SC_PAGESIZE
+        57 | 58 => i64::from(NCPU),          // _SC_NPROCESSORS_CONF / ONLN
+        72 => 255,                           // _SC_HOST_NAME_MAX
+        71 => 255,                           // _SC_LOGIN_NAME_MAX
         200 => (MEMSIZE / PAGE_SIZE) as i64, // _SC_PHYS_PAGES
         _ => return None,
     })
@@ -273,8 +277,11 @@ mod tests {
         install(&mut reg);
         let mut mem = GuestMemory::new();
         mem.map_region(BASE, 0x4000);
-        mem.write_bytes(BASE, b"hw.machine\0hw.memsize\0hw.ncpu\0hw.nope\0kern.osversion\0")
-            .unwrap();
+        mem.write_bytes(
+            BASE,
+            b"hw.machine\0hw.memsize\0hw.ncpu\0hw.nope\0kern.osversion\0",
+        )
+        .unwrap();
         (reg, mem)
     }
 
@@ -343,9 +350,18 @@ mod tests {
         mem.write_u64(len, 32).unwrap();
         call(&reg, "sysctl", &[mib, 2, out, len, 0, 0], &mut mem);
         assert_eq!(mem.read_cstring(out, 16).unwrap(), "20B82");
-        assert_eq!(call(&reg, "sysconf", &[58], &mut mem), StubOutcome::Return(6));
-        assert_eq!(call(&reg, "sysconf", &[29], &mut mem), StubOutcome::Return(16384));
+        assert_eq!(
+            call(&reg, "sysconf", &[58], &mut mem),
+            StubOutcome::Return(6)
+        );
+        assert_eq!(
+            call(&reg, "sysconf", &[29], &mut mem),
+            StubOutcome::Return(16384)
+        );
         assert_eq!(call(&reg, "sysconf", &[9999], &mut mem), err(EINVAL));
-        assert_eq!(call(&reg, "getpagesize", &[], &mut mem), StubOutcome::Return(16384));
+        assert_eq!(
+            call(&reg, "getpagesize", &[], &mut mem),
+            StubOutcome::Return(16384)
+        );
     }
 }

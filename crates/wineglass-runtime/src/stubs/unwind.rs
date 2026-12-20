@@ -27,15 +27,21 @@ impl fmt::Display for UnwindError {
 type Result<T> = std::result::Result<T, UnwindError>;
 
 fn u16_at(b: &[u8], o: usize) -> Result<u16> {
-    let s = b.get(o..o.checked_add(2).ok_or(UnwindError::Truncated)?).ok_or(UnwindError::Truncated)?;
+    let s = b
+        .get(o..o.checked_add(2).ok_or(UnwindError::Truncated)?)
+        .ok_or(UnwindError::Truncated)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32_at(b: &[u8], o: usize) -> Result<u32> {
-    let s = b.get(o..o.checked_add(4).ok_or(UnwindError::Truncated)?).ok_or(UnwindError::Truncated)?;
+    let s = b
+        .get(o..o.checked_add(4).ok_or(UnwindError::Truncated)?)
+        .ok_or(UnwindError::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64_at(b: &[u8], o: usize) -> Result<u64> {
-    let s = b.get(o..o.checked_add(8).ok_or(UnwindError::Truncated)?).ok_or(UnwindError::Truncated)?;
+    let s = b
+        .get(o..o.checked_add(8).ok_or(UnwindError::Truncated)?)
+        .ok_or(UnwindError::Truncated)?;
     Ok(u64::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -153,18 +159,29 @@ impl<'a> UnwindInfo<'a> {
             index_count: u32_at(data, 24)? as usize,
         };
         // Validate that the arrays lie inside the section.
-        u32_at(data, me.index_off.saturating_add(me.index_count.saturating_mul(12)).saturating_sub(4))?;
+        u32_at(
+            data,
+            me.index_off
+                .saturating_add(me.index_count.saturating_mul(12))
+                .saturating_sub(4),
+        )?;
         Ok(me)
     }
 
     /// Image-relative offsets of personality-pointer slots (GOT entries).
     pub(crate) fn personality_slots(&self) -> Result<Vec<u32>> {
-        (0..self.pers_count).map(|i| u32_at(self.data, self.pers_off + i * 4)).collect()
+        (0..self.pers_count)
+            .map(|i| u32_at(self.data, self.pers_off + i * 4))
+            .collect()
     }
 
     fn index_entry(&self, i: usize) -> Result<(u32, u32, u32)> {
         let o = self.index_off + i * 12;
-        Ok((u32_at(self.data, o)?, u32_at(self.data, o + 4)?, u32_at(self.data, o + 8)?))
+        Ok((
+            u32_at(self.data, o)?,
+            u32_at(self.data, o + 4)?,
+            u32_at(self.data, o + 8)?,
+        ))
     }
 
     fn common_encoding(&self, i: usize) -> Result<u32> {
@@ -370,9 +387,20 @@ impl Lsda {
             let len = read_encoded(b, &mut pos, cs_enc)?;
             let landing_pad = read_encoded(b, &mut pos, cs_enc)?;
             let action = read_uleb(b, &mut pos)?;
-            call_sites.push(CallSite { start, len, landing_pad, action });
+            call_sites.push(CallSite {
+                start,
+                len,
+                landing_pad,
+                action,
+            });
         }
-        Ok(Self { lpstart, ttype_encoding: tt_enc, ttype_base, call_sites, action_table: cs_end })
+        Ok(Self {
+            lpstart,
+            ttype_encoding: tt_enc,
+            ttype_base,
+            call_sites,
+            action_table: cs_end,
+        })
     }
 
     /// Call site covering `ip_offset` (relative to the function / LPStart).
@@ -424,7 +452,10 @@ mod tests {
         assert_eq!(e.mode, CompactMode::Frameless { stack_size: 3 * 16 });
         assert!(e.has_lsda);
         assert_eq!(e.personality_index, 1);
-        assert_eq!(decode_arm64_encoding(0x0400_0003, 0).mode, CompactMode::Frame { saved_pairs: 3 });
+        assert_eq!(
+            decode_arm64_encoding(0x0400_0003, 0).mode,
+            CompactMode::Frame { saved_pairs: 3 }
+        );
         assert_eq!(
             decode_arm64_encoding(0x0300_0abc, 0).mode,
             CompactMode::Dwarf { fde_offset: 0xabc }
@@ -440,11 +471,15 @@ mod tests {
         }
         p32(&mut v, 0x0400_0000); // common[0]: frame
         p32(&mut v, 0x4000); // personality slot
-        // index: [0x1000 -> compressed page @84, lsda arr @120..128], [0x2000 -> regular @108], sentinel 0x3000
+                             // index: [0x1000 -> compressed page @84, lsda arr @120..128], [0x2000 -> regular @108], sentinel 0x3000
         let comp_page = 36 + 36; // 72
         assert_eq!(v.len(), 36);
         let _ = comp_page;
-        for (f, pg, l) in [(0x1000u32, 72u32, 112u32), (0x2000, 96, 120), (0x3000, 0, 120)] {
+        for (f, pg, l) in [
+            (0x1000u32, 72u32, 112u32),
+            (0x2000, 96, 120),
+            (0x3000, 0, 120),
+        ] {
             p32(&mut v, f);
             p32(&mut v, pg);
             p32(&mut v, l);
@@ -457,7 +492,7 @@ mod tests {
         assert_eq!(v.len(), 84);
         p32(&mut v, 0x0000_0000); // idx0 (common), off 0
         p32(&mut v, (1u32 << 24) | 0x100); // idx1 (page local 0), off 0x100
-        // page encodings @92 -> page+20 = 92
+                                           // page encodings @92 -> page+20 = 92
         p32(&mut v, 0x0200_2000);
         assert_eq!(v.len(), 96);
         // regular page @96: kind 2, entryOff 8, count 1
@@ -478,10 +513,18 @@ mod tests {
         let ui = UnwindInfo::parse(&data).unwrap();
         assert_eq!(ui.personality_slots().unwrap(), vec![0x4000]);
         let a = ui.lookup(0x1010).unwrap().unwrap();
-        assert_eq!((a.function_offset, a.mode), (0x1000, CompactMode::Frame { saved_pairs: 0 }));
+        assert_eq!(
+            (a.function_offset, a.mode),
+            (0x1000, CompactMode::Frame { saved_pairs: 0 })
+        );
         let b = ui.lookup(0x1100).unwrap().unwrap();
         assert_eq!(b.function_offset, 0x1100);
-        assert_eq!(b.mode, CompactMode::Frameless { stack_size: 0x2000u32 >> 12 << 4 });
+        assert_eq!(
+            b.mode,
+            CompactMode::Frameless {
+                stack_size: 0x2000u32 >> 12 << 4
+            }
+        );
         let c = ui.lookup(0x2abc).unwrap().unwrap();
         assert_eq!(c.mode, CompactMode::Dwarf { fde_offset: 0x42 });
         assert_eq!(ui.lookup(0xfff).unwrap(), None);
@@ -495,7 +538,10 @@ mod tests {
         assert_eq!(UnwindInfo::parse(&[]).err(), Some(UnwindError::Truncated));
         let mut d = fixture();
         d[0] = 9;
-        assert_eq!(UnwindInfo::parse(&d).err(), Some(UnwindError::BadVersion(9)));
+        assert_eq!(
+            UnwindInfo::parse(&d).err(),
+            Some(UnwindError::BadVersion(9))
+        );
         assert!(UnwindInfo::parse(&fixture()[..30]).is_err());
     }
 
@@ -519,7 +565,13 @@ mod tests {
         assert_eq!(l.find_call_site(8).unwrap().landing_pad, 0);
         assert!(l.find_call_site(12).is_none());
         let a = l.action_at(&b, 1).unwrap();
-        assert_eq!(a, Action { filter: 1, next: None });
+        assert_eq!(
+            a,
+            Action {
+                filter: 1,
+                next: None
+            }
+        );
     }
 
     #[test]

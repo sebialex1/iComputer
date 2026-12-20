@@ -18,13 +18,31 @@ fn rs(v: f32) -> StubOutcome {
 }
 
 pub fn fmin_c(x: f64, y: f64) -> f64 {
-    if x.is_nan() { y } else if y.is_nan() { x } else { x.min(y) }
+    if x.is_nan() {
+        y
+    } else if y.is_nan() {
+        x
+    } else {
+        x.min(y)
+    }
 }
 pub fn fmax_c(x: f64, y: f64) -> f64 {
-    if x.is_nan() { y } else if y.is_nan() { x } else { x.max(y) }
+    if x.is_nan() {
+        y
+    } else if y.is_nan() {
+        x
+    } else {
+        x.max(y)
+    }
 }
 pub fn fdim_c(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y.is_nan() { f64::NAN } else if x > y { x - y } else { 0.0 }
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x > y {
+        x - y
+    } else {
+        0.0
+    }
 }
 /// C `remainder`: x - n*y with n = round-half-even(x/y).
 pub fn remainder_c(x: f64, y: f64) -> f64 {
@@ -36,7 +54,11 @@ pub fn remainder_c(x: f64, y: f64) -> f64 {
     }
     let n = (x / y).round_ties_even();
     let r = (-n).mul_add(y, x);
-    if r == 0.0 { 0.0f64.copysign(x) } else { r }
+    if r == 0.0 {
+        0.0f64.copysign(x)
+    } else {
+        r
+    }
 }
 /// Saturating C `lround`/`llround` (arm64 fcvtas semantics; NaN -> 0).
 pub fn lround_c(x: f64) -> i64 {
@@ -118,74 +140,142 @@ pub(crate) fn install(reg: &mut StubRegistry) {
     reg.register("atan2f", stub_handler(|a, _, _| rs(s(a, 0).atan2(s(a, 1)))));
     reg.register("hypotf", stub_handler(|a, _, _| rs(s(a, 0).hypot(s(a, 1)))));
     reg.register("fmodf", stub_handler(|a, _, _| rs(s(a, 0) % s(a, 1))));
-    reg.register("fma", stub_handler(|a, _, _| rd(d(a, 0).mul_add(d(a, 1), d(a, 2)))));
-    reg.register("fmaf", stub_handler(|a, _, _| rs(s(a, 0).mul_add(s(a, 1), s(a, 2)))));
+    reg.register(
+        "fma",
+        stub_handler(|a, _, _| rd(d(a, 0).mul_add(d(a, 1), d(a, 2)))),
+    );
+    reg.register(
+        "fmaf",
+        stub_handler(|a, _, _| rs(s(a, 0).mul_add(s(a, 1), s(a, 2)))),
+    );
     for n in ["lround", "llround"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(lround_c(d(a, 0)) as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(lround_c(d(a, 0)) as u64)),
+        );
     }
     for n in ["lroundf", "llroundf"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(lround_c(s(a, 0) as f64) as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(lround_c(s(a, 0) as f64) as u64)),
+        );
     }
     for n in ["lrint", "llrint"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(lrint_c(d(a, 0)) as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(lrint_c(d(a, 0)) as u64)),
+        );
     }
     for n in ["lrintf", "llrintf"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(lrint_c(s(a, 0) as f64) as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(lrint_c(s(a, 0) as f64) as u64)),
+        );
     }
     // nan(tagp) / nanf(tagp): quiet NaN; the payload tag is ignored.
     reg.register("nan", stub_handler(|_, _, _| rd(f64::NAN)));
     reg.register("nanf", stub_handler(|_, _, _| rs(f32::NAN)));
     // modf(x, double *iptr) / modff(x, float *iptr)
-    reg.register("modf", stub_handler(|a, mem, _| {
-        let x = d(a, 0);
-        let i = x.trunc();
-        let frac = if x.is_infinite() { 0.0f64.copysign(x) } else { (x - i).copysign(x) };
-        let _ = mem.write_u64(a.args[0], i.to_bits());
-        rd(frac)
-    }));
-    reg.register("modff", stub_handler(|a, mem, _| {
-        let x = s(a, 0);
-        let i = x.trunc();
-        let frac = if x.is_infinite() { 0.0f32.copysign(x) } else { (x - i).copysign(x) };
-        let _ = mem.write_u32(a.args[0], i.to_bits());
-        rs(frac)
-    }));
+    reg.register(
+        "modf",
+        stub_handler(|a, mem, _| {
+            let x = d(a, 0);
+            let i = x.trunc();
+            let frac = if x.is_infinite() {
+                0.0f64.copysign(x)
+            } else {
+                (x - i).copysign(x)
+            };
+            let _ = mem.write_u64(a.args[0], i.to_bits());
+            rd(frac)
+        }),
+    );
+    reg.register(
+        "modff",
+        stub_handler(|a, mem, _| {
+            let x = s(a, 0);
+            let i = x.trunc();
+            let frac = if x.is_infinite() {
+                0.0f32.copysign(x)
+            } else {
+                (x - i).copysign(x)
+            };
+            let _ = mem.write_u32(a.args[0], i.to_bits());
+            rs(frac)
+        }),
+    );
     // Classification helpers (return int in w0).
     for n in ["__isnand", "__inline_isnand", "isnan"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_nan() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_nan() as u64)),
+        );
     }
     for n in ["__isnanf", "__inline_isnanf"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_nan() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_nan() as u64)),
+        );
     }
     for n in ["__isinfd", "__inline_isinfd"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_infinite() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_infinite() as u64)),
+        );
     }
     for n in ["__isinff", "__inline_isinff"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_infinite() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_infinite() as u64)),
+        );
     }
     for n in ["__isfinited", "__inline_isfinited"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_finite() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_finite() as u64)),
+        );
     }
     for n in ["__isfinitef", "__inline_isfinitef"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_finite() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_finite() as u64)),
+        );
     }
     for n in ["__signbitd", "__inline_signbitd"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_sign_negative() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(d(a, 0).is_sign_negative() as u64)),
+        );
     }
     for n in ["__signbitf", "__inline_signbitf"] {
-        reg.register(n, stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_sign_negative() as u64)));
+        reg.register(
+            n,
+            stub_handler(|a, _, _| StubOutcome::Return(s(a, 0).is_sign_negative() as u64)),
+        );
     }
-    reg.register("__fpclassifyd", stub_handler(|a, _, _| StubOutcome::Return(classify(d(a, 0).classify()))));
-    reg.register("__fpclassifyf", stub_handler(|a, _, _| StubOutcome::Return(classify(s(a, 0).classify()))));
+    reg.register(
+        "__fpclassifyd",
+        stub_handler(|a, _, _| StubOutcome::Return(classify(d(a, 0).classify()))),
+    );
+    reg.register(
+        "__fpclassifyf",
+        stub_handler(|a, _, _| StubOutcome::Return(classify(s(a, 0).classify()))),
+    );
     // Darwin returns {sin, cos} in d0/d1 (s0/s1 for float).
-    reg.register("__sincos_stret", stub_handler(|a, _, _| {
-        let (sn, cs) = d(a, 0).sin_cos();
-        StubOutcome::ReturnRect([sn.to_bits(), cs.to_bits(), 0, 0])
-    }));
-    reg.register("__sincosf_stret", stub_handler(|a, _, _| {
-        let (sn, cs) = s(a, 0).sin_cos();
-        StubOutcome::ReturnRect([sn.to_bits() as u64, cs.to_bits() as u64, 0, 0])
-    }));
+    reg.register(
+        "__sincos_stret",
+        stub_handler(|a, _, _| {
+            let (sn, cs) = d(a, 0).sin_cos();
+            StubOutcome::ReturnRect([sn.to_bits(), cs.to_bits(), 0, 0])
+        }),
+    );
+    reg.register(
+        "__sincosf_stret",
+        stub_handler(|a, _, _| {
+            let (sn, cs) = s(a, 0).sin_cos();
+            StubOutcome::ReturnRect([sn.to_bits() as u64, cs.to_bits() as u64, 0, 0])
+        }),
+    );
 }
 
 /// Darwin FP_* values: NAN 1, INFINITE 2, ZERO 3, NORMAL 4, SUBNORMAL 5.
@@ -205,7 +295,13 @@ mod tests {
     use super::*;
     use crate::stubs::GuestMemory;
 
-    fn call(reg: &mut StubRegistry, mem: &mut GuestMemory, n: &str, args: [u64; 8], fp: [u64; 8]) -> StubOutcome {
+    fn call(
+        reg: &mut StubRegistry,
+        mem: &mut GuestMemory,
+        n: &str,
+        args: [u64; 8],
+        fp: [u64; 8],
+    ) -> StubOutcome {
         reg.dispatch_fp(n, args, fp, 0, 0, 0, [0; 31], mem).unwrap()
     }
     fn fp1(x: f64) -> [u64; 8] {
@@ -231,10 +327,16 @@ mod tests {
         (r, m)
     }
     fn dv(o: StubOutcome) -> f64 {
-        match o { StubOutcome::ReturnFloat(b) => f64::from_bits(b), o => panic!("{o:?}") }
+        match o {
+            StubOutcome::ReturnFloat(b) => f64::from_bits(b),
+            o => panic!("{o:?}"),
+        }
     }
     fn sv(o: StubOutcome) -> f32 {
-        match o { StubOutcome::ReturnFloat(b) => f32::from_bits(b as u32), o => panic!("{o:?}") }
+        match o {
+            StubOutcome::ReturnFloat(b) => f32::from_bits(b as u32),
+            o => panic!("{o:?}"),
+        }
     }
 
     #[test]
@@ -252,7 +354,10 @@ mod tests {
         assert_eq!(dv(call(&mut r, &mut m, "pow", z, fp2(2.0, 10.0))), 1024.0);
         assert_eq!(dv(call(&mut r, &mut m, "fmod", z, fp2(7.5, 2.0))), 1.5);
         assert_eq!(dv(call(&mut r, &mut m, "fmod", z, fp2(-7.5, 2.0))), -1.5);
-        assert_eq!(dv(call(&mut r, &mut m, "atan2", z, fp2(1.0, 1.0))), std::f64::consts::FRAC_PI_4);
+        assert_eq!(
+            dv(call(&mut r, &mut m, "atan2", z, fp2(1.0, 1.0))),
+            std::f64::consts::FRAC_PI_4
+        );
         assert_eq!(dv(call(&mut r, &mut m, "exp", z, fp1(0.0))), 1.0);
         assert_eq!(dv(call(&mut r, &mut m, "log", z, fp1(1.0))), 0.0);
         assert_eq!(dv(call(&mut r, &mut m, "log2", z, fp1(8.0))), 3.0);
@@ -261,8 +366,14 @@ mod tests {
         assert_eq!(dv(call(&mut r, &mut m, "tan", z, fp1(0.0))), 0.0);
         assert_eq!(dv(call(&mut r, &mut m, "fmin", z, fp2(f64::NAN, 2.0))), 2.0);
         assert_eq!(dv(call(&mut r, &mut m, "fmax", z, fp2(1.0, 2.0))), 2.0);
-        assert_eq!(dv(call(&mut r, &mut m, "copysign", z, fp2(3.0, -0.0))), -3.0);
-        assert_eq!(dv(call(&mut r, &mut m, "remainder", z, fp2(7.0, 2.0))), -1.0);
+        assert_eq!(
+            dv(call(&mut r, &mut m, "copysign", z, fp2(3.0, -0.0))),
+            -3.0
+        );
+        assert_eq!(
+            dv(call(&mut r, &mut m, "remainder", z, fp2(7.0, 2.0))),
+            -1.0
+        );
         assert!(dv(call(&mut r, &mut m, "nan", z, [0; 8])).is_nan());
         assert!(dv(call(&mut r, &mut m, "sqrt", z, fp1(-1.0))).is_nan());
     }
@@ -277,7 +388,14 @@ mod tests {
         let mut a = f1(2.0);
         a[1] = 3.0f32.to_bits() as u64;
         assert_eq!(sv(call(&mut r, &mut m, "powf", z, a)), 8.0);
-        assert_eq!(sv(call(&mut r, &mut m, "hypotf", z, { let mut b = f1(3.0); b[1] = 4.0f32.to_bits() as u64; b })), 5.0);
+        assert_eq!(
+            sv(call(&mut r, &mut m, "hypotf", z, {
+                let mut b = f1(3.0);
+                b[1] = 4.0f32.to_bits() as u64;
+                b
+            })),
+            5.0
+        );
         assert_eq!(sv(call(&mut r, &mut m, "cosf", z, f1(0.0))), 1.0);
     }
 
@@ -285,10 +403,16 @@ mod tests {
     fn integer_returns() {
         let (mut r, mut m) = setup();
         let z = [0u64; 8];
-        let v = |o| match o { StubOutcome::Return(v) => v as i64, o => panic!("{o:?}") };
+        let v = |o| match o {
+            StubOutcome::Return(v) => v as i64,
+            o => panic!("{o:?}"),
+        };
         assert_eq!(v(call(&mut r, &mut m, "lround", z, fp1(-2.5))), -3);
         assert_eq!(v(call(&mut r, &mut m, "lround", z, fp1(2.4))), 2);
-        assert_eq!(v(call(&mut r, &mut m, "llround", z, fp1(1e10 + 0.5))), 10_000_000_001);
+        assert_eq!(
+            v(call(&mut r, &mut m, "llround", z, fp1(1e10 + 0.5))),
+            10_000_000_001
+        );
         assert_eq!(v(call(&mut r, &mut m, "lrint", z, fp1(2.5))), 2);
         assert_eq!(v(call(&mut r, &mut m, "lround", z, fp1(f64::NAN))), 0);
         assert_eq!(v(call(&mut r, &mut m, "lround", z, fp1(1e30))), i64::MAX);
@@ -305,9 +429,13 @@ mod tests {
         assert_eq!(dv(call(&mut r, &mut m, "modf", a, fp1(-3.25))), -0.25);
         assert_eq!(f64::from_bits(m.read_u64(0x1000).unwrap()), -3.0);
         let z = [0u64; 8];
-        assert_eq!(call(&mut r, &mut m, "__sincosf_stret", z, f1(0.0)),
-            StubOutcome::ReturnRect([0, 1.0f32.to_bits() as u64, 0, 0]));
-        assert_eq!(call(&mut r, &mut m, "__sincos_stret", z, fp1(0.0)),
-            StubOutcome::ReturnRect([0, 1.0f64.to_bits(), 0, 0]));
+        assert_eq!(
+            call(&mut r, &mut m, "__sincosf_stret", z, f1(0.0)),
+            StubOutcome::ReturnRect([0, 1.0f32.to_bits() as u64, 0, 0])
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "__sincos_stret", z, fp1(0.0)),
+            StubOutcome::ReturnRect([0, 1.0f64.to_bits(), 0, 0])
+        );
     }
 }

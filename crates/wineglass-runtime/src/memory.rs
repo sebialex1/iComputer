@@ -155,7 +155,10 @@ impl GuestMemory {
             return self.write_bytes(addr, &bytes);
         }
         if !self.is_mapped(addr, N as u64) {
-            return Err(MemoryError::Unmapped { addr, len: N as u64 });
+            return Err(MemoryError::Unmapped {
+                addr,
+                len: N as u64,
+            });
         }
         if let Some((base, len)) = self.reservation {
             if addr < base + len as u64 && base < addr + N as u64 {

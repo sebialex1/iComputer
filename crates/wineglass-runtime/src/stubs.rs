@@ -1341,7 +1341,10 @@ impl StubRegistry {
                         (t.secs as u64, t.nanos as u64)
                     }
                     _ => {
-                        return StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 22 };
+                        return StubOutcome::ReturnWithErrno {
+                            value: u64::MAX,
+                            errno: 22,
+                        };
                     }
                 };
                 let _ = mem.write_u64(tp, secs);

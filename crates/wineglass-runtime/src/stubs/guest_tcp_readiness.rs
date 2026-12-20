@@ -230,7 +230,8 @@ impl Snapshot {
                 for item in data.chunks_exact(POLLFD_BYTES) {
                     let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
                     let events = u16::from_le_bytes(item[4..6].try_into().unwrap());
-                    if fd >= 0 && events & !(POLL_READ | POLLOUT | POLL_TERMINAL | POLL_NEVER) != 0 {
+                    if fd >= 0 && events & !(POLL_READ | POLLOUT | POLL_TERMINAL | POLL_NEVER) != 0
+                    {
                         return Err(ENOTSUP);
                     }
                 }

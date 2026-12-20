@@ -123,7 +123,10 @@ fn basename(mem: &mut GuestMemory, path: u64) -> u64 {
     if end < b.len() {
         let _ = mem.write_bytes(path + end as u64, &[0]);
     }
-    let start = b[..end].iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
+    let start = b[..end]
+        .iter()
+        .rposition(|&c| c == b'/')
+        .map_or(0, |i| i + 1);
     path + start as u64
 }
 
@@ -191,7 +194,16 @@ pub(super) fn install(reg: &mut StubRegistry) {
     }
     sysinfo::install(reg);
     // Attribute objects only need to exist; the scheduler ignores them.
-    for name in ["pthread_condattr_init", "pthread_condattr_destroy", "pthread_condattr_setpshared", "pthread_mutexattr_setpshared", "pthread_mutexattr_setprotocol", "sched_yield", "os_unfair_lock_assert_owner", "os_unfair_lock_assert_not_owner"] {
+    for name in [
+        "pthread_condattr_init",
+        "pthread_condattr_destroy",
+        "pthread_condattr_setpshared",
+        "pthread_mutexattr_setpshared",
+        "pthread_mutexattr_setprotocol",
+        "sched_yield",
+        "os_unfair_lock_assert_owner",
+        "os_unfair_lock_assert_not_owner",
+    ] {
         reg.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
     }
     reg.register(
@@ -199,7 +211,9 @@ pub(super) fn install(reg: &mut StubRegistry) {
         stub_handler(|a, mem, _| {
             let ok = a.args[0] != 0 && a.args[1] != 0;
             match (ok, mem.read_u32(a.args[0])) {
-                (true, Ok(kind)) if kind <= 2 && mem.write_u32(a.args[1], kind).is_ok() => StubOutcome::Return(0),
+                (true, Ok(kind)) if kind <= 2 && mem.write_u32(a.args[1], kind).is_ok() => {
+                    StubOutcome::Return(0)
+                }
                 _ => StubOutcome::Return(22),
             }
         }),
@@ -218,7 +232,8 @@ pub(super) fn install(reg: &mut StubRegistry) {
     reg.register(
         "getpwuid_r",
         stub_handler(|a, mem, _| {
-            let (uid, pwd, buf, len, result) = (a.args[0], a.args[1], a.args[2], a.args[3], a.args[4]);
+            let (uid, pwd, buf, len, result) =
+                (a.args[0], a.args[1], a.args[2], a.args[3], a.args[4]);
             let _ = mem.write_u64(result, 0);
             let strings: [&str; 5] = ["mobile", "*", "", "Mobile User", "/var/mobile"];
             let shell = "/bin/sh";
@@ -305,13 +320,19 @@ pub(super) fn install(reg: &mut StubRegistry) {
             if a.args[1] as u32 == 0 {
                 StubOutcome::Return(0)
             } else {
-                StubOutcome::ReturnWithErrno { value: NEG1, errno: EPERM }
+                StubOutcome::ReturnWithErrno {
+                    value: NEG1,
+                    errno: EPERM,
+                }
             }
         }),
     );
     reg.register(
         "waitpid",
-        stub_handler(|_, _, _| StubOutcome::ReturnWithErrno { value: NEG1, errno: ECHILD }),
+        stub_handler(|_, _, _| StubOutcome::ReturnWithErrno {
+            value: NEG1,
+            errno: ECHILD,
+        }),
     );
 
     reg.register(
@@ -365,7 +386,9 @@ pub(super) fn install(reg: &mut StubRegistry) {
 
     reg.register(
         "strtok_r",
-        stub_handler(|a, mem, _| StubOutcome::Return(strtok_r(mem, a.args[0], a.args[1], a.args[2]))),
+        stub_handler(|a, mem, _| {
+            StubOutcome::Return(strtok_r(mem, a.args[0], a.args[1], a.args[2]))
+        }),
     );
     reg.register(
         "basename",
@@ -410,13 +433,28 @@ mod tests {
     #[test]
     fn ids_and_misc() {
         let (reg, mut mem) = setup();
-        assert_eq!(call(&reg, "getpid", &[], &mut mem), StubOutcome::Return(4242));
-        assert_eq!(call(&reg, "getuid", &[], &mut mem), StubOutcome::Return(501));
-        assert_eq!(call(&reg, "getegid", &[], &mut mem), StubOutcome::Return(20));
-        assert_eq!(call(&reg, "kill", &[1, 0], &mut mem), StubOutcome::Return(0));
+        assert_eq!(
+            call(&reg, "getpid", &[], &mut mem),
+            StubOutcome::Return(4242)
+        );
+        assert_eq!(
+            call(&reg, "getuid", &[], &mut mem),
+            StubOutcome::Return(501)
+        );
+        assert_eq!(
+            call(&reg, "getegid", &[], &mut mem),
+            StubOutcome::Return(20)
+        );
+        assert_eq!(
+            call(&reg, "kill", &[1, 0], &mut mem),
+            StubOutcome::Return(0)
+        );
         assert_eq!(
             call(&reg, "waitpid", &[1, 0, 0], &mut mem),
-            StubOutcome::ReturnWithErrno { value: NEG1, errno: 10 }
+            StubOutcome::ReturnWithErrno {
+                value: NEG1,
+                errno: 10
+            }
         );
         call(&reg, "gethostname", &[BASE, 64], &mut mem);
         assert_eq!(mem.read_cstring(BASE, 64).unwrap(), "localhost");
@@ -425,8 +463,14 @@ mod tests {
     #[test]
     fn signal_returns_previous() {
         let (reg, mut mem) = setup();
-        assert_eq!(call(&reg, "signal", &[13, 1], &mut mem), StubOutcome::Return(0));
-        assert_eq!(call(&reg, "signal", &[13, 0], &mut mem), StubOutcome::Return(1));
+        assert_eq!(
+            call(&reg, "signal", &[13, 1], &mut mem),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&reg, "signal", &[13, 0], &mut mem),
+            StubOutcome::Return(1)
+        );
     }
 
     #[test]
@@ -434,8 +478,13 @@ mod tests {
         let (reg, mut mem) = setup();
         mem.write_u64(BASE, 1_700_000_000).unwrap();
         // 2023-11-14 22:13:20 UTC, Tuesday, yday 317
-        assert_eq!(call(&reg, "gmtime_r", &[BASE, BASE + 64], &mut mem), StubOutcome::Return(BASE + 64));
-        let f: Vec<u32> = (0..9).map(|i| mem.read_u32(BASE + 64 + 4 * i).unwrap()).collect();
+        assert_eq!(
+            call(&reg, "gmtime_r", &[BASE, BASE + 64], &mut mem),
+            StubOutcome::Return(BASE + 64)
+        );
+        let f: Vec<u32> = (0..9)
+            .map(|i| mem.read_u32(BASE + 64 + 4 * i).unwrap())
+            .collect();
         assert_eq!(f, vec![20, 13, 22, 14, 10, 123, 2, 317, 0]);
     }
 
@@ -445,15 +494,26 @@ mod tests {
         mem.write_bytes(BASE, b",a,,bc,\0").unwrap();
         mem.write_bytes(BASE + 0x100, b",\0").unwrap();
         let save = BASE + 0x200;
-        let StubOutcome::Return(t1) = call(&reg, "strtok_r", &[BASE, BASE + 0x100, save], &mut mem) else { panic!() };
+        let StubOutcome::Return(t1) = call(&reg, "strtok_r", &[BASE, BASE + 0x100, save], &mut mem)
+        else {
+            panic!()
+        };
         assert_eq!(mem.read_cstring(t1, 16).unwrap(), "a");
-        let StubOutcome::Return(t2) = call(&reg, "strtok_r", &[0, BASE + 0x100, save], &mut mem) else { panic!() };
+        let StubOutcome::Return(t2) = call(&reg, "strtok_r", &[0, BASE + 0x100, save], &mut mem)
+        else {
+            panic!()
+        };
         assert_eq!(mem.read_cstring(t2, 16).unwrap(), "bc");
-        assert_eq!(call(&reg, "strtok_r", &[0, BASE + 0x100, save], &mut mem), StubOutcome::Return(0));
+        assert_eq!(
+            call(&reg, "strtok_r", &[0, BASE + 0x100, save], &mut mem),
+            StubOutcome::Return(0)
+        );
 
         let p = BASE + 0x300;
         mem.write_bytes(p, b"/usr/lib/foo.txt//\0").unwrap();
-        let StubOutcome::Return(b) = call(&reg, "basename", &[p], &mut mem) else { panic!() };
+        let StubOutcome::Return(b) = call(&reg, "basename", &[p], &mut mem) else {
+            panic!()
+        };
         assert_eq!(mem.read_cstring(b, 16).unwrap(), "foo.txt");
     }
 

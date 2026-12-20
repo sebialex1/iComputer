@@ -328,11 +328,9 @@ impl Machine {
     }
 
     fn queue_is_idle(&self, queue: u64) -> bool {
-        self.threads
-            .dispatch
-            .queues
-            .get(&queue)
-            .is_some_and(|q| q.pending.is_empty() && !q.exclusive && (q.concurrent || q.running == 0))
+        self.threads.dispatch.queues.get(&queue).is_some_and(|q| {
+            q.pending.is_empty() && !q.exclusive && (q.concurrent || q.running == 0)
+        })
     }
 
     pub(super) fn dispatch_extra_call(
@@ -373,14 +371,15 @@ impl Machine {
                     queue
                 }
             }
-            "dispatch_queue_get_label" => self
-                .threads
-                .dispatch
-                .queues
-                .get(&a)
-                .map_or(0, |q| q.label),
-            "dispatch_retain" | "dispatch_release" | "dispatch_suspend" | "dispatch_resume"
-            | "dispatch_set_target_queue" | "dispatch_activate" => 0,
+            "dispatch_queue_get_label" => {
+                self.threads.dispatch.queues.get(&a).map_or(0, |q| q.label)
+            }
+            "dispatch_retain"
+            | "dispatch_release"
+            | "dispatch_suspend"
+            | "dispatch_resume"
+            | "dispatch_set_target_queue"
+            | "dispatch_activate" => 0,
             "dispatch_async" | "dispatch_barrier_async" => {
                 self.dispatch_submit_block(a, b, 0, op.contains("barrier"), 0)
             }
@@ -421,7 +420,9 @@ impl Machine {
                 self.dispatch_enqueue(b, item, None);
                 0
             }
-            "dispatch_sync" | "dispatch_barrier_sync" | "dispatch_sync_f"
+            "dispatch_sync"
+            | "dispatch_barrier_sync"
+            | "dispatch_sync_f"
             | "dispatch_barrier_sync_f" => {
                 let (func, ctx) = if op.ends_with("_f") {
                     (c, b)
@@ -520,7 +521,10 @@ impl Machine {
                 let Some(handle) = self.dispatch_handle() else {
                     return Ok(Extra::Status(0));
                 };
-                self.threads.dispatch.groups.insert(handle, Group::default());
+                self.threads
+                    .dispatch
+                    .groups
+                    .insert(handle, Group::default());
                 handle
             }
             "dispatch_group_enter" => {

@@ -209,7 +209,11 @@ pub(super) fn range_of(hay: &str, needle: &str, opts: CompareOptions) -> Option<
     let matches_at = |i: usize| n.iter().enumerate().all(|(k, &c)| lower(h[i + k]) == c);
     let last = h.len() - n.len();
     let start = if opts.anchored {
-        if opts.backwards { last } else { 0 }
+        if opts.backwards {
+            last
+        } else {
+            0
+        }
     } else {
         usize::MAX
     };
@@ -300,7 +304,10 @@ pub(super) fn encode(text: &str, encoding: u64) -> Option<Vec<u8>> {
     match encoding {
         UTF8 => Some(text.as_bytes().to_vec()),
         ASCII => text.is_ascii().then(|| text.as_bytes().to_vec()),
-        ISO_LATIN_1 => text.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect(),
+        ISO_LATIN_1 => text
+            .chars()
+            .map(|c| u8::try_from(u32::from(c)).ok())
+            .collect(),
         10 => {
             let mut v = vec![0xff, 0xfe];
             v.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -316,7 +323,9 @@ pub(super) fn encode(text: &str, encoding: u64) -> Option<Vec<u8>> {
 pub(super) fn decode(bytes: &[u8], encoding: u64) -> Option<String> {
     match encoding {
         UTF8 => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        ASCII => bytes.is_ascii().then(|| bytes.iter().map(|&b| b as char).collect()),
+        ASCII => bytes
+            .is_ascii()
+            .then(|| bytes.iter().map(|&b| b as char).collect()),
         ISO_LATIN_1 => Some(bytes.iter().map(|&b| b as char).collect()),
         10 | 0x9000_0100 | 0x9400_0100 => {
             let (mut big, mut body) = (encoding == 0x9400_0100, bytes);
@@ -334,9 +343,15 @@ pub(super) fn decode(bytes: &[u8], encoding: u64) -> Option<String> {
                 return None;
             }
             let units = body.chunks_exact(2).map(|c| {
-                if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }
+                if big {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
             });
-            char::decode_utf16(units).collect::<Result<String, _>>().ok()
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()
         }
         _ => None,
     }
@@ -430,12 +445,21 @@ mod tests {
         let none = CompareOptions::default();
         let ci = CompareOptions::from_bits(1);
         assert_eq!(range_of("a\u{1F600}bcb", "b", none), Some((3, 1)));
-        assert_eq!(range_of("a\u{1F600}bcb", "b", CompareOptions::from_bits(4)), Some((5, 1)));
+        assert_eq!(
+            range_of("a\u{1F600}bcb", "b", CompareOptions::from_bits(4)),
+            Some((5, 1))
+        );
         assert_eq!(range_of("Hello", "LL", ci), Some((2, 2)));
         assert_eq!(range_of("Hello", "LL", none), None);
-        assert_eq!(range_of("Hello", "he", CompareOptions::from_bits(9)), Some((0, 2)));
+        assert_eq!(
+            range_of("Hello", "he", CompareOptions::from_bits(9)),
+            Some((0, 2))
+        );
         assert_eq!(range_of("Hello", "lo", CompareOptions::from_bits(8)), None);
-        assert_eq!(range_of("Hello", "LO", CompareOptions::from_bits(13)), Some((3, 2)));
+        assert_eq!(
+            range_of("Hello", "LO", CompareOptions::from_bits(13)),
+            Some((3, 2))
+        );
         assert_eq!(range_of("Hello", "", none), None);
     }
 
@@ -474,7 +498,13 @@ mod tests {
 
     #[test]
     fn base64_and_subdata() {
-        for (raw, enc) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")] {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ] {
             assert_eq!(base64_encode(raw.as_bytes()), enc);
             assert_eq!(base64_decode(enc, false).unwrap(), raw.as_bytes());
         }

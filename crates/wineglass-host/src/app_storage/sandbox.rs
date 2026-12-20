@@ -170,7 +170,12 @@ impl Sandbox {
         }
         let rest = vpath.strip_prefix("/home").ok_or(ENOENT)?;
         let rest = match rest {
-            "" | "/" => return Ok(Resolved { host: None, depth: 0 }),
+            "" | "/" => {
+                return Ok(Resolved {
+                    host: None,
+                    depth: 0,
+                })
+            }
             r => r.strip_prefix('/').ok_or(ENOENT)?,
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
@@ -204,13 +209,22 @@ impl Sandbox {
                 }
             }
         }
-        Ok(Resolved { host: Some(host), depth: parts.len() })
+        Ok(Resolved {
+            host: Some(host),
+            depth: parts.len(),
+        })
     }
 
     pub fn stat(&self, vpath: &str) -> Result<Meta> {
         let r = self.resolve(vpath)?;
         let Some(p) = r.host else {
-            return Ok(Meta { kind: Kind::Dir, size: 0, ino: 1, mtime: 0, mtime_nsec: 0 });
+            return Ok(Meta {
+                kind: Kind::Dir,
+                size: 0,
+                ino: 1,
+                mtime: 0,
+                mtime_nsec: 0,
+            });
         };
         let m = fs::symlink_metadata(&p).map_err(host_err)?;
         if m.file_type().is_symlink() {
@@ -222,7 +236,11 @@ impl Sandbox {
     pub fn open(&self, vpath: &str, o: OpenOpts) -> Result<Opened> {
         let r = self.resolve(vpath)?;
         let Some(p) = r.host else {
-            return if o.write || o.create || o.trunc { Err(EISDIR) } else { Ok(Opened::Dir) };
+            return if o.write || o.create || o.trunc {
+                Err(EISDIR)
+            } else {
+                Ok(Opened::Dir)
+            };
         };
         match fs::symlink_metadata(&p) {
             Ok(m) if m.file_type().is_symlink() => return Err(ELOOP),
@@ -294,7 +312,11 @@ impl Sandbox {
         let r = self.resolve(vpath)?;
         match r.host {
             Some(p) if r.depth >= 2 => {
-                if fs::symlink_metadata(&p).map_err(host)?.file_type().is_symlink() {
+                if fs::symlink_metadata(&p)
+                    .map_err(host)?
+                    .file_type()
+                    .is_symlink()
+                {
                     return Err(ENOTDIR);
                 }
                 fs::remove_dir(&p).map_err(host)
@@ -316,11 +338,17 @@ impl Sandbox {
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (a, b) = (self.resolve(from)?, self.resolve(to)?);
-        let (Some(pa), Some(pb)) = (a.host, b.host) else { return Err(EACCES) };
+        let (Some(pa), Some(pb)) = (a.host, b.host) else {
+            return Err(EACCES);
+        };
         if a.depth < 2 || b.depth < 2 {
             return Err(EACCES);
         }
-        if fs::symlink_metadata(&pa).map_err(host_err)?.file_type().is_symlink() {
+        if fs::symlink_metadata(&pa)
+            .map_err(host_err)?
+            .file_type()
+            .is_symlink()
+        {
             return Err(ELOOP);
         }
         if let Ok(m) = fs::symlink_metadata(&pb) {
@@ -335,7 +363,13 @@ impl Sandbox {
         if len > MAX_FILE_BYTES {
             return Err(EFBIG);
         }
-        match self.open(vpath, OpenOpts { write: true, ..Default::default() })? {
+        match self.open(
+            vpath,
+            OpenOpts {
+                write: true,
+                ..Default::default()
+            },
+        )? {
             Opened::File(f) => f.set_len(len).map_err(host),
             Opened::Dir => Err(EISDIR),
         }
@@ -358,8 +392,13 @@ impl Sandbox {
         let mut out = Vec::new();
         for e in fs::read_dir(&p).map_err(host)? {
             let e = e.map_err(host)?;
-            let Ok(name) = e.file_name().into_string() else { continue };
-            if name.get(..11).is_some_and(|p| p.eq_ignore_ascii_case(".wineglass-")) {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if name
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(".wineglass-"))
+            {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
@@ -410,7 +449,12 @@ mod tests {
         }
     }
     fn rw() -> OpenOpts {
-        OpenOpts { read: true, write: true, create: true, ..Default::default() }
+        OpenOpts {
+            read: true,
+            write: true,
+            create: true,
+            ..Default::default()
+        }
     }
     fn file(o: Opened) -> File {
         match o {
@@ -427,21 +471,70 @@ mod tests {
         f.write_at(b"hello", 0).unwrap();
         assert_eq!(s.stat("/home/Documents/a.txt").unwrap().size, 5);
         assert_eq!(
-            s.open("/home/Documents/a.txt", OpenOpts { create: true, excl: true, write: true, ..Default::default() }).err(),
+            s.open(
+                "/home/Documents/a.txt",
+                OpenOpts {
+                    create: true,
+                    excl: true,
+                    write: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
             Some(EEXIST)
         );
-        let mut f = file(s.open("/home/Documents/a.txt", OpenOpts { write: true, append: true, ..Default::default() }).unwrap());
+        let mut f = file(
+            s.open(
+                "/home/Documents/a.txt",
+                OpenOpts {
+                    write: true,
+                    append: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         f.write_all(b"!").unwrap();
-        let mut g = file(s.open("/home/Documents/a.txt", OpenOpts { read: true, ..Default::default() }).unwrap());
+        let mut g = file(
+            s.open(
+                "/home/Documents/a.txt",
+                OpenOpts {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         let mut v = String::new();
         g.read_to_string(&mut v).unwrap();
         assert_eq!(v, "hello!");
-        s.open("/home/Documents/a.txt", OpenOpts { write: true, trunc: true, ..Default::default() }).unwrap();
+        s.open(
+            "/home/Documents/a.txt",
+            OpenOpts {
+                write: true,
+                trunc: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(s.stat("/home/Documents/a.txt").unwrap().size, 0);
-        assert_eq!(s.open("/home/Documents/nope", OpenOpts { read: true, ..Default::default() }).err(), Some(ENOENT));
+        assert_eq!(
+            s.open(
+                "/home/Documents/nope",
+                OpenOpts {
+                    read: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(ENOENT)
+        );
         s.truncate("/home/Documents/a.txt", 10).unwrap();
         assert_eq!(s.stat("/home/Documents/a.txt").unwrap().size, 10);
-        assert_eq!(s.truncate("/home/Documents/a.txt", MAX_FILE_BYTES + 1), Err(EFBIG));
+        assert_eq!(
+            s.truncate("/home/Documents/a.txt", MAX_FILE_BYTES + 1),
+            Err(EFBIG)
+        );
     }
 
     #[test]
@@ -454,7 +547,10 @@ mod tests {
         s.open("/home/Documents/d/f", rw()).unwrap();
         s.rename("/home/Documents/d/f", "/home/tmp/g").unwrap();
         assert_eq!(s.stat("/home/Documents/d/f").err(), Some(ENOENT));
-        assert_eq!(s.readdir("/home/tmp").unwrap(), vec![("g".into(), Kind::File)]);
+        assert_eq!(
+            s.readdir("/home/tmp").unwrap(),
+            vec![("g".into(), Kind::File)]
+        );
         assert_eq!(s.readdir("/home").unwrap().len(), 3);
         s.mkdir("/home/Documents/d/e").unwrap();
         assert_eq!(s.rmdir("/home/Documents/d"), Err(ENOTEMPTY));
@@ -469,8 +565,21 @@ mod tests {
         assert_eq!(s.rename("/home/Documents", "/home/zzz"), Err(ENOENT));
         assert_eq!(s.rename("/home/Documents", "/home/tmp/x"), Err(EACCES));
         assert_eq!(s.open("/home/new", rw()).err(), Some(ENOENT));
-        assert_eq!(s.open("/home/Documents", OpenOpts { write: true, ..Default::default() }).err(), Some(EISDIR));
-        assert!(matches!(s.open("/home/Documents", OpenOpts::default()), Ok(Opened::Dir)));
+        assert_eq!(
+            s.open(
+                "/home/Documents",
+                OpenOpts {
+                    write: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(EISDIR)
+        );
+        assert!(matches!(
+            s.open("/home/Documents", OpenOpts::default()),
+            Ok(Opened::Dir)
+        ));
     }
 
     #[test]
@@ -518,13 +627,40 @@ mod tests {
         symlink(out.join("target"), docs.join("filelink")).unwrap();
         symlink(t.0.join("nonexistent"), docs.join("dangling")).unwrap();
         // Directory symlink as an ancestor.
-        assert_eq!(s.open("/home/Documents/dirlink/target", OpenOpts { read: true, ..Default::default() }).err(), Some(ELOOP));
-        assert_eq!(s.open("/home/Documents/dirlink/new", rw()).err(), Some(ELOOP));
+        assert_eq!(
+            s.open(
+                "/home/Documents/dirlink/target",
+                OpenOpts {
+                    read: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(ELOOP)
+        );
+        assert_eq!(
+            s.open("/home/Documents/dirlink/new", rw()).err(),
+            Some(ELOOP)
+        );
         assert_eq!(s.mkdir("/home/Documents/dirlink/m"), Err(ELOOP));
         assert!(s.readdir("/home/Documents/dirlink").is_err());
         // File symlink / dangling symlink as the final component, create too.
-        for p in ["/home/Documents/filelink", "/home/Documents/dangling", "/home/Documents/dirlink"] {
-            assert!(s.open(p, OpenOpts { read: true, ..Default::default() }).is_err(), "{p}");
+        for p in [
+            "/home/Documents/filelink",
+            "/home/Documents/dangling",
+            "/home/Documents/dirlink",
+        ] {
+            assert!(
+                s.open(
+                    p,
+                    OpenOpts {
+                        read: true,
+                        ..Default::default()
+                    }
+                )
+                .is_err(),
+                "{p}"
+            );
             assert!(s.open(p, rw()).is_err(), "{p}");
             assert!(s.stat(p).is_err(), "{p}");
             assert!(s.truncate(p, 0).is_err(), "{p}");
@@ -540,7 +676,17 @@ mod tests {
         fs::remove_dir_all(t.0.join("app/tmp")).unwrap();
         symlink(&out, t.0.join("app/tmp")).unwrap();
         assert!(Sandbox::new(t.0.join("app")).is_err());
-        assert_eq!(s.open("/home/tmp/target", OpenOpts { read: true, ..Default::default() }).err(), Some(ELOOP));
+        assert_eq!(
+            s.open(
+                "/home/tmp/target",
+                OpenOpts {
+                    read: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(ELOOP)
+        );
         // Unlinking a planted link removes only the link.
         s.unlink("/home/Documents/filelink").unwrap();
         assert!(out.join("target").exists());
@@ -552,7 +698,17 @@ mod tests {
         let s = Sandbox::new(t.0.join("app")).unwrap();
         let p = std::ffi::CString::new(t.0.join("app/Documents/fifo").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
-        assert_eq!(s.open("/home/Documents/fifo", OpenOpts { read: true, ..Default::default() }).err(), Some(EACCES));
+        assert_eq!(
+            s.open(
+                "/home/Documents/fifo",
+                OpenOpts {
+                    read: true,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(EACCES)
+        );
         assert!(s.readdir("/home/Documents").unwrap().is_empty());
     }
 }

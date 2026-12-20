@@ -73,7 +73,10 @@ pub(super) fn install(reg: &mut StubRegistry) {
             StubOutcome::Return(0)
         }),
     );
-    add("freeifaddrs", stub_handler(|_, _, _| StubOutcome::Return(0)));
+    add(
+        "freeifaddrs",
+        stub_handler(|_, _, _| StubOutcome::Return(0)),
+    );
     add(
         "if_nametoindex",
         stub_handler(|_, _, _| StubOutcome::ReturnWithErrno {
@@ -81,7 +84,10 @@ pub(super) fn install(reg: &mut StubRegistry) {
             errno: ENXIO,
         }),
     );
-    add("if_indextoname", stub_handler(|_, _, _| StubOutcome::Return(0)));
+    add(
+        "if_indextoname",
+        stub_handler(|_, _, _| StubOutcome::Return(0)),
+    );
     // OpenSSL's OPENSSL_issetugid() gates getenv(OPENSSL_CONF/SSL_CERT_*);
     // the guest is never setuid.
     add("issetugid", stub_handler(|_, _, _| StubOutcome::Return(0)));
@@ -126,7 +132,12 @@ pub(super) fn install(reg: &mut StubRegistry) {
 mod tests {
     use super::*;
 
-    fn call(reg: &mut StubRegistry, mem: &mut GuestMemory, name: &str, args: [u64; 8]) -> StubOutcome {
+    fn call(
+        reg: &mut StubRegistry,
+        mem: &mut GuestMemory,
+        name: &str,
+        args: [u64; 8],
+    ) -> StubOutcome {
         reg.dispatch(name, args, 0, 0, 0, mem)
             .unwrap_or_else(|| panic!("missing {name}"))
     }
@@ -144,7 +155,10 @@ mod tests {
         let (mut reg, mut mem) = setup();
         assert_eq!(call(&mut reg, &mut mem, "bind", [0; 8]), fail(EACCES));
         assert_eq!(call(&mut reg, &mut mem, "listen", [0; 8]), fail(EACCES));
-        assert_eq!(call(&mut reg, &mut mem, "socketpair", [0; 8]), fail(EAFNOSUPPORT));
+        assert_eq!(
+            call(&mut reg, &mut mem, "socketpair", [0; 8]),
+            fail(EAFNOSUPPORT)
+        );
         assert_eq!(call(&mut reg, &mut mem, "sendto", [0; 8]), fail(ENOTSUP));
         assert_eq!(call(&mut reg, &mut mem, "ioctl", [0; 8]), fail(ENOTTY));
     }
@@ -155,7 +169,10 @@ mod tests {
         mem.write_u64(0x1000, 0xdead).unwrap();
         let mut args = [0; 8];
         args[0] = 0x1000;
-        assert_eq!(call(&mut reg, &mut mem, "getifaddrs", args), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut reg, &mut mem, "getifaddrs", args),
+            StubOutcome::Return(0)
+        );
         assert_eq!(mem.read_u64(0x1000).unwrap(), 0);
     }
 
@@ -171,19 +188,31 @@ mod tests {
             mem.read_cstring(ptr, 128).unwrap(),
             "nodename nor servname provided, or not known"
         );
-        assert_eq!(call(&mut reg, &mut mem, "gai_strerror", args), StubOutcome::Return(ptr));
+        assert_eq!(
+            call(&mut reg, &mut mem, "gai_strerror", args),
+            StubOutcome::Return(ptr)
+        );
     }
 
     #[test]
     fn openssl_probes_are_benign() {
         let (mut reg, mut mem) = setup();
-        assert_eq!(call(&mut reg, &mut mem, "issetugid", [0; 8]), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut reg, &mut mem, "issetugid", [0; 8]),
+            StubOutcome::Return(0)
+        );
         mem.write_u32(0x1000, 0xffff).unwrap();
         let mut args = [0; 8];
         args[2] = 0x1000;
-        assert_eq!(call(&mut reg, &mut mem, "sigprocmask", args), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut reg, &mut mem, "sigprocmask", args),
+            StubOutcome::Return(0)
+        );
         assert_eq!(mem.read_u32(0x1000).unwrap(), 0);
-        assert_eq!(call(&mut reg, &mut mem, "pthread_sigmask", [0; 8]), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut reg, &mut mem, "pthread_sigmask", [0; 8]),
+            StubOutcome::Return(0)
+        );
     }
 
     #[test]
@@ -192,6 +221,9 @@ mod tests {
         reg.register("bind", stub_handler(|_, _, _| StubOutcome::Return(7)));
         install(&mut reg);
         let mut mem = GuestMemory::new();
-        assert_eq!(call(&mut reg, &mut mem, "bind", [0; 8]), StubOutcome::Return(7));
+        assert_eq!(
+            call(&mut reg, &mut mem, "bind", [0; 8]),
+            StubOutcome::Return(7)
+        );
     }
 }

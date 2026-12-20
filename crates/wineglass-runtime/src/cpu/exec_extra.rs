@@ -61,10 +61,14 @@ pub(super) mod testkit {
     }
     /// Build a u128 from 32-bit lanes (lane 0 first).
     pub fn s4(l: [u32; 4]) -> u128 {
-        l.iter().enumerate().fold(0, |a, (i, &x)| a | (x as u128) << (32 * i))
+        l.iter()
+            .enumerate()
+            .fold(0, |a, (i, &x)| a | (x as u128) << (32 * i))
     }
     pub fn h8(l: [u16; 8]) -> u128 {
-        l.iter().enumerate().fold(0, |a, (i, &x)| a | (x as u128) << (16 * i))
+        l.iter()
+            .enumerate()
+            .fold(0, |a, (i, &x)| a | (x as u128) << (16 * i))
     }
     pub fn b16(l: [u8; 16]) -> u128 {
         u128::from_le_bytes(l)

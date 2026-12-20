@@ -48,7 +48,11 @@ impl Machine {
         // DC ZVA, Xt: zero one 64-byte block (DCZID_EL0 reports 64 bytes).
         if w & 0xffff_ffe0 == 0xd50b_7420 {
             let addr = self.cpu.read(w & 31) & !63;
-            return Some(self.memory.write_bytes(addr, &[0u8; 64]).map_err(Into::into));
+            return Some(
+                self.memory
+                    .write_bytes(addr, &[0u8; 64])
+                    .map_err(Into::into),
+            );
         }
         // Other cache maintenance (DC/IC): no caches to maintain.
         if w & 0xfff8_0000 == 0xd508_0000 && (w >> 12) & 15 == 7 {

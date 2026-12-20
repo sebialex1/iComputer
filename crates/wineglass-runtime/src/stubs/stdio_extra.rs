@@ -7,10 +7,10 @@ use super::{
     StubRegistry,
 };
 
-#[path = "printf.rs"]
-pub(super) mod printf;
 #[path = "math_extra.rs"]
 pub(super) mod math_extra;
+#[path = "printf.rs"]
+pub(super) mod printf;
 
 const MAX_TEXT: usize = 4096;
 const FAIL: u64 = u64::MAX;
@@ -26,7 +26,10 @@ fn is_std(fp: u64) -> bool {
 fn log(fp: u64, bytes: &[u8]) {
     if is_std(fp) {
         let n = bytes.len().min(MAX_TEXT);
-        eprintln!("[guest-stdio] {}", String::from_utf8_lossy(&bytes[..n]).trim_end());
+        eprintln!(
+            "[guest-stdio] {}",
+            String::from_utf8_lossy(&bytes[..n]).trim_end()
+        );
     }
 }
 
@@ -109,7 +112,13 @@ pub(super) fn install(reg: &mut StubRegistry) {
 mod tests {
     use super::*;
 
-    fn call(reg: &mut StubRegistry, mem: &mut GuestMemory, n: &str, a: [u64; 8], sp: u64) -> StubOutcome {
+    fn call(
+        reg: &mut StubRegistry,
+        mem: &mut GuestMemory,
+        n: &str,
+        a: [u64; 8],
+        sp: u64,
+    ) -> StubOutcome {
         reg.dispatch(n, a, 0, 0, sp, mem).unwrap()
     }
 
@@ -120,13 +129,52 @@ mod tests {
         mem.map_region(0x1000, 0x2000);
         mem.write_bytes(0x1000, b"n=%d\0").unwrap();
         mem.write_u64(0x1800, 7).unwrap();
-        assert_eq!(call(&mut reg, &mut mem, "fprintf", [2, 0x1000, 0, 0, 0, 0, 0, 0], 0x1800), StubOutcome::Return(3));
-        assert_eq!(call(&mut reg, &mut mem, "fputs", [0x1000, 9, 0, 0, 0, 0, 0, 0], 0), StubOutcome::Return(4));
-        assert_eq!(call(&mut reg, &mut mem, "fflush", [0; 8], 0), StubOutcome::Return(0));
-        assert_eq!(call(&mut reg, &mut mem, "remove", [0x1000, 0, 0, 0, 0, 0, 0, 0], 0), err(2));
+        assert_eq!(
+            call(
+                &mut reg,
+                &mut mem,
+                "fprintf",
+                [2, 0x1000, 0, 0, 0, 0, 0, 0],
+                0x1800
+            ),
+            StubOutcome::Return(3)
+        );
+        assert_eq!(
+            call(
+                &mut reg,
+                &mut mem,
+                "fputs",
+                [0x1000, 9, 0, 0, 0, 0, 0, 0],
+                0
+            ),
+            StubOutcome::Return(4)
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "fflush", [0; 8], 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(
+                &mut reg,
+                &mut mem,
+                "remove",
+                [0x1000, 0, 0, 0, 0, 0, 0, 0],
+                0
+            ),
+            err(2)
+        );
         assert_eq!(call(&mut reg, &mut mem, "tcgetattr", [0; 8], 0), err(25));
-        assert_eq!(call(&mut reg, &mut mem, "dup2", [1, 5, 0, 0, 0, 0, 0, 0], 0), StubOutcome::Return(5));
-        assert_eq!(call(&mut reg, &mut mem, "dup2", [77, 5, 0, 0, 0, 0, 0, 0], 0), err(9));
-        assert_eq!(call(&mut reg, &mut mem, "gzopen", [0; 8], 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut reg, &mut mem, "dup2", [1, 5, 0, 0, 0, 0, 0, 0], 0),
+            StubOutcome::Return(5)
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "dup2", [77, 5, 0, 0, 0, 0, 0, 0], 0),
+            err(9)
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "gzopen", [0; 8], 0),
+            StubOutcome::Return(0)
+        );
     }
 }

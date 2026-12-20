@@ -838,7 +838,8 @@ mod tests {
             .flat_map(f32::to_le_bytes)
             .collect();
         m.write_bytes(ptr, &b).unwrap();
-        tx.try_push(&a.finish_render(id, 0, &mut m).unwrap()).unwrap();
+        tx.try_push(&a.finish_render(id, 0, &mut m).unwrap())
+            .unwrap();
         // Device asks for 5 frames, only 2 are queued: tail must be exact zeros.
         let mut out = [9.0f32; 10];
         let r = rx.read_into(&mut out).unwrap();

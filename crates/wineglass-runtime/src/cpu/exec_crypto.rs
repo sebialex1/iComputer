@@ -51,7 +51,11 @@ const fn build_inv() -> [u8; 256] {
 const INV_SBOX: [u8; 256] = build_inv();
 
 fn mix_columns(s: &mut [u8; 16], inverse: bool) {
-    let m: [u8; 4] = if inverse { [14, 11, 13, 9] } else { [2, 3, 1, 1] };
+    let m: [u8; 4] = if inverse {
+        [14, 11, 13, 9]
+    } else {
+        [2, 3, 1, 1]
+    };
     for c in 0..4 {
         let col = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
         for r in 0..4 {
@@ -68,17 +72,28 @@ fn ror(x: u32, n: u32) -> u32 {
     x.rotate_right(n)
 }
 fn words(v: u128) -> [u32; 4] {
-    [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
+    [
+        v as u32,
+        (v >> 32) as u32,
+        (v >> 64) as u32,
+        (v >> 96) as u32,
+    ]
 }
 fn unwords(w: [u32; 4]) -> u128 {
-    w.iter().enumerate().fold(0, |a, (i, &x)| a | (x as u128) << (32 * i))
+    w.iter()
+        .enumerate()
+        .fold(0, |a, (i, &x)| a | (x as u128) << (32 * i))
 }
 
 fn crc32(mut crc: u32, data: u64, bytes: usize, poly: u32) -> u32 {
     for i in 0..bytes {
         crc ^= ((data >> (8 * i)) & 0xff) as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ poly } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ poly
+            } else {
+                crc >> 1
+            };
         }
     }
     crc
@@ -96,7 +111,11 @@ fn clmul64(a: u64, b: u64) -> u128 {
 
 impl CpuState {
     pub(super) fn exec_crypto(&mut self, w: u32) -> Option<()> {
-        let (rd, rn, rm) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+        let (rd, rn, rm) = (
+            (w & 31) as usize,
+            ((w >> 5) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+        );
         // AESE/AESD/AESMC/AESIMC
         if w & 0xffff_cc00 == 0x4e28_4800 {
             let op = (w >> 12) & 3;
@@ -109,8 +128,16 @@ impl CpuState {
                 let old = s;
                 for i in 0..16 {
                     let (c, r) = (i / 4, i % 4);
-                    let src = if op == 0 { 4 * ((c + r) % 4) + r } else { 4 * ((c + 4 - r) % 4) + r };
-                    s[i] = if op == 0 { SBOX[old[src] as usize] } else { INV_SBOX[old[src] as usize] };
+                    let src = if op == 0 {
+                        4 * ((c + r) % 4) + r
+                    } else {
+                        4 * ((c + 4 - r) % 4) + r
+                    };
+                    s[i] = if op == 0 {
+                        SBOX[old[src] as usize]
+                    } else {
+                        INV_SBOX[old[src] as usize]
+                    };
                 }
             } else {
                 let mut t = self.get_q(rn).to_le_bytes();
@@ -137,7 +164,10 @@ impl CpuState {
                             1 => x[1] ^ x[2] ^ x[3],
                             _ => (x[1] & x[2]) ^ (x[1] & x[3]) ^ (x[2] & x[3]),
                         };
-                        y = y.wrapping_add(x[0].rotate_left(5)).wrapping_add(t).wrapping_add(wv[e]);
+                        y = y
+                            .wrapping_add(x[0].rotate_left(5))
+                            .wrapping_add(t)
+                            .wrapping_add(wv[e]);
                         x[1] = x[1].rotate_left(30);
                         let out = x[3];
                         x = [y, x[0], x[1], x[2]];
@@ -152,7 +182,11 @@ impl CpuState {
                 }
                 4 | 5 => {
                     // SHA256H / SHA256H2
-                    let (mut x, mut y) = if op == 4 { (words(d), words(n)) } else { (words(n), words(d)) };
+                    let (mut x, mut y) = if op == 4 {
+                        (words(d), words(n))
+                    } else {
+                        (words(n), words(d))
+                    };
                     let wv = words(m);
                     for e in 0..4 {
                         let chs = (y[0] & y[1]) ^ (!y[0] & y[2]);
@@ -242,8 +276,17 @@ impl CpuState {
             if (w >> 31) != u32::from(sz == 3) {
                 return None;
             }
-            let poly = if w & (1 << 12) != 0 { 0x82f6_3b78 } else { 0xedb8_8320 };
-            let r = crc32(self.read((w >> 5) & 31) as u32, self.read((w >> 16) & 31), 1 << sz, poly);
+            let poly = if w & (1 << 12) != 0 {
+                0x82f6_3b78
+            } else {
+                0xedb8_8320
+            };
+            let r = crc32(
+                self.read((w >> 5) & 31) as u32,
+                self.read((w >> 16) & 31),
+                1 << sz,
+                poly,
+            );
             self.write(w & 31, u64::from(r));
             return Some(());
         }
@@ -251,7 +294,11 @@ impl CpuState {
         if w & 0xffc0_8000 == 0xce00_0000 {
             let ra = ((w >> 10) & 31) as usize;
             let (n, m, a) = (self.get_q(rn), self.get_q(rm), self.get_q(ra));
-            let r = if w & (1 << 21) == 0 { n ^ m ^ a } else { n ^ (m & !a) };
+            let r = if w & (1 << 21) == 0 {
+                n ^ m ^ a
+            } else {
+                n ^ (m & !a)
+            };
             self.set_q(rd, r);
             return Some(());
         }
@@ -281,15 +328,27 @@ mod tests {
     #[test]
     fn exec_crypto_aes_fips197_round1() {
         let mut m = machine();
-        let state: [u8; 16] = [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34];
-        let key: [u8; 16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c];
+        let state: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
         set_q(&mut m, 0, b16(state));
         set_q(&mut m, 1, b16(key));
         run(&mut m, 0x4e28_4820); // aese v0.16b, v1.16b
-        let sr = [0xd4, 0xbf, 0x5d, 0x30, 0xe0, 0xb4, 0x52, 0xae, 0xb8, 0x41, 0x11, 0xf1, 0x1e, 0x27, 0x98, 0xe5];
+        let sr = [
+            0xd4, 0xbf, 0x5d, 0x30, 0xe0, 0xb4, 0x52, 0xae, 0xb8, 0x41, 0x11, 0xf1, 0x1e, 0x27,
+            0x98, 0xe5,
+        ];
         assert_eq!(q(&m, 0), b16(sr));
         run(&mut m, 0x4e28_6800); // aesmc v0.16b, v0.16b
-        let mc = [0x04, 0x66, 0x81, 0xe5, 0xe0, 0xcb, 0x19, 0x9a, 0x48, 0xf8, 0xd3, 0x7a, 0x28, 0x06, 0x26, 0x4c];
+        let mc = [
+            0x04, 0x66, 0x81, 0xe5, 0xe0, 0xcb, 0x19, 0x9a, 0x48, 0xf8, 0xd3, 0x7a, 0x28, 0x06,
+            0x26, 0x4c,
+        ];
         assert_eq!(q(&m, 0), b16(mc));
         run(&mut m, 0x4e28_7800); // aesimc v0.16b, v0.16b
         assert_eq!(q(&m, 0), b16(sr));

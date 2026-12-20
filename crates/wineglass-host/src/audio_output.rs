@@ -362,7 +362,8 @@ pub mod sizing {
         now_ns: i64,
         sample_rate: i64,
     ) -> i64 {
-        let elapsed_frames = (now_ns.saturating_sub(time_ns)).saturating_mul(sample_rate) / 1_000_000_000;
+        let elapsed_frames =
+            (now_ns.saturating_sub(time_ns)).saturating_mul(sample_rate) / 1_000_000_000;
         frames_written
             .saturating_sub(position.saturating_add(elapsed_frames))
             .max(0)
@@ -404,8 +405,14 @@ pub mod sizing {
         #[test]
         fn latency_extrapolates_and_clamps() {
             // 48 kHz, 10 ms after the timestamp 480 more frames were played.
-            assert_eq!(output_latency_frames(10_000, 9_000, 0, 10_000_000, 48_000), 520);
-            assert_eq!(output_latency_frames(10_000, 9_900, 0, 100_000_000, 48_000), 0);
+            assert_eq!(
+                output_latency_frames(10_000, 9_000, 0, 10_000_000, 48_000),
+                520
+            );
+            assert_eq!(
+                output_latency_frames(10_000, 9_900, 0, 100_000_000, 48_000),
+                0
+            );
         }
     }
 }

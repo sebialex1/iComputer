@@ -55,7 +55,10 @@ pub struct WriteThroughCache {
 
 impl Default for WriteThroughCache {
     fn default() -> Self {
-        let way = || Way { tag: None, words: Box::new([0; WORDS]) };
+        let way = || Way {
+            tag: None,
+            words: Box::new([0; WORDS]),
+        };
         Self {
             sets: (0..SETS).map(|_| [way(), way()]).collect(),
             stats: CacheStats::default(),
@@ -139,7 +142,10 @@ mod tests {
         let mut m = mem(2);
         m.write_u32(BASE, 0xd503_201f).unwrap();
         assert_eq!(m.instruction(BASE).unwrap(), 0xd503_201f); // cached
-        for (i, v) in [0xd65f_03c0u32, 0x1111_1111, 0x2222_2222].into_iter().enumerate() {
+        for (i, v) in [0xd65f_03c0u32, 0x1111_1111, 0x2222_2222]
+            .into_iter()
+            .enumerate()
+        {
             match i {
                 0 => m.write_u32(BASE, v).unwrap(),
                 1 => m.write_bytes(BASE, &v.to_le_bytes()).unwrap(),
@@ -171,7 +177,8 @@ mod tests {
         assert_eq!(m.instruction(a).unwrap(), 0xcccc_dddd);
         assert_eq!(m.instruction(b).unwrap(), 0xaaaa_bbbb);
         // memmove-style copy onto code (dlopen/relocation style).
-        m.write_bytes(BASE + 0x100, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        m.write_bytes(BASE + 0x100, &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
         m.instruction(BASE + 0x200).unwrap();
         m.move_bytes(BASE + 0x200, BASE + 0x100, 8).unwrap();
         assert_eq!(m.instruction(BASE + 0x200).unwrap(), 0x0403_0201);
@@ -194,7 +201,11 @@ mod tests {
         assert!(m.instruction(s).is_err(), "unmapped page must fault");
         let s2 = m.allocate_scratch(4096).unwrap();
         assert_eq!(s2, s, "same range is reused");
-        assert_eq!(m.instruction(s2).unwrap(), 0, "fresh page is zero, not stale");
+        assert_eq!(
+            m.instruction(s2).unwrap(),
+            0,
+            "fresh page is zero, not stale"
+        );
     }
 
     #[test]
@@ -207,10 +218,14 @@ mod tests {
         }
         for round in 1..4u32 {
             for p in 0..n {
-                assert_eq!(m.instruction(BASE + p * 4096).unwrap(), (p as u32) + (round - 1) * 1000);
+                assert_eq!(
+                    m.instruction(BASE + p * 4096).unwrap(),
+                    (p as u32) + (round - 1) * 1000
+                );
             }
             for p in 0..n {
-                m.write_bytes(BASE + p * 4096, &((p as u32) + round * 1000).to_le_bytes()).unwrap();
+                m.write_bytes(BASE + p * 4096, &((p as u32) + round * 1000).to_le_bytes())
+                    .unwrap();
             }
         }
     }
@@ -232,10 +247,16 @@ mod tests {
                 0 => m.write_u8(addr, rnd() as u8).unwrap(),
                 1 => m.write_u32(addr, rnd() as u32).unwrap(),
                 2 => m.write_u64(addr, rnd()).unwrap(),
-                3 => m.write_bytes(addr, &rnd().to_le_bytes()[..(r as usize >> 40) % 9]).unwrap(),
+                3 => m
+                    .write_bytes(addr, &rnd().to_le_bytes()[..(r as usize >> 40) % 9])
+                    .unwrap(),
                 _ => {
                     let a = addr & !3;
-                    assert_eq!(m.instruction(a).unwrap(), m.read_u32(a).unwrap(), "pc {a:#x}");
+                    assert_eq!(
+                        m.instruction(a).unwrap(),
+                        m.read_u32(a).unwrap(),
+                        "pc {a:#x}"
+                    );
                 }
             }
         }
@@ -252,7 +273,9 @@ mod tests {
             x ^= x << 17;
             x
         };
-        let page_of = |raw: &Vec<u8>, p: usize| -> [u8; PAGE] { raw[p * PAGE..(p + 1) * PAGE].try_into().unwrap() };
+        let page_of = |raw: &Vec<u8>, p: usize| -> [u8; PAGE] {
+            raw[p * PAGE..(p + 1) * PAGE].try_into().unwrap()
+        };
         for _ in 0..200_000 {
             let r = rnd();
             let p = (r >> 8) as usize % 70;
@@ -267,7 +290,11 @@ mod tests {
             } else {
                 let i = off / 4;
                 let pg = page_of(&raw, p);
-                let want = u32::from_le_bytes(raw[p * PAGE + i * 4..p * PAGE + i * 4 + 4].try_into().unwrap());
+                let want = u32::from_le_bytes(
+                    raw[p * PAGE + i * 4..p * PAGE + i * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
                 assert_eq!(c.get(p as u64, i, &pg), want);
             }
         }

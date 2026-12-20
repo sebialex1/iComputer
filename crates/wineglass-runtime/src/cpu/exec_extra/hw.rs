@@ -36,7 +36,10 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
     let sets = parse_sets(text);
     let mut fails = Vec::new();
     let mut n = 0;
-    for l in text.lines().filter(|l| !l.starts_with("set ") && !l.starts_with('#')) {
+    for l in text
+        .lines()
+        .filter(|l| !l.starts_with("set ") && !l.starts_with('#'))
+    {
         let t: Vec<&str> = l.split_whitespace().collect();
         let w = u32::from_str_radix(t[0], 16).unwrap();
         if t.last() == Some(&"ILL") || allow.contains(&w) {
@@ -70,12 +73,19 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
         m.cpu.pc = 0x1004;
         let r = if Machine::is_extra_integer_memory(w) {
             m.exec_extra(w, 0x1000)
-                .unwrap_or(Err(ExecError::UnsupportedInstruction { pc: 0x1000, word: w }))
+                .unwrap_or(Err(ExecError::UnsupportedInstruction {
+                    pc: 0x1000,
+                    word: w,
+                }))
         } else {
             match m.execute(w, 0x1000, 0x1004) {
-                Err(ExecError::UnsupportedInstruction { .. }) => m
-                    .exec_extra(w, 0x1000)
-                    .unwrap_or(Err(ExecError::UnsupportedInstruction { pc: 0x1000, word: w })),
+                Err(ExecError::UnsupportedInstruction { .. }) => {
+                    m.exec_extra(w, 0x1000)
+                        .unwrap_or(Err(ExecError::UnsupportedInstruction {
+                            pc: 0x1000,
+                            word: w,
+                        }))
+                }
                 other => other,
             }
         };
@@ -98,7 +108,9 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
                         u64::from_str_radix(v, 16).unwrap()
                     };
                 }
-                b'q' => eq[(k.as_bytes()[1] - b'0') as usize] = u128::from_str_radix(v, 16).unwrap(),
+                b'q' => {
+                    eq[(k.as_bytes()[1] - b'0') as usize] = u128::from_str_radix(v, 16).unwrap()
+                }
                 b'n' => en = u32::from_str_radix(v, 16).unwrap(),
                 b'b' => {
                     eb = (0..128)
@@ -108,7 +120,8 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
                 _ => panic!("bad delta {d}"),
             }
         }
-        let got_nz = (m.cpu.n as u32) << 3 | (m.cpu.z as u32) << 2 | (m.cpu.c as u32) << 1 | m.cpu.v as u32;
+        let got_nz =
+            (m.cpu.n as u32) << 3 | (m.cpu.z as u32) << 2 | (m.cpu.c as u32) << 1 | m.cpu.v as u32;
         let mut why = Vec::new();
         if let Err(e) = r {
             why.push(format!("error {e:?}"));
@@ -118,7 +131,11 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
                     why.push(format!("x{i}: got {:#x} want {:#x}", m.cpu.x[i], ex[i]));
                 }
                 if m.cpu.get_q(i) != eq[i] {
-                    why.push(format!("q{i}: got {:032x} want {:032x}", m.cpu.get_q(i), eq[i]));
+                    why.push(format!(
+                        "q{i}: got {:032x} want {:032x}",
+                        m.cpu.get_q(i),
+                        eq[i]
+                    ));
                 }
             }
             if got_nz != en {
@@ -140,8 +157,15 @@ pub(super) fn replay(text: &str, allow: &[u32]) -> (usize, Vec<String>) {
 const ALLOW: &[u32] = &[
     // Deliberately unsupported (hardware supports them): FP16 arithmetic,
     // FRINT32/64, FCMLA, SHA512. Not emitted by default iOS arm64 clang output.
-    0x1fc2_0c20, 0x1e28_4020, 0x1e69_c020, 0x0f12_1020, 0x0e42_1420,
-    0x6e82_e420, 0x6e82_c420, 0xce62_8020, 0xcec0_8020,
+    0x1fc2_0c20,
+    0x1e28_4020,
+    0x1e69_c020,
+    0x0f12_1020,
+    0x0e42_1420,
+    0x6e82_e420,
+    0x6e82_c420,
+    0xce62_8020,
+    0xcec0_8020,
 ];
 
 #[test]
@@ -154,11 +178,18 @@ fn hardware_vectors_v1() {
             _ => by_word.push((f[..8].to_string(), 1, f[9..].to_string())),
         }
     }
-    let report: Vec<String> = by_word.iter().map(|(w, c, r)| format!("{w} x{c} {r}")).collect();
+    let report: Vec<String> = by_word
+        .iter()
+        .map(|(w, c, r)| format!("{w} x{c} {r}"))
+        .collect();
     if let Ok(path) = std::env::var("A23_FAIL_REPORT") {
         std::fs::write(path, report.join("\n")).unwrap();
     }
-    eprintln!("hw_vectors_v1: {n} cases, {} failing ({} words)", fails.len(), by_word.len());
+    eprintln!(
+        "hw_vectors_v1: {n} cases, {} failing ({} words)",
+        fails.len(),
+        by_word.len()
+    );
     for r in report.iter().take(40) {
         eprintln!("FAIL {r}");
     }

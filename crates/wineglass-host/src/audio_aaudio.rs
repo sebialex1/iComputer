@@ -11,9 +11,9 @@
 //! on a machine with no attached device. Nothing here is verified on a device,
 //! so this is compile-clean only unless a log says otherwise; failures surface AAudio's own result text.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::os::raw::c_int;
-use std::cell::UnsafeCell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -120,9 +120,14 @@ fn check(code: AaudioResult, what: &str) -> Result<(), String> {
 }
 
 fn monotonic_ns() -> i64 {
-    let mut ts = libc_timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc_timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec.saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec)
+    ts.tv_sec
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec)
 }
 
 #[repr(C)]
@@ -238,7 +243,10 @@ fn restart(inner: Arc<Inner>) {
                 inner.restarts.fetch_add(1, Ordering::AcqRel);
                 inner.running.store(true, Ordering::Release);
                 inner.restarting.store(false, Ordering::Release);
-                eprintln!("[AAudio] stream restarted after disconnect (attempt {})", attempt + 1);
+                eprintln!(
+                    "[AAudio] stream restarted after disconnect (attempt {})",
+                    attempt + 1
+                );
                 return;
             }
             Err(error) => {
@@ -246,7 +254,9 @@ fn restart(inner: Arc<Inner>) {
             }
         }
         drop(guard);
-        std::thread::sleep(std::time::Duration::from_millis(200 * (u64::from(attempt) + 1)));
+        std::thread::sleep(std::time::Duration::from_millis(
+            200 * (u64::from(attempt) + 1),
+        ));
     }
     inner.running.store(false, Ordering::Release);
     inner.restarting.store(false, Ordering::Release);
@@ -260,7 +270,10 @@ unsafe fn open_stream(inner: &Arc<Inner>) -> Result<*mut AAudioStream, String> {
     let mut last = String::new();
     for mode in [PERFORMANCE_MODE_LOW_LATENCY, PERFORMANCE_MODE_NONE] {
         let mut builder: *mut AAudioStreamBuilder = null_mut();
-        check(AAudio_createStreamBuilder(&mut builder), "AAudio_createStreamBuilder")?;
+        check(
+            AAudio_createStreamBuilder(&mut builder),
+            "AAudio_createStreamBuilder",
+        )?;
         if builder.is_null() {
             return Err("AAudio_createStreamBuilder returned null".into());
         }
@@ -295,14 +308,21 @@ unsafe fn open_stream(inner: &Arc<Inner>) -> Result<*mut AAudioStream, String> {
             capacity,
             burst,
         );
-        if let Err(error) = check(AAudioStream_requestStart(stream), "AAudioStream_requestStart") {
+        if let Err(error) = check(
+            AAudioStream_requestStart(stream),
+            "AAudioStream_requestStart",
+        ) {
             let _ = AAudioStream_close(stream);
             last = error;
             continue;
         }
         eprintln!(
             "[AAudio] open mode={} burst={burst} buffer={} capacity={capacity}",
-            if mode == PERFORMANCE_MODE_LOW_LATENCY { "low_latency" } else { "none" },
+            if mode == PERFORMANCE_MODE_LOW_LATENCY {
+                "low_latency"
+            } else {
+                "none"
+            },
             AAudioStream_getBufferSizeInFrames(stream),
         );
         return Ok(stream);
@@ -380,7 +400,8 @@ impl AaudioOutput {
         }
         let stream = *guard;
         let (mut position, mut time) = (0i64, 0i64);
-        let code = unsafe { AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &mut position, &mut time) };
+        let code =
+            unsafe { AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &mut position, &mut time) };
         if code != 0 {
             return None;
         }

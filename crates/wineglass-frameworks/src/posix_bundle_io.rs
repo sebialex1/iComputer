@@ -345,7 +345,9 @@ pub(super) fn install(
 
     // pread: entropy ignores the offset; bundle files read without moving it.
     let prior = reg.registered_handler("pread");
-    let prior_nocancel = reg.registered_handler("pread$NOCANCEL").or_else(|| prior.clone());
+    let prior_nocancel = reg
+        .registered_handler("pread$NOCANCEL")
+        .or_else(|| prior.clone());
     for (name, fallback) in [("pread", prior), ("pread$NOCANCEL", prior_nocancel)] {
         let files = descriptors.clone();
         let fw = state.clone();
@@ -381,7 +383,11 @@ pub(super) fn install(
                 }
                 let n = count.min(MAX_READ).min(bytes.len() as u64 - start) as usize;
                 let start = start as usize;
-                if a.args[1] == 0 || mem.write_bytes(a.args[1], &bytes[start..start + n]).is_err() {
+                if a.args[1] == 0
+                    || mem
+                        .write_bytes(a.args[1], &bytes[start..start + n])
+                        .is_err()
+                {
                     return fail(EFAULT);
                 }
                 StubOutcome::Return(n as u64)
@@ -433,7 +439,14 @@ fn entropy_stat_bytes() -> [u8; 144] {
 /// stat/lstat/fcntl/poll on virtual entropy paths and descriptors; anything
 /// else falls through to the previously registered handler.
 fn install_entropy_fd_ops(reg: &mut StubRegistry, files: BundleDescriptors) {
-    for name in ["stat", "stat$INODE64", "lstat", "lstat$INODE64", "stat64", "lstat64"] {
+    for name in [
+        "stat",
+        "stat$INODE64",
+        "lstat",
+        "lstat$INODE64",
+        "stat64",
+        "lstat64",
+    ] {
         let prior = reg.registered_handler(name);
         reg.register(
             name,
@@ -999,7 +1012,8 @@ mod tests {
         m.write_bytes(0x1340, b"/dev/urandom\0").unwrap();
         m.write_bytes(0x1380, b"/var/run/egd-pool\0").unwrap();
         m.write_bytes(0x13c0, b"/dev/egd-pool\0").unwrap();
-        m.write_bytes(0x1500, b"/dev/null\0/dev/zero\0/dev/tty\0/dev/stdin\0").unwrap();
+        m.write_bytes(0x1500, b"/dev/null\0/dev/zero\0/dev/tty\0/dev/stdin\0")
+            .unwrap();
         assert_eq!(call(&mut r, &mut m, "open", 0x1380, 0, 0), fail(ENOENT));
         assert_eq!(call(&mut r, &mut m, "open", 0x13c0, 0, 0), fail(ENOENT));
         for at in [0x1500u64, 0x150a, 0x1515, 0x151e] {
@@ -1010,7 +1024,10 @@ mod tests {
         };
         // fstat looks like a character device (S_IFCHR).
         m.write_bytes(0x6000, &[0xff; 144]).unwrap();
-        assert_eq!(call(&mut r, &mut m, "fstat", fd, 0x6000, 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut r, &mut m, "fstat", fd, 0x6000, 0),
+            StubOutcome::Return(0)
+        );
         let mode = u16::from_le_bytes(m.read_bytes(0x6004, 2).unwrap().try_into().unwrap());
         assert_eq!(mode & 0o170000, 0o020000);
         // Never EOF, non-constant across calls, bounded per call.
@@ -1027,14 +1044,23 @@ mod tests {
             call(&mut r, &mut m, "read", fd, 0x5000, u64::MAX >> 1),
             StubOutcome::Return(MAX_ENTROPY_READ)
         );
-        assert_eq!(call(&mut r, &mut m, "read", fd, 0x5000, u64::MAX), fail(EINVAL));
-        assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut r, &mut m, "read", fd, 0x5000, u64::MAX),
+            fail(EINVAL)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
         assert_eq!(call(&mut r, &mut m, "read", fd, 0x5000, 8), fail(EBADF));
         // pread on a bundle file does not move the offset.
         let StubOutcome::Return(b) = call(&mut r, &mut m, "open", 0x1000, 0, 0) else {
             panic!();
         };
-        assert_eq!(call(&mut r, &mut m, "pread", b, 0x5000, 2), StubOutcome::Return(2));
+        assert_eq!(
+            call(&mut r, &mut m, "pread", b, 0x5000, 2),
+            StubOutcome::Return(2)
+        );
         let _ = r.dispatch("pread", [b, 0x5000, 3, 2, 0, 0, 0, 0], 0, 0, 0, &mut m);
         assert_eq!(m.read_bytes(0x5000, 3).unwrap(), b"cde");
         // Secure-random frameworks entry points.
@@ -1044,7 +1070,14 @@ mod tests {
         );
         assert!(m.read_bytes(0x5000, 48).unwrap().iter().any(|b| *b != 0));
         assert_eq!(
-            call(&mut r, &mut m, "SecRandomCopyBytes", 0, (1 << 20) + 1, 0x5000),
+            call(
+                &mut r,
+                &mut m,
+                "SecRandomCopyBytes",
+                0,
+                (1 << 20) + 1,
+                0x5000
+            ),
             fail(EINVAL)
         );
         assert_eq!(
@@ -1064,30 +1097,47 @@ mod tests {
         m.map_region(0x5000, 0x2000);
         m.write_bytes(0x1300, b"/dev/urandom\0").unwrap();
         // path stat looks like a char device with 0666.
-        assert_eq!(call(&mut r, &mut m, "stat", 0x1300, 0x6000, 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut r, &mut m, "stat", 0x1300, 0x6000, 0),
+            StubOutcome::Return(0)
+        );
         let mode = u16::from_le_bytes(m.read_bytes(0x6004, 2).unwrap().try_into().unwrap());
         assert_eq!(mode, 0o020666);
-        let StubOutcome::Return(fd) =
-            call(&mut r, &mut m, "open", 0x1300, u64::from(O_CLOEXEC), 0)
+        let StubOutcome::Return(fd) = call(&mut r, &mut m, "open", 0x1300, u64::from(O_CLOEXEC), 0)
         else {
             panic!("open");
         };
-        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), StubOutcome::Return(1));
-        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 2, 0), StubOutcome::Return(0));
-        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut r, &mut m, "fcntl", fd, 1, 0),
+            StubOutcome::Return(1)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "fcntl", fd, 2, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "fcntl", fd, 1, 0),
+            StubOutcome::Return(0)
+        );
         // poll: POLLIN requested -> POLLIN reported.
         let mut pfd = (fd as i32).to_le_bytes().to_vec();
         pfd.extend_from_slice(&1i16.to_le_bytes());
         pfd.extend_from_slice(&0i16.to_le_bytes());
         m.write_bytes(0x5800, &pfd).unwrap();
-        assert_eq!(call(&mut r, &mut m, "poll", 0x5800, 1, 0), StubOutcome::Return(1));
+        assert_eq!(
+            call(&mut r, &mut m, "poll", 0x5800, 1, 0),
+            StubOutcome::Return(1)
+        );
         assert_eq!(m.read_bytes(0x5806, 2).unwrap(), 1i16.to_le_bytes());
         // short-read tolerant: huge request returns capped count, never EOF.
         assert_eq!(
             call(&mut r, &mut m, "read", fd, 0x5000, 1 << 20),
             StubOutcome::Return(MAX_ENTROPY_READ)
         );
-        assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), StubOutcome::Return(0));
+        assert_eq!(
+            call(&mut r, &mut m, "close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
         assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), fail(EBADF));
         assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), fail(EBADF));
     }

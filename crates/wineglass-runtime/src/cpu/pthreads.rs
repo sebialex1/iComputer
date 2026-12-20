@@ -623,7 +623,9 @@ impl Machine {
                     EINVAL
                 }
             }
-            "pthread_cond_wait" | "pthread_cond_timedwait" | "pthread_cond_timedwait_relative_np" => {
+            "pthread_cond_wait"
+            | "pthread_cond_timedwait"
+            | "pthread_cond_timedwait_relative_np" => {
                 let timed = op != "pthread_cond_wait";
                 let deadline = if timed {
                     match self.cond_deadline(op, c) {
@@ -643,8 +645,8 @@ impl Machine {
                     CondDeadline::Elapsed => {
                         // Already timed out: report it without blocking, as
                         // long as the caller really owns the mutex.
-                        let owned = self.pthread_get_lock(b)
-                            && self.threads.locks[&b].owner == active;
+                        let owned =
+                            self.pthread_get_lock(b) && self.threads.locks[&b].owner == active;
                         self.cpu.x[0] = if owned { ETIMEDOUT } else { EINVAL };
                         self.cpu.pc = return_pc;
                         return Ok(());

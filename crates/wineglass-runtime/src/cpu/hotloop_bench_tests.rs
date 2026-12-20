@@ -52,8 +52,13 @@ fn hotloop_result_is_stable() {
     assert_eq!(m.steps, 100_000 * 12 + 1);
     assert_eq!(m.cpu.x[10], 0);
     assert_eq!(m.cpu.x[1], 100_000);
-    let r = (m.cpu.x[1], m.cpu.x[2], m.cpu.x[3], m.cpu.x[6], m.cpu.x[7], m.cpu.x[8]);
-    eprintln!("hotloop checksum {r:x?} nzcv={}{}{}{}", m.cpu.n as u8, m.cpu.z as u8, m.cpu.c as u8, m.cpu.v as u8);
+    let r = (
+        m.cpu.x[1], m.cpu.x[2], m.cpu.x[3], m.cpu.x[6], m.cpu.x[7], m.cpu.x[8],
+    );
+    eprintln!(
+        "hotloop checksum {r:x?} nzcv={}{}{}{}",
+        m.cpu.n as u8, m.cpu.z as u8, m.cpu.c as u8, m.cpu.v as u8
+    );
 }
 
 fn cpu_ns() -> u64 {
