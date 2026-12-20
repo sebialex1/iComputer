@@ -49,6 +49,20 @@ APK_NAME="wineglass-android-arm64-debug.apk"
 KEYSTORE="$CRATE_DIR/target/android-certs/wineglass-debug.keystore"
 KEY_ALIAS="androiddebugkey"
 KEYSTORE_PASS="android"
+KEY_PASS="android"
+# Persistent signing key (CI secret). When WINEGLASS_KEYSTORE is set the key is
+# read from that file and the passwords from the environment variables named
+# below; they are passed as env: references so they never reach argv or logs.
+SIGN_PERSISTENT=0
+if [ -n "${WINEGLASS_KEYSTORE:-}" ]; then
+    [ -f "$WINEGLASS_KEYSTORE" ] || die "WINEGLASS_KEYSTORE points at a missing file"
+    [ -n "${WINEGLASS_KEYSTORE_PASSWORD:-}" ] || die "WINEGLASS_KEYSTORE_PASSWORD is empty"
+    [ -n "${WINEGLASS_KEY_ALIAS:-}" ] || die "WINEGLASS_KEY_ALIAS is empty"
+    KEYSTORE="$WINEGLASS_KEYSTORE"
+    KEY_ALIAS="$WINEGLASS_KEY_ALIAS"
+    export WINEGLASS_KEY_PASSWORD="${WINEGLASS_KEY_PASSWORD:-$WINEGLASS_KEYSTORE_PASSWORD}"
+    SIGN_PERSISTENT=1
+fi
 
 [ -f "$MANIFEST" ] || die "missing manifest: $MANIFEST"
 [ -d "$RES_DIR" ] || die "missing resources: $RES_DIR"
@@ -136,6 +150,28 @@ else
     [ -f "$SO" ] || die "the Rust build did not produce $SO"
 fi
 
+# Strip symbols from the packaged copy (measured -29% on the .so). The
+# unstripped library is kept as $BUILD_DIR/$LIB_NAME.unstripped for
+# symbolizing tombstones. WINEGLASS_NO_STRIP=1 packages the library as built.
+mkdir -p "$BUILD_DIR"
+UNSTRIPPED="$BUILD_DIR/$LIB_NAME.unstripped"
+cp "$SO" "$UNSTRIPPED"
+if [ "${WINEGLASS_NO_STRIP:-0}" != "1" ]; then
+    STRIP_TOOL=""
+    if [ -n "$NDK" ]; then
+        STRIP_TOOL=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -n1 || true)
+    fi
+    [ -n "$STRIP_TOOL" ] || STRIP_TOOL=$(command -v llvm-strip || true)
+    if [ -n "$STRIP_TOOL" ]; then
+        STRIPPED="$BUILD_DIR/$LIB_NAME"
+        "$STRIP_TOOL" --strip-unneeded "$SO" -o "$STRIPPED"
+        log "Stripped $LIB_NAME: $(stat -c %s "$SO") -> $(stat -c %s "$STRIPPED") bytes"
+        SO="$STRIPPED"
+    else
+        log "llvm-strip not found; packaging the unstripped library"
+    fi
+fi
+
 # --- 2. Compile the Java activity into classes.dex -------------------------
 
 mkdir -p "$BUILD_DIR"
@@ -217,14 +253,16 @@ log "Aligning"
 
 # --- 6. Sign with a generated debug keystore -------------------------------
 
-if [ ! -f "$KEYSTORE" ]; then
+if [ "$SIGN_PERSISTENT" = "1" ]; then
+    log "Signing with the persistent release keystore"
+elif [ ! -f "$KEYSTORE" ]; then
     log "Generating debug keystore: $KEYSTORE"
     mkdir -p "$(dirname "$KEYSTORE")"
     keytool -genkeypair -noprompt \
         -keystore "$KEYSTORE" \
         -storetype PKCS12 \
         -storepass "$KEYSTORE_PASS" \
-        -keypass "$KEYSTORE_PASS" \
+        -keypass "$KEY_PASS" \
         -alias "$KEY_ALIAS" \
         -keyalg RSA \
         -keysize 2048 \
@@ -233,11 +271,15 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 
 log "Signing"
+if [ "$SIGN_PERSISTENT" = "1" ]; then
+    PASS_ARGS=(--ks-pass env:WINEGLASS_KEYSTORE_PASSWORD --key-pass env:WINEGLASS_KEY_PASSWORD)
+else
+    PASS_ARGS=(--ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS")
+fi
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
     --ks-key-alias "$KEY_ALIAS" \
-    --ks-pass "pass:$KEYSTORE_PASS" \
-    --key-pass "pass:$KEYSTORE_PASS" \
+    "${PASS_ARGS[@]}" \
     --out "$FINAL_APK" \
     "$ALIGNED_APK"
 

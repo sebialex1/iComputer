@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RUSTUP_TOOLCHAIN: '1.100.0'
   ANDROID_BUILD_TOOLS_VERSION: '34.0.0'
@@ -15,7 +19,7 @@ env:
 
 jobs:
   apk:
-    name: Build the arm64-v8a debug APK
+    name: Build the arm64-v8a APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -69,10 +73,32 @@ jobs:
             "build-tools;$ANDROID_BUILD_TOOLS_VERSION" \
             "ndk;$ANDROID_NDK_VERSION"
 
-      # The keystore is generated once by the build script. Caching it keeps the
-      # signature stable across runs, so a new artifact installs over the old app
-      # instead of requiring an uninstall.
+      # Stable signing. With the ANDROID_KEYSTORE_B64 secret set, the APK is
+      # signed with that persistent key, so every build upgrades in place. The
+      # secrets are only ever passed through environment variables and are never
+      # echoed. Without the secret the build falls back to a generated debug
+      # keystore, which is cached below; a cache eviction (7 days without use)
+      # silently changes that key and forces an uninstall on the phone.
+      - name: Decode the release keystore
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ]; then
+            path="$RUNNER_TEMP/wineglass-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$path"
+            chmod 600 "$path"
+            echo "WINEGLASS_KEYSTORE=$path" >> "$GITHUB_ENV"
+            echo "persistent=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 is not set; signing with the cached debug key, so upgrades over a differently signed install will fail."
+            echo "persistent=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cache the APK signing keystore
+        if: steps.keystore.outputs.persistent != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: crates/wineglass-android/target/android-certs
@@ -80,16 +106,45 @@ jobs:
 
       - name: Build, sign and verify the APK
         shell: bash
+        env:
+          WINEGLASS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          WINEGLASS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          WINEGLASS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # Embedded in the library and shown in About.
+          export WINEGLASS_COMMIT="${GITHUB_SHA::12}"
           export ANDROID_HOME="$ANDROID_SDK_DIR"
           export ANDROID_NDK_HOME="$ANDROID_SDK_DIR/ndk/$ANDROID_NDK_VERSION"
           ./scripts/build-apk.sh
+
+      - name: Report the APK size breakdown
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=crates/wineglass-android/target/apk/wineglass-android-arm64-debug.apk
+          if [ -f "$apk" ]; then
+            {
+              echo "Commit: \`${GITHUB_SHA::12}\`"
+              echo
+              ./scripts/apk-size-report.sh "$apk" crates/wineglass-android/target/apk/libwineglass_android.so.unstripped
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload the APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Wineglass-Android-arm64
           path: crates/wineglass-android/target/apk/wineglass-android-arm64-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # Unstripped library for symbolizing tombstones; not for installing.
+      - name: Upload the unstripped library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Wineglass-Android-arm64-symbols
+          path: crates/wineglass-android/target/apk/libwineglass_android.so.unstripped
           if-no-files-found: error
           retention-days: 14
