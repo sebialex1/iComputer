@@ -659,7 +659,7 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
             ctx.set_window_drawable_metrics(metrics);
             if let Err(DrawFailure { code, reason }) = draw(ctx, op, a.args, screen, mem) {
                 ctx.fail(code);
-                if !ctx.draw_diagnostic_logged {
+                if !ctx.draw_diagnostic_logged || std::env::var_os("WINEGLASS_DRAW_TRACE").is_some() {
                     eprintln!("[gles] {op} declined: {reason}, GL error {code:#x} program={} viewport={:?} call_site={:#x}", ctx.pipeline.program_for_draw(), ctx.viewport, a.call_site);
                     ctx.draw_diagnostic_logged=true;
                 }
