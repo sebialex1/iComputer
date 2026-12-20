@@ -157,8 +157,6 @@ mod tests {
         for word in [
             0x0e61_9800, // unallocated FRINTM .1D
             0x4e79_9800, // FRINTM .8H, needs half-precision support
-            0x6e21_9800, // FRINTX .4S, needs FPCR/FPSR
-            0x6ea1_9800, // FRINTI .4S, needs FPCR
         ] {
             let mut m = machine_with_word(word);
             m.cpu.set_q(0, u128::MAX);

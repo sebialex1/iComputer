@@ -183,7 +183,6 @@ mod tests {
     fn reserved_or_different_vector_minmax_forms_do_not_write() {
         for word in [
             0x0e62_c420, // reserved .1D
-            0x2e22_c420, // FMAXNMP (pairwise, not elementwise)
             0x4e42_0420, // FMAXNM .8H, requires half precision
         ] {
             let mut m = machine_with_code(&[word]);
