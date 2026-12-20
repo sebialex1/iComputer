@@ -21,6 +21,12 @@ mod auth_basic;
 mod conn_reuse;
 mod cookie_store;
 mod dns_cache;
+mod epipe;
+mod header_case;
+mod http_methods;
+mod redirects;
+mod req_log;
+mod request_timeout;
 mod sni_check;
 mod socket_timeout;
 mod urlcache;
@@ -255,55 +261,76 @@ pub fn execute_public_https_with_host_policy(
 }
 
 /// Execute a mediated HTTP or HTTPS request (GET/POST, headers, body, redirects).
+///
+/// Reached from the guest HTTP route through [`session::execute`]. The redirect
+/// chain is walked by [`redirects`] (same status set, method rules and
+/// RFC 3986 `Location` resolution the URL loading system uses, cut off at
+/// [`redirects::MAX_REDIRECT_HOPS`]), the request's timeout becomes one
+/// [`request_timeout::TimeoutBudget`] shared by every hop, and exactly one
+/// [`req_log`] record is emitted per call.
 pub fn execute_http(
     req: &HttpRequest,
     policy: NetworkPolicy,
 ) -> Result<HttpResponse, NetworkError> {
-    let mut current_url = req.url.clone();
-    let mut method = req.method.to_ascii_uppercase();
-    let mut body = req.body.clone();
-    let timeout = Duration::from_secs(req.timeout_secs.max(1));
+    let log = req_log::RequestStart::new(&req.method, &req.url);
+    let budget = request_timeout::TimeoutBudget::from_timeout_secs(req.timeout_secs);
+    let result = execute_http_with_budget(req, policy, budget);
+    match &result {
+        Ok(response) => log.finish_ok(response.status_code, response.body.len()),
+        Err(error) => log.finish_error(error),
+    }
+    result
+}
 
-    for _hop in 0..=5 {
-        if current_url
+fn execute_http_with_budget(
+    req: &HttpRequest,
+    policy: NetworkPolicy,
+    budget: request_timeout::TimeoutBudget,
+) -> Result<HttpResponse, NetworkError> {
+    let mut current = redirects::Request::new(req.method.to_ascii_uppercase(), req.url.as_str());
+    current.headers = req.headers.clone();
+    current.body = req.body.clone();
+
+    loop {
+        if current
+            .url
             .split_once("://")
             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
         {
             return https::execute(https::Request {
-                url: &current_url,
-                method: &method,
-                headers: &req.headers,
-                body: &body,
-                timeout,
+                url: &current.url,
+                method: &current.method,
+                headers: &current.headers,
+                body: &current.body,
+                timeout: budget.as_duration(),
                 policy,
             });
         }
-        let parsed = ParsedUrl::parse(&current_url)?;
+        let parsed = ParsedUrl::parse(&current.url)?;
         let addrs = validate_target(&parsed.host, parsed.port, policy)?;
 
-        let resp = execute_plain_http(&parsed, &addrs[0], &method, &req.headers, &body, timeout)?;
-        if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = resp.headers.get("location") {
-                current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
-                    loc.clone()
-                } else {
-                    format!(
-                        "http://{}:{}{}",
-                        crate::net::ipv6_url::bracket_host(&parsed.host),
-                        parsed.port,
-                        loc
-                    )
-                };
-                if resp.status_code == 303 {
-                    method = "GET".into();
-                    body.clear();
-                }
-                continue;
-            }
+        let resp = execute_plain_http(
+            &parsed,
+            &addrs[0],
+            &current.method,
+            &current.headers,
+            &current.body,
+            budget,
+        )?;
+        if !redirects::is_redirect_status(resp.status_code) {
+            return Ok(resp);
         }
-        return Ok(resp);
+        let Some(location) = resp.headers.get("location") else {
+            // A 3xx without a target is delivered: there is nothing to follow.
+            return Ok(resp);
+        };
+        if current.hops >= redirects::MAX_REDIRECT_HOPS {
+            return Err(NetworkError::TooManyRedirects);
+        }
+        current = redirects::next_request(&current, resp.status_code, location).map_err(|error| {
+            NetworkError::InvalidUrl(format!("bad redirect Location: {error}"))
+        })?;
     }
-    Err(NetworkError::TooManyRedirects)
 }
 
 fn execute_plain_http(
@@ -312,23 +339,33 @@ fn execute_plain_http(
     method: &str,
     headers: &[(String, String)],
     body: &[u8],
-    timeout: Duration,
+    budget: request_timeout::TimeoutBudget,
 ) -> Result<HttpResponse, NetworkError> {
-    let mut stream =
-        TcpStream::connect_timeout(addr, timeout).map_err(|e| NetworkError::Io(e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    // The guest's method is protocol data, not an opaque string: http_methods
+    // rejects anything that is not an RFC 9110 token (so a CR/LF or space can
+    // never inject a second request line) and owns the request-content rules.
+    let plan = http_methods::plan(method, body.len())
+        .map_err(|error| NetworkError::InvalidUrl(error.to_string()))?;
+
+    let mut stream = TcpStream::connect_timeout(addr, budget.as_duration())
+        .map_err(|e| NetworkError::Io(e.to_string()))?;
+    budget
+        .arm(&stream)
+        .map_err(|e| NetworkError::Io(e.to_string()))?;
 
     let host_hdr = crate::net::ipv6_url::http_host_header(&url.scheme, &url.host, url.port);
     let mut wire = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n",
-        url.path_with_query()
+        "{}\r\nHost: {host_hdr}\r\nConnection: close\r\n",
+        plan.request_line(&url.path_with_query())
     );
     for (k, v) in headers {
         wire.push_str(&format!("{k}: {v}\r\n"));
     }
     if !body.is_empty() {
         wire.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    } else if plan.wants_content_length_zero() {
+        // A length-less POST/PUT/PATCH is answered 411 by some origins.
+        wire.push_str("Content-Length: 0\r\n");
     }
     wire.push_str("\r\n");
     stream
@@ -359,25 +396,18 @@ fn execute_plain_http(
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, NetworkError> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| NetworkError::Io("malformed HTTP response (missing header end)".into()))?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    let body_raw = &raw[sep + 4..];
+    // Response heads are parsed by header_case, the same parser the curl and
+    // TLS transports use: field names keep the server's casing, lookups fold
+    // case, and a malformed head is refused instead of half-read.
+    let (head, body_start) = header_case::parse_head(raw).map_err(|error| {
+        NetworkError::Io(format!(
+            "malformed HTTP response: {}",
+            error.transport_message()
+        ))
+    })?;
+    let status_code = head.status_code;
+    let headers = head.headers.to_lowercase_map();
+    let body_raw = &raw[body_start..];
     let body = if headers
         .get("transfer-encoding")
         .is_some_and(|value| chunked::is_chunked(value))
@@ -436,9 +466,9 @@ impl SocketTable {
         let Some(Some(stream)) = self.sockets.get_mut(&fd) else {
             return Err(NetworkError::Io("bad or unconnected socket fd".into()));
         };
-        stream
-            .write(data)
-            .map_err(|e| NetworkError::Io(e.to_string()))
+        // A guest write to a socket whose peer is gone must fail with EPIPE,
+        // never raise SIGPIPE: epipe suppresses the signal per call.
+        epipe::write_nosigpipe(stream, data).map_err(|e| NetworkError::Io(e.to_string()))
     }
 
     pub fn recv(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, NetworkError> {
@@ -520,6 +550,44 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status_code, 200);
         assert_eq!(String::from_utf8_lossy(&ok.body), "hello-local-net");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn relative_redirect_is_followed_through_the_redirect_policy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let request = String::from_utf8_lossy(&buf).to_string();
+                let resp = if request.starts_with("GET /start ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = "redirect-final";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let req = HttpRequest::get(format!("http://127.0.0.1:{port}/start"));
+        let response = execute_http(
+            &req,
+            NetworkPolicy {
+                allow_local_network: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(response.status_code, 200);
+        assert_eq!(String::from_utf8_lossy(&response.body), "redirect-final");
         let _ = handle.join();
     }
 
