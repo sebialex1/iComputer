@@ -12,9 +12,16 @@
 
 mod application_lifecycle;
 pub use application_lifecycle::{UIKitActivationCall, UIKitApplicationState, UIKitLaunchReturn};
+mod audio_audio_latency_reporting;
+mod audio_audio_recording_refusal_path;
+mod audio_audio_volume_control;
+mod audio_audiounit_render_callback;
+mod audio_audioqueue_buffer_refill;
 mod audio_bridge;
 mod audio_file_api;
 mod audio_file_mp3;
+mod audio_mute_switch_behaviour;
+mod audio_openal_buffer_queue;
 mod audio_queue;
 mod audio_queue_api;
 mod audio_session;
@@ -95,6 +102,9 @@ mod uikit_uipagecontrol;
 mod uikit_uipasteboard_strings;
 mod uikit_uiscreen_brightness;
 mod uikit_uiscreen_scale;
+mod uikit_uiscrollview_contentoffset;
+mod uikit_uiscrollview_delegate_callbacks;
+mod uikit_uiscrollview_zoom;
 mod uikit_uisegmentedcontrol;
 mod uikit_uiuserinterfacestyle;
 use std::collections::HashMap;
@@ -357,6 +367,11 @@ pub struct FrameworkState {
     nsurlrequest_copy: foundation_nsurlrequest_mutable_copy::Accounting,
     pub offline: bool,
     audio_session: audio_session::AudioSession,
+    /// Guest audio output bridge, for session properties that reach the output
+    /// stage (volume, mute, category, latency).
+    pub audio_bridge: Option<AudioBridge>,
+    /// OpenAL buffer/source queue state for the `al*` entry points.
+    pub al: audio_openal_buffer_queue::AlState,
     pub views: HashMap<u64, ViewState>,
     view_scales: HashMap<u64, f64>,
     pub key_window: Option<u64>,
@@ -451,6 +466,7 @@ impl FrameworkState {
                     ],
                 );
                 audio_session::register_class(&mut objc);
+                uikit_uiscrollview_contentoffset::register_class(&mut objc);
                 foundation_nslock::register_class(&mut objc);
                 foundation_nsuserdefaults::register_class(&mut objc);
                 foundation_nscache::register_class(&mut objc);
@@ -1167,6 +1183,8 @@ pub fn install_guest_audio(
         .unwrap()
         .audio_session
         .set_available(bridge.enabled());
+    audio_openal_buffer_queue::guest::install(registry, Arc::clone(state));
+    state.lock().unwrap().audio_bridge = Some(bridge.clone());
     if bridge.enabled() {
         audio_queue_api::install(registry);
         audio_bridge::install(registry, bridge);
@@ -1940,6 +1958,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(result) = audio_session::class_message(&mut g, &cls_name, &sel_name, a, mem) {
                         return result;
                     }
+                    if let Some(result) = audio_audio_recording_refusal_path::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     if let Some(result) = display_link::class_message(&mut g, &cls_name, &sel_name, a, mem) {
                         return result;
                     }
@@ -2601,6 +2624,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 {
                     return result;
                 }
+                if let Some(result) = uikit_uiscrollview_contentoffset::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uiscrollview_zoom::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
+                    return result;
+                }
                 if let Some(result) = foundation_nsinputstream::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
@@ -2890,6 +2923,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
                 if let Some(result) = foundation_nsxmlparser::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = audio_audio_recording_refusal_path::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
@@ -5713,6 +5751,8 @@ pub fn reset_session_module_state() {
     uikit_uiscreen_brightness::reset();
     uikit_uigesturerecognizer_long_press::reset();
     uikit_uipasteboard_strings::reset();
+    uikit_uiscrollview_contentoffset::reset();
+    uikit_uiscrollview_zoom::reset();
     foundation_nscharacterset::reset();
 }
 

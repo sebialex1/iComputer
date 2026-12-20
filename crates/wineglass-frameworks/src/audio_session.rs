@@ -49,6 +49,20 @@ impl Category {
     fn output_only(self) -> bool {
         matches!(self, Self::Ambient | Self::SoloAmbient | Self::Playback)
     }
+
+    /// The `AVAudioSessionCategory*` symbol this enum came from, so the output
+    /// stage applies the same switch rule the session reports.
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Ambient => "AVAudioSessionCategoryAmbient",
+            Self::SoloAmbient => "AVAudioSessionCategorySoloAmbient",
+            Self::Playback => "AVAudioSessionCategoryPlayback",
+            Self::Record => "AVAudioSessionCategoryRecord",
+            Self::PlayAndRecord => "AVAudioSessionCategoryPlayAndRecord",
+            Self::MultiRoute => "AVAudioSessionCategoryMultiRoute",
+            Self::AudioProcessing => "AVAudioSessionCategoryAudioProcessing",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +119,11 @@ impl AudioSession {
         self.virtual_channels = channels;
         self.virtual_frames = frames;
         true
+    }
+
+    /// The guest-facing route this session reports, `(rate, channels, frames)`.
+    pub(super) fn route(&self) -> (u32, u16, u32) {
+        (self.virtual_rate, self.virtual_channels, self.virtual_frames)
     }
 }
 
@@ -274,6 +293,33 @@ pub(super) fn instance_message(
             };
             return Some(StubOutcome::ReturnFloat(duration.to_bits()));
         }
+        "outputVolume" => {
+            return Some(crate::audio_audio_volume_control::session_output_volume(g))
+        }
+        "inputLatency" => {
+            return Some(crate::audio_audio_latency_reporting::session_input_latency(g))
+        }
+        "outputLatency" => {
+            return Some(crate::audio_audio_latency_reporting::session_output_latency(g))
+        }
+        "isOutputMuted" => {
+            return Some(crate::audio_mute_switch_behaviour::session_is_output_muted(g))
+        }
+        _ => {}
+    }
+
+    match name {
+        "setOutputVolume:" => {
+            return Some(crate::audio_audio_volume_control::session_set_output_volume(g))
+        }
+        "setOutputMuted:" => {
+            let muted = a.args[2] as u8 != 0;
+            let result = crate::audio_mute_switch_behaviour::session_set_output_muted(g, muted);
+            if let Some(line) = crate::audio_mute_switch_behaviour::session_gate_line(g) {
+                eprintln!("{line}");
+            }
+            return Some(result);
+        }
         _ => {}
     }
 
@@ -299,6 +345,10 @@ pub(super) fn instance_message(
                 return Some(fail(g, mem, error, Failure::UnsupportedCategory));
             }
             g.audio_session.category = category;
+            crate::audio_mute_switch_behaviour::session_set_category(g, category.symbol());
+            if let Some(line) = crate::audio_mute_switch_behaviour::session_gate_line(g) {
+                eprintln!("{line}");
+            }
         }
         "setActive:error:" => g.audio_session.active = a.args[2] as u8 != 0,
         "setPreferredSampleRate:error:" => {

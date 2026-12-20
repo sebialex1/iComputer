@@ -2,6 +2,9 @@
 //! output. The Machine invokes each returned render callback outside our lock.
 pub use super::audio_unit::GuestRenderCall;
 use super::audio_unit::{RemoteIo, CHANNEL_LAYOUT};
+use super::audio_audio_volume_control::OutputStage;
+use super::audio_audiounit_render_callback::{Pass, RenderTelemetry, Rendered};
+use super::audio_mute_switch_behaviour::MuteState;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -95,6 +98,11 @@ trait Sink: Send {
     fn running(&self) -> bool;
     fn stop(self: Box<Self>) -> bool;
     fn advance_probe_tick(&mut self) {}
+
+    /// Host-measured output latency in milliseconds, when the sink measures it.
+    fn output_latency_ms(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Headless diagnostics consume PCM only in memory. There is no host device,
@@ -166,6 +174,10 @@ impl Sink for wineglass_host::audio_wasapi::WasapiOutput {
 impl Sink for wineglass_host::audio_aaudio::AaudioOutput {
     fn running(&self) -> bool {
         self.is_running()
+    }
+
+    fn output_latency_ms(&self) -> Option<f64> {
+        self.latency_ms()
     }
 
     fn stop(self: Box<Self>) -> bool {
@@ -279,10 +291,20 @@ struct State {
     output: Option<Running>,
     in_flight: Option<u64>,
     metrics: AudioMetrics,
+    gain: OutputStage,
+    mute: MuteState,
+    telemetry: Option<RenderTelemetry>,
+    render_pass: Option<Pass>,
 }
 
 #[derive(Clone)]
 pub struct AudioBridge(Arc<Mutex<State>>, Arc<OutputTrace>);
+
+impl std::fmt::Debug for AudioBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioBridge").finish_non_exhaustive()
+    }
+}
 
 impl AudioBridge {
     /// This is a per-Machine opt-in, not an instruction to open a device.
@@ -332,6 +354,10 @@ impl AudioBridge {
                 output: None,
                 in_flight: None,
                 metrics: AudioMetrics::default(),
+                gain: OutputStage::new(),
+                mute: MuteState::default(),
+                telemetry: None,
+                render_pass: None,
             })),
             Arc::new(OutputTrace::new(enabled && trace)),
         )
@@ -363,6 +389,58 @@ impl AudioBridge {
         metrics
     }
 
+    /// `-[AVAudioSession outputVolume]`: the user's device volume, never a value
+    /// guest code wrote.
+    pub fn output_volume(&self) -> f32 {
+        self.0.lock().unwrap().gain.output_volume()
+    }
+
+    /// A guest write to the read-only system volume: refused and ranked-logged.
+    pub fn refuse_guest_volume(
+        &self,
+    ) -> Result<(), super::audio_audio_volume_control::VolumeFailure> {
+        self.0.lock().unwrap().gain.refuse_guest_volume()
+    }
+
+    /// `-[AVAudioSession isOutputMuted]`.
+    pub fn output_muted(&self) -> bool {
+        self.0.lock().unwrap().mute.output_muted()
+    }
+
+    /// `-[AVAudioSession setOutputMuted:]`, applied from the next buffer.
+    pub fn set_output_muted(&self, muted: bool) {
+        self.0.lock().unwrap().mute.set_output_muted(muted);
+    }
+
+    /// Follow the session category, so the silent-switch rule applies to the
+    /// next buffer. False for a symbol Apple's table does not define.
+    pub fn set_output_category(&self, category: &str) -> bool {
+        self.0.lock().unwrap().mute.set_category(category)
+    }
+
+    /// One line when the switch state has no host source, else nothing.
+    pub fn output_switch_gate(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .mute
+            .gate_reason()
+            .map(|reason| format!("[AudioToolbox] output gate: {reason}"))
+    }
+
+    /// Host-measured output latency of the open sink, if it measures one.
+    pub fn output_latency_ms(&self) -> Option<f64> {
+        let s = self.0.lock().unwrap();
+        s.output
+            .as_ref()
+            .and_then(|out| out.sink.output_latency_ms())
+    }
+
+    /// The render-callback measurements for the last run, one log line.
+    pub fn render_telemetry(&self) -> Option<String> {
+        self.0.lock().unwrap().telemetry.as_ref().map(|t| t.report())
+    }
+
     /// Prepare at most one callback, in small blocks limited by both the
     /// configured slice size and frames drained by the real device. Callers
     /// can request a few callbacks per Machine tick to refill the bounded ring.
@@ -386,6 +464,11 @@ impl AudioBridge {
         }
         let call = s.unit.prepare_render(id, frames, mem)?;
         s.in_flight = Some(id);
+        let pass = s
+            .telemetry
+            .as_mut()
+            .map(|telemetry| telemetry.begin(now_seconds()));
+        s.render_pass = pass;
         Ok(Some(call))
     }
 
@@ -394,7 +477,33 @@ impl AudioBridge {
     pub fn finish(&self, status: i32, mem: &mut GuestMemory) -> Result<(), i32> {
         let mut s = self.0.lock().unwrap();
         let id = s.in_flight.take().ok_or(PARAM)?;
-        let samples = s.unit.finish_render(id, status, mem)?;
+        let mut samples = s.unit.finish_render(id, status, mem)?;
+        let channels = s
+            .output
+            .as_ref()
+            .filter(|o| o.id == id)
+            .map_or(0, |o| usize::from(o.producer.format().channels()));
+        s.gain.apply(&mut samples, channels as u16);
+        if s.mute.plan().silenced {
+            super::audio_mute_switch_behaviour::apply_silence(&mut samples);
+        }
+        let rendered_frames = if channels == 0 {
+            0
+        } else {
+            (samples.len() / channels) as u32
+        };
+        let render_pass = s.render_pass.take();
+        if let (Some(telemetry), Some(pass)) = (s.telemetry.as_mut(), render_pass) {
+            telemetry.finish(
+                pass,
+                now_seconds(),
+                Rendered {
+                    status,
+                    frames: rendered_frames,
+                    silence_frames: 0,
+                },
+            );
+        }
         let out = s
             .output
             .as_mut()
@@ -506,6 +615,15 @@ impl State {
             true
         })?;
         self.output = output;
+        let telemetry = self.output.as_ref().map(|out| {
+            RenderTelemetry::new(
+                out.producer.format().sample_rate(),
+                out.render_frames,
+                now_seconds(),
+            )
+        });
+        self.telemetry = telemetry;
+        self.render_pass = None;
         self.metrics.last_batch_nonzero_frames = 0;
         Ok(())
     }
@@ -535,6 +653,9 @@ impl State {
             .transport_underrun_frames
             .saturating_add(diagnostics.underrun_frames());
         self.unit.stop(id)?;
+        if let Some(telemetry) = self.telemetry.take() {
+            eprintln!("{}", telemetry.report());
+        }
         if stopped {
             Ok(())
         } else {
@@ -545,6 +666,12 @@ impl State {
 
 /// Frames with at least one nonzero sample, in one pass without iterator
 /// adapters (this runs once per pump on the guest thread).
+/// Session time in seconds from the host monotonic clock, the epoch the render
+/// telemetry uses.
+fn now_seconds() -> f64 {
+    wineglass_host::time::monotonic_nanos() as f64 / 1e9
+}
+
 fn count_nonzero_frames(samples: &[f32], channels: usize) -> usize {
     let mut n = 0;
     for frame in samples.chunks_exact(channels) {

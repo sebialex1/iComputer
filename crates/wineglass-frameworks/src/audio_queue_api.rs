@@ -4,6 +4,7 @@
 //! runs via a resumable Darwin ABI call only after releasing the bridge lock.
 
 use super::audio_queue::{AudioQueues, Refill, Render};
+use super::audio_audioqueue_buffer_refill::Monitor;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -104,6 +105,7 @@ struct Bridge {
     trace: ApiTrace,
     queues: AudioQueues,
     backend: BTreeMap<u64, Backend>,
+    refill: Monitor,
 }
 
 type Shared = Arc<Mutex<Bridge>>;
@@ -517,7 +519,13 @@ fn step(
                 buffer,
                 frames,
             } => {
-                if let Render::Frames(_) = b.queues.render_into(mem, op.id, buffer, time, frames)? {
+                let outcome = b.queues.render_into(mem, op.id, buffer, time, frames)?;
+                let now_us = wineglass_host::time::monotonic_nanos() / 1000;
+                match &outcome {
+                    Render::Frames(rendered) => b.refill.note_render(op.id, *rendered, now_us),
+                    Render::NeedInput => b.refill.note_render(op.id, 0, now_us),
+                }
+                if let Render::Frames(_) = outcome {
                     return Ok(None);
                 }
             }

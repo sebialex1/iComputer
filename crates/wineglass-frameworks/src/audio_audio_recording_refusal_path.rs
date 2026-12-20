@@ -319,7 +319,7 @@ fn invoke_permission_block(
     mem: &GuestMemory,
 ) -> StubOutcome {
     if block != 0 {
-        if let Some(invoke) = mem.read_u64(block.wrapping_add(BLOCK_INVOKE_OFFSET)) {
+        if let Ok(invoke) = mem.read_u64(block.wrapping_add(BLOCK_INVOKE_OFFSET)) {
             if invoke != 0 {
                 if granted {
                     GRANTED_CALLBACKS.fetch_add(1, Ordering::Relaxed);
