@@ -32,7 +32,9 @@ pub fn clear_color() -> Color {
 
 pub struct Gpu {
     pub surface: Surface<'static>,
-    pub device: Device,
+    /// Shared so guest-texture uploads can hold the same handle the graphics
+    /// shell needs; `Arc` derefs to `Device` for every plain wgpu call.
+    pub device: std::sync::Arc<Device>,
     pub queue: Queue,
     pub config: SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
@@ -108,6 +110,7 @@ impl Gpu {
         };
         surface.configure(&device, &config);
         let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+        let device = std::sync::Arc::new(device);
         Ok(Self {
             surface,
             device,
@@ -118,7 +121,7 @@ impl Gpu {
     }
 
     /// Split borrows for hosts that paint guest textures before the UI pass.
-    pub fn parts(&mut self) -> (&Device, &Queue, &mut egui_wgpu::Renderer) {
+    pub fn parts(&mut self) -> (&std::sync::Arc<Device>, &Queue, &mut egui_wgpu::Renderer) {
         (&self.device, &self.queue, &mut self.renderer)
     }
 

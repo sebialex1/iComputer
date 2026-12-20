@@ -53,7 +53,7 @@ impl EmbeddedShell {
     pub fn frame(
         &mut self,
         raw: RawInput,
-        device: &wgpu::Device,
+        device: &std::sync::Arc<wgpu::Device>,
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
     ) -> (Context, FullOutput) {

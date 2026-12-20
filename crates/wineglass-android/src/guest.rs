@@ -550,7 +550,7 @@ fn deliver_touch(
 // user-data directory.
 // ---------------------------------------------------------------------------
 
-type Files = BTreeMap<String, Vec<u8>>;
+type Files = BTreeMap<String, std::sync::Arc<Vec<u8>>>;
 
 fn insert(files: &mut Files, name: &str, reader: impl Read, budget: &mut u64) -> Result<()> {
     ensure!(
@@ -568,7 +568,9 @@ fn insert(files: &mut Files, name: &str, reader: impl Read, budget: &mut u64) ->
     );
     *budget -= bytes.len() as u64;
     ensure!(
-        files.insert(name.into(), bytes).is_none(),
+        files
+            .insert(name.into(), std::sync::Arc::new(bytes))
+            .is_none(),
         "duplicate entry {name}"
     );
     Ok(())
@@ -737,7 +739,10 @@ fn inspect_resources(files: &Files, mut log: impl FnMut(String)) -> Result<()> {
     Ok(())
 }
 
-fn load_bundle(path: &Path, data: &Data) -> Result<(Vec<u8>, Option<AppContainer>)> {
+fn load_bundle(
+    path: &Path,
+    data: &Data,
+) -> Result<(std::sync::Arc<Vec<u8>>, Option<AppContainer>)> {
     let log = data.log.clone();
     let mut files = match path
         .extension()
@@ -748,7 +753,7 @@ fn load_bundle(path: &Path, data: &Data) -> Result<(Vec<u8>, Option<AppContainer
     {
         "ipa" => archive(fs::File::open(path)?)?,
         "app" => directory(path)?,
-        _ => return Ok((fs::read(path)?, None)),
+        _ => return Ok((std::sync::Arc::new(fs::read(path)?), None)),
     };
     let (id, exe, landscape, hidden) =
         info(files.get("Info.plist").context("missing Info.plist")?)?;
