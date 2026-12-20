@@ -2,6 +2,17 @@
 
 Updated after every meaningful step. Newest first.
 
+## 2026-12-20 22:20 - agent reports
+- #3 foundation_http: DONE, no changes needed (all items already present); 8 tests pass.
+
+## 2026-12-20 22:15 - orchestrator launched 30 subagents
+Checkpoint commit 4f7d50f (local, unpushed) on android-port. Subagents edit working tree only; ownership in SUBAGENTS.md.
+Exact stop point: waiting for DONE/BLOCKED messages from agents 1-30. Next command if interrupted:
+`cd /home/mxxme/iComputer && git status -sb && ls docs/android-port-handoff/agents/` then integrate per Requested-integration sections,
+`/tmp/wg-build.sh test --offline --locked --workspace`, then push for CI APK.
+
+Updated after every meaningful step. Newest first.
+
 ## 2026-12-20 21:00 - device run of CI APK (run 50665610562, commit 3d37587)
 
 Installed on SM-S901B (had to uninstall: debug-signed CI APK vs old signature; library re-imported
