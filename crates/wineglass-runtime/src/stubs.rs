@@ -25,6 +25,7 @@ pub use log_buffer::{LogSnapshot, StubLog};
 mod inet;
 mod net_extra;
 mod os_dlopen_refusal;
+mod os_getenv_setenv;
 mod os_mach_timebase_info;
 mod procinfo;
 pub(crate) mod pthread_attrs;
@@ -1243,11 +1244,141 @@ impl StubRegistry {
                 StubOutcome::Exit(134)
             }),
         );
-        self.register("getenv", stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-            let name = mem.read_cstring(a.args[0], 256).unwrap_or_default();
-            eprintln!("[wineglass:stub] getenv({name:?}) -> NULL (phase 2: no guest env mediation yet) call_site=0x{:x}", a.call_site);
-            StubOutcome::Return(0)
-        }));
+        // ---- Guest environment (Darwin getenv/setenv/unsetenv/putenv) ----
+        // Semantics live in os_getenv_setenv; this bridges guest memory, the
+        // guest heap and the errno return convention.
+        struct EnvironmentHeap<'a> {
+            heap: &'a std::sync::Arc<std::sync::Mutex<HeapState>>,
+            mem: &'a mut GuestMemory,
+        }
+        impl os_getenv_setenv::GuestHeap for EnvironmentHeap<'_> {
+            fn alloc(&mut self, bytes: u64) -> u64 {
+                self.heap.lock().unwrap().alloc(bytes)
+            }
+            fn free(&mut self, pointer: u64) {
+                self.heap.lock().unwrap().free(pointer);
+            }
+            fn write(&mut self, pointer: u64, bytes: &[u8]) -> bool {
+                self.mem.write_bytes(pointer, bytes).is_ok()
+            }
+        }
+        fn read_argument(mem: &GuestMemory, pointer: u64) -> Result<Option<String>, u32> {
+            if pointer == 0 {
+                return Ok(None);
+            }
+            mem.read_cstring(pointer, 4096)
+                .map(Some)
+                .map_err(|_| os_getenv_setenv::EFAULT)
+        }
+        // The launcher seeds this with the app container's HOME/TMPDIR/LANG;
+        // until it does, getenv keeps answering NULL exactly as before.
+        let environment =
+            std::sync::Arc::new(std::sync::Mutex::new(os_getenv_setenv::Environment::new()));
+        {
+            let environment = environment.clone();
+            self.register(
+                "getenv",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let name = match read_argument(mem, a.args[0]) {
+                        Ok(name) => name,
+                        Err(_) => return StubOutcome::Return(0),
+                    };
+                    StubOutcome::Return(
+                        environment
+                            .lock()
+                            .unwrap()
+                            .getenv(name.as_deref())
+                            .unwrap_or(0),
+                    )
+                }),
+            );
+        }
+        {
+            let environment = environment.clone();
+            let heap = heap.clone();
+            self.register(
+                "setenv",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let failure = |errno| StubOutcome::ReturnWithErrno {
+                        value: (-1i64) as u64,
+                        errno,
+                    };
+                    let name = match read_argument(mem, a.args[0]) {
+                        Ok(name) => name,
+                        Err(errno) => return failure(errno),
+                    };
+                    let value = match read_argument(mem, a.args[1]) {
+                        Ok(value) => value,
+                        Err(errno) => return failure(errno),
+                    };
+                    let mut guest = EnvironmentHeap { heap: &heap, mem };
+                    match environment.lock().unwrap().setenv(
+                        name.as_deref(),
+                        value.as_deref(),
+                        a.args[2] != 0,
+                        &mut guest,
+                    ) {
+                        Ok(()) => StubOutcome::Return(0),
+                        Err(errno) => failure(errno),
+                    }
+                }),
+            );
+        }
+        {
+            let environment = environment.clone();
+            let heap = heap.clone();
+            self.register(
+                "unsetenv",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let failure = |errno| StubOutcome::ReturnWithErrno {
+                        value: (-1i64) as u64,
+                        errno,
+                    };
+                    let name = match read_argument(mem, a.args[0]) {
+                        Ok(name) => name,
+                        Err(errno) => return failure(errno),
+                    };
+                    let mut guest = EnvironmentHeap { heap: &heap, mem };
+                    match environment
+                        .lock()
+                        .unwrap()
+                        .unsetenv(name.as_deref(), &mut guest)
+                    {
+                        Ok(_) => StubOutcome::Return(0),
+                        Err(errno) => failure(errno),
+                    }
+                }),
+            );
+        }
+        {
+            let environment = environment.clone();
+            let heap = heap.clone();
+            self.register(
+                "putenv",
+                stub_handler(move |a: &StubArgs, mem: &mut GuestMemory, _o| {
+                    let failure = |errno| StubOutcome::ReturnWithErrno {
+                        value: (-1i64) as u64,
+                        errno,
+                    };
+                    let string = match read_argument(mem, a.args[0]) {
+                        Ok(string) => string,
+                        Err(errno) => return failure(errno),
+                    };
+                    let mut guest = EnvironmentHeap { heap: &heap, mem };
+                    match string {
+                        None => failure(os_getenv_setenv::EINVAL),
+                        Some(string) => match environment
+                            .lock()
+                            .unwrap()
+                            .putenv(Some(&string), &mut guest)
+                        {
+                            Ok(()) => StubOutcome::Return(0),
+                            Err(errno) => failure(errno),
+                        },
+                    }
+                }),
+            );
+        }
         // ---- Real host time (no fixed epoch!) ----
         self.register(
             "time",
