@@ -681,7 +681,30 @@ fn draw(
             ));
         }
 
-        if matches!(mesh.material, Some(Pass::Glass | Pass::Metal)) && xyzw[3] > 0.0001 {
+        let mut uv = uv;
+        if mesh.material == Some(Pass::Ball) {
+            // Approximate the second sampler with the opaque scene as for metal.
+            let z = if let Some((slot, _)) = mesh.texture {
+                attr(slot, index).map_err(|c| DrawFailure::new(c, "could not read ball normal"))?[2]
+            } else {
+                0.
+            };
+            let nx = 2. * uv[0] - 1.;
+            let ny = 2. * uv[1] - 1.;
+            let length = (nx * nx + ny * ny + 9. * z * z).sqrt().max(1e-6);
+            let scale = 0.25 / (xyzw[2] + 0.4).max(0.001);
+            let env = ctx.depth.sample(
+                ctx,
+                [
+                    0.5 + xyzw[0] * scale + 0.5 * nx / length,
+                    0.5 - xyzw[1] * scale - 0.5 * ny / length,
+                ],
+            );
+            for k in 0..3 {
+                color[k] = (color[k] as u16 * env[k] as u16 / 255) as u8;
+            }
+            uv[1] = 1. - uv[1];
+        } else if matches!(mesh.material, Some(Pass::Glass | Pass::Metal)) && xyzw[3] > 0.0001 {
             let [nx, ny, nz, _] = mesh
                 .normal
                 .and_then(|slot| attr(slot, index).ok())

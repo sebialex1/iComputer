@@ -308,6 +308,10 @@ impl Pipeline {
                 Some(Pass::Glass)
             } else if src.contains("vCol = aColor * light") && src.contains("vNormal") {
                 Some(Pass::Metal)
+            } else if src.contains("vScreenTexCoord + normal.xy")
+                && src.contains("c.a = b.a * vColor.a")
+            {
+                Some(Pass::Ball)
             } else if src.contains("vColor.a *= 1.0-fog") && src.contains("aAlpha") {
                 Some(Pass::Sprite)
             } else if src.contains("vec4(aColor.rgb, 0.5)")

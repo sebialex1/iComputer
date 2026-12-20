@@ -21,6 +21,34 @@ fn decode_sound(data: &[u8], channels: u32, rate: u32) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
+// The mesh loader repeatedly reads a single little-endian word. Only
+// accelerate its in-memory stream. Other stream subclasses and short reads
+// must run the guest method with the original cursor and output untouched.
+fn read_mesh_word(mem: &mut GuestMemory, stream: u64, dest: u64) -> Option<()> {
+    let end = stream.checked_add(0x448)?;
+    if !mem.is_mapped(stream, 0x448)
+        || !mem.is_mapped(dest, 4)
+        || (dest < end && dest.checked_add(4)? > stream)
+    {
+        return None;
+    }
+    let table = mem.read_u64(stream).ok()?;
+    if mem.read_u64(table.checked_add(0x18)?).ok()? != 0x10001613c {
+        return None;
+    }
+    let pos = mem.read_u64(stream + 0x430).ok()?;
+    let next = pos.checked_add(4)?;
+    if next > mem.read_u64(stream + 0x440).ok()? {
+        return None;
+    }
+    let src = mem.read_u64(stream + 0x20).ok()?.checked_add(pos)?;
+    let value = mem.read_u32(src).ok()?;
+    let count = mem.read_u32(stream + 12).ok()?;
+    mem.write_u32(dest, value).ok()?;
+    mem.write_u64(stream + 0x430, next).ok()?;
+    mem.write_u32(stream + 12, count.wrapping_add(4)).ok()
+}
+
 // This ABI is specific to the inspected 1.5.8 asset loaders. The guest
 // still opens each asset, allocates its buffer and performs its own GL upload.
 pub fn accelerate_assets(
@@ -45,10 +73,35 @@ pub fn accelerate_assets(
     {
         sites.push(0x100083108);
     }
+    // Check both call sequences, the read wrapper and the virtual method.
+    if [
+        (0x10001613c, 0x68, 0x1af71cd4),
+        (0x10006b984, 0x40, 0xc52ed4a9),
+        (0x1000e0fe8, 0x34, 0x9df6cbc3),
+        (0x1000eab78, 0x34, 0x9adaea50),
+    ]
+    .into_iter()
+    .all(|(addr, len, crc)| {
+        machine
+            .memory
+            .read_bytes(addr, len)
+            .is_ok_and(|bytes| crc32fast::hash(&bytes) == crc)
+    }) {
+        for first in [0x1000e0fe8, 0x1000eab78] {
+            sites.extend((0..5).map(|i| first + i * 12));
+        }
+    }
     let mut active: Option<(u64, String, usize)> = None;
     machine.native_calls = Some((
         sites,
         Box::new(move |pc, cpu, mem| {
+            if pc >= 0x1000e0fe8 {
+                if read_mesh_word(mem, cpu.x[0], cpu.x[1]).is_none() {
+                    return false;
+                }
+                cpu.x[0] = 1;
+                return true;
+            }
             let mut g = state.lock().unwrap();
             if pc == 0x100083108 {
                 let [decoder, dest, limit, ..] = cpu.x;
@@ -182,4 +235,25 @@ pub fn accelerate_assets(
             true
         }),
     ));
+}
+
+#[test]
+fn mesh_read_checks_stream_type_bounds_and_destination_before_advancing() {
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x3000);
+    mem.write_u64(0x1000, 0x2000).unwrap();
+    mem.write_u64(0x1020, 0x2ffe).unwrap();
+    mem.write_u64(0x1440, 4).unwrap();
+    mem.write_u32(0x2ffe, 0xdeadbeef).unwrap();
+    assert_eq!(read_mesh_word(&mut mem, 0x1000, 0x1800), None);
+    mem.write_u64(0x2018, 0x10001613c).unwrap();
+    for dest in [0x1430, 0x3ffe, u64::MAX] {
+        assert_eq!(read_mesh_word(&mut mem, 0x1000, dest), None);
+    }
+    assert_eq!(read_mesh_word(&mut mem, 0x1000, 0x1800), Some(()));
+    assert_eq!(read_mesh_word(&mut mem, 0x1000, 0x1804), None);
+    assert_eq!(mem.read_u32(0x1800).unwrap(), 0xdeadbeef);
+    assert_eq!(mem.read_u32(0x1804).unwrap(), 0);
+    assert_eq!(mem.read_u32(0x100c).unwrap(), 4);
+    assert_eq!(mem.read_u64(0x1430).unwrap(), 4);
 }

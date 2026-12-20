@@ -92,44 +92,74 @@ pub fn settings(app: &mut Launcher, ui: &mut Ui) {
 
 fn appearance(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
-    row(ui, p, "Theme", |ui| {
-        ui.visuals_mut().selection.bg_fill = p.hover;
-        ui.spacing_mut().item_spacing.x = 2.;
-        for (name, t) in [
-            ("Dark", Theme::Dark),
-            ("Light", Theme::Light),
-            ("System", Theme::System),
-        ] {
-            ui.selectable_value(&mut app.prefs.theme, t, RichText::new(name).size(10.));
-        }
-    });
-    row(ui, p, "Accent color", |ui| {
-        for i in (0..ACCENTS.len()).rev() {
-            let (r, res) = ui.allocate_exact_size(vec2(18., 18.), Sense::click());
-            ui.painter().circle_filled(r.center(), 7., ACCENTS[i]);
-            if app.prefs.accent as usize == i {
-                ui.painter()
-                    .circle_stroke(r.center(), 9., Stroke::new(1_f32, ACCENTS[i]));
+    row(
+        ui,
+        p,
+        "Theme",
+        "Choose a light or dark launcher, or follow your system theme.",
+        |ui| {
+            ui.visuals_mut().selection.bg_fill = p.hover;
+            ui.spacing_mut().item_spacing.x = 2.;
+            for (name, t) in [
+                ("Dark", Theme::Dark),
+                ("Light", Theme::Light),
+                ("System", Theme::System),
+            ] {
+                ui.selectable_value(&mut app.prefs.theme, t, RichText::new(name).size(10.));
             }
-            if res.clicked() {
-                app.prefs.accent = i as u8;
+        },
+    );
+    row(
+        ui,
+        p,
+        "Accent color",
+        "Choose the highlight color for selected items and switches in the launcher.",
+        |ui| {
+            for i in (0..ACCENTS.len()).rev() {
+                let (r, res) = ui.allocate_exact_size(vec2(18., 18.), Sense::click());
+                ui.painter().circle_filled(r.center(), 7., ACCENTS[i]);
+                if app.prefs.accent as usize == i {
+                    ui.painter()
+                        .circle_stroke(r.center(), 9., Stroke::new(1_f32, ACCENTS[i]));
+                }
+                if res.clicked() {
+                    app.prefs.accent = i as u8;
+                }
             }
-        }
-    });
-    row(ui, p, "Status bar", |ui| {
-        toggle(ui, &mut app.prefs.status, p)
-            .on_hover_text("Next launch; apps can still hide their own status bar");
-    });
-    row(ui, p, "Clock 24-hour", |ui| {
-        toggle(ui, &mut app.prefs.clock24, p).on_hover_text("Next launch");
-    });
-    row(ui, p, "Window scale", |ui| {
-        ui.label(RichText::new(format!("{}%", app.prefs.window_scale)).size(9.5));
-        ui.spacing_mut().slider_width = 140.;
-        ui.add(Slider::new(&mut app.prefs.window_scale, 50..=200).show_value(false))
-            .on_hover_text("Next launch; changes the native app window");
-    });
-    row(ui, p, "Vsync", |ui| {
+        },
+    );
+    row(
+        ui,
+        p,
+        "Status bar",
+        "Show the iOS status bar when the app allows it. Takes effect on the next launch.",
+        |ui| {
+            toggle(ui, &mut app.prefs.status, p)
+                .on_hover_text("Next launch; apps can still hide their own status bar");
+        },
+    );
+    row(
+        ui,
+        p,
+        "Clock 24-hour",
+        "Use 24-hour time in the iOS status bar, such as 18:30 for 6:30 PM.",
+        |ui| {
+            toggle(ui, &mut app.prefs.clock24, p).on_hover_text("Next launch");
+        },
+    );
+    row(
+        ui,
+        p,
+        "Window scale",
+        "Set the initial app window size as a percentage of the guest screen size.",
+        |ui| {
+            ui.label(RichText::new(format!("{}%", app.prefs.window_scale)).size(9.5));
+            ui.spacing_mut().slider_width = 140.;
+            ui.add(Slider::new(&mut app.prefs.window_scale, 50..=200).show_value(false))
+                .on_hover_text("Next launch; changes the native app window");
+        },
+    );
+    row(ui, p, "Vsync", "Sync frame presentation with your monitor to reduce tearing. Some drivers keep it enabled.", |ui| {
         toggle(ui, &mut app.prefs.vsync, p)
             .on_hover_text("Next launch; disabling depends on the display driver");
     });
@@ -186,11 +216,17 @@ fn folders(app: &mut Launcher, ui: &mut Ui) {
         app.browse(PickKind::Folder, ui.ctx());
     }
     ui.add_space(12.);
-    row(ui, p, "Watch folders for new apps", |ui| {
-        if toggle(ui, &mut app.prefs.watch_folders, p).changed() {
-            app.invalidate(ui.ctx());
-        }
-    });
+    row(
+        ui,
+        p,
+        "Watch folders for new apps",
+        "Automatically check your library folders for new IPA files while the launcher is open.",
+        |ui| {
+            if toggle(ui, &mut app.prefs.watch_folders, p).changed() {
+                app.invalidate(ui.ctx());
+            }
+        },
+    );
     if let Some(error) = app.picker_notice() {
         ui.label(RichText::new(error).size(10.).color(p.red));
     }
@@ -201,23 +237,29 @@ fn folders(app: &mut Launcher, ui: &mut Ui) {
 
 fn display(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
-    row(ui, p, "Guest screen", |ui| {
-        ComboBox::from_id_source("guest-screen")
-            .selected_text(&app.prefs.screen)
-            .show_ui(ui, |ui| {
-                for (label, value) in [
-                    ("Default · 844×390", "844x390"),
-                    ("16:9 · 720×405", "720x405"),
-                    ("16:9 · 960×540", "960x540"),
-                ] {
-                    ui.selectable_value(&mut app.prefs.screen, value.into(), label);
-                }
-            });
-    });
-    row(ui, p, "2× guest render density", |ui| {
+    row(
+        ui,
+        p,
+        "Guest screen",
+        "Choose the screen size and aspect ratio the app sees. This can change its layout.",
+        |ui| {
+            ComboBox::from_id_source("guest-screen")
+                .selected_text(&app.prefs.screen)
+                .show_ui(ui, |ui| {
+                    for (label, value) in [
+                        ("Default · 844×390", "844x390"),
+                        ("16:9 · 720×405", "720x405"),
+                        ("16:9 · 960×540", "960x540"),
+                    ] {
+                        ui.selectable_value(&mut app.prefs.screen, value.into(), label);
+                    }
+                });
+        },
+    );
+    row(ui, p, "2× guest render density", "Request twice as many pixels in each direction for sharper graphics. This can lower frame rates.", |ui| {
         toggle(ui, &mut app.prefs.high_density, p);
     });
-    row(ui, p, "Open maximized", |ui| {
+    row(ui, p, "Open maximized", "Start the next app with its window expanded to fill the desktop. The guest screen size stays the same.", |ui| {
         toggle(ui, &mut app.prefs.maximized, p);
     });
     ui.label(
@@ -231,11 +273,17 @@ fn display(app: &mut Launcher, ui: &mut Ui) {
 
 fn performance(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
-    row(ui, p, "Audio", |ui| {
-        toggle(ui, &mut app.prefs.audio, p);
-    });
+    row(
+        ui,
+        p,
+        "Audio",
+        "Play sound from the next app you open.",
+        |ui| {
+            toggle(ui, &mut app.prefs.audio, p);
+        },
+    );
     if cfg!(windows) {
-        row(ui, p, "Windows audio backend", |ui| {
+        row(ui, p, "Windows audio backend", "Choose how Windows plays app audio. Try the other option if sound crackles or cuts out.", |ui| {
             ui.add_enabled_ui(app.prefs.audio, |ui| {
                 ui.selectable_value(&mut app.prefs.wasapi, true, "WASAPI");
                 ui.selectable_value(&mut app.prefs.wasapi, false, "WinMM");
@@ -257,7 +305,7 @@ const NETWORK_MODES: [(NetworkMode, &str); 3] = [
 
 fn network(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
-    row(ui, p, "Network access", |ui| {
+    row(ui, p, "Network access", "Block network requests, allow approved public hosts, or allow all public hosts. Local devices stay blocked.", |ui| {
         // The row controls are right-to-left, so render these in reverse.
         for (mode, label) in NETWORK_MODES.into_iter().rev() {
             ui.selectable_value(&mut app.prefs.network_mode, mode, label);
@@ -312,23 +360,29 @@ mod tests {
 }
 fn developer(app: &mut Launcher, ui: &mut Ui) {
     if cfg!(any(windows, target_os = "linux")) {
-        row(ui, app.color, "Game log console", |ui| {
+        row(ui, app.color, "Game log console", "Open a separate read-only window showing live runtime messages when you launch an app.", |ui| {
             toggle(ui, &mut app.prefs.game_log_console, app.color)
                 .on_hover_text("Open a separate read-only log window on the next launch");
         });
     }
     let p = app.color;
-    row(ui, p, "Debug logging", |ui| {
-        toggle(ui, &mut app.prefs.debug_logging, p).on_hover_text(
-            "Adds timing and status details on the next launch. May affect performance.",
-        );
-    });
+    row(
+        ui,
+        p,
+        "Debug logging",
+        "Record extra timing and status details for troubleshooting. This can slow down the app.",
+        |ui| {
+            toggle(ui, &mut app.prefs.debug_logging, p).on_hover_text(
+                "Adds timing and status details on the next launch. May affect performance.",
+            );
+        },
+    );
     ui.label(
         RichText::new("Applies next launch. Debug logging may affect performance.")
             .color(p.muted)
             .size(10.),
     );
-    row(ui, p, "Startup budget", |ui| {
+    row(ui, p, "Startup budget", "Limit how many instructions the app can run during startup. Raise it if an app hits the limit while loading.", |ui| {
         if app.prefs.startup_steps.is_some() {
             if ui.small_button("Use default").clicked() {
                 app.prefs.startup_steps = None;

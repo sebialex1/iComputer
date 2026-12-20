@@ -1175,6 +1175,43 @@ impl Machine {
     }
 
     #[inline]
+    fn add_sub_immediate(&mut self, w: u32) {
+        let sf = (w >> 31) & 1;
+        let sub = (w >> 30) & 1 == 1;
+        let setflags = (w >> 29) & 1 == 1;
+        let sh = (w >> 22) & 1;
+        let mut imm = ((w >> 10) & 0xFFF) as u64;
+        if sh == 1 {
+            imm <<= 12;
+        }
+        let rn = (w >> 5) & 0x1F;
+        let rd = w & 0x1F;
+        let a = self.cpu.read_sp(rn);
+        let r = if sub {
+            a.wrapping_sub(imm)
+        } else {
+            a.wrapping_add(imm)
+        };
+        if setflags {
+            let width = if sf == 1 { 64 } else { 32 };
+            if sub {
+                self.cpu.set_flags_sub(a, imm, r, width);
+            } else {
+                self.cpu.set_flags_add(a, imm, r, width);
+            }
+        }
+        // Rd=31 is SP only for the non-flag-setting form; with S=1 (CMP/
+        // ADDS/SUBS) register 31 is XZR and the result is discarded.
+        if setflags {
+            self.cpu
+                .write(rd, if sf == 1 { r } else { (r as u32) as u64 });
+        } else {
+            self.cpu
+                .write_sp(rd, if sf == 1 { r } else { (r as u32) as u64 });
+        }
+    }
+
+    #[inline]
     fn execute(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
         if w & 0x3e00_0000 == 0x3800_0000 {
             return self.execute_integer_memory(w);
@@ -1187,6 +1224,72 @@ impl Machine {
             && Self::canonical_scalar_fp_memory(w)
         {
             return self.execute_fp_memory(w);
+        }
+        if self.fast_instruction_slice {
+            // Common loop operations can avoid the general decoder.
+            if w & 0x1f00_0000 == 0x1100_0000 {
+                self.add_sub_immediate(w);
+                return Ok(());
+            }
+            if w & 0xff00_0010 == 0x5400_0000 {
+                if self.cpu.cond(w & 15) {
+                    self.cpu.pc =
+                        pc.wrapping_add((sign_extend(((w >> 5) & 0x7ffff) as i64, 19) << 2) as u64);
+                }
+                return Ok(());
+            }
+            if w & 0x7fe0_ffe0 == 0x2a00_03e0 {
+                let value = self.cpu.read((w >> 16) & 31);
+                self.cpu.write(
+                    w & 31,
+                    if w >> 31 == 0 {
+                        value as u32 as u64
+                    } else {
+                        value
+                    },
+                );
+                return Ok(());
+            }
+            if w & 0xff80_0000 == 0x1e00_0000 {
+                let rn = ((w >> 5) & 31) as usize;
+                let rm = ((w >> 16) & 31) as usize;
+                let rd = (w & 31) as usize;
+                if w & 0x0020_0c00 == 0x0020_0c00 {
+                    self.cpu.fp[rd] = self.cpu.fp[if self.cpu.cond((w >> 12) & 15) {
+                        rn
+                    } else {
+                        rm
+                    }];
+                    return Ok(());
+                }
+                if w & 0x0020_fc07 == 0x0020_2000 || w & 0x0020_0c00 == 0x0020_0400 {
+                    if w & 0xc00 == 0x400 && !self.cpu.cond((w >> 12) & 15) {
+                        self.cpu.n = w & 8 != 0;
+                        self.cpu.z = w & 4 != 0;
+                        self.cpu.c = w & 2 != 0;
+                        self.cpu.v = w & 1 != 0;
+                    } else {
+                        let operand = |reg: usize| {
+                            if w & (1 << 22) == 0 {
+                                f32::from_bits(self.cpu.fp[reg] as u32) as f64
+                            } else {
+                                f64::from_bits(self.cpu.fp[reg])
+                            }
+                        };
+                        let x = operand(rn);
+                        let y = if w & 0xc00 == 0 && w & 8 != 0 {
+                            0.
+                        } else {
+                            operand(rm)
+                        };
+                        self.cpu.n = x < y;
+                        self.cpu.z = x == y;
+                        self.cpu.c = !self.cpu.n;
+                        self.cpu.v = x.is_nan() || y.is_nan();
+                    }
+                    return Ok(());
+                }
+            }
         }
         use scalar_fp_route::ScalarFpRoute;
         match scalar_fp_route::scalar_fp_route(w) {
@@ -1524,41 +1627,8 @@ impl Machine {
                 .write(rd, if sf == 1 { val } else { (val as u32) as u64 });
             return Ok(());
         }
-        // ADD/SUB immediate (bits 28..24 = 10001)
-        if ((w >> 24) & 0x1F) == 0x11 {
-            let sf = (w >> 31) & 1;
-            let sub = (w >> 30) & 1 == 1;
-            let setflags = (w >> 29) & 1 == 1;
-            let sh = (w >> 22) & 1;
-            let mut imm = ((w >> 10) & 0xFFF) as u64;
-            if sh == 1 {
-                imm <<= 12;
-            }
-            let rn = (w >> 5) & 0x1F;
-            let rd = w & 0x1F;
-            let a = self.cpu.read_sp(rn);
-            let r = if sub {
-                a.wrapping_sub(imm)
-            } else {
-                a.wrapping_add(imm)
-            };
-            if setflags {
-                let width = if sf == 1 { 64 } else { 32 };
-                if sub {
-                    self.cpu.set_flags_sub(a, imm, r, width);
-                } else {
-                    self.cpu.set_flags_add(a, imm, r, width);
-                }
-            }
-            // Rd=31 is SP only for the non-flag-setting form; with S=1 (CMP/
-            // ADDS/SUBS) register 31 is XZR and the result is discarded.
-            if setflags {
-                self.cpu
-                    .write(rd, if sf == 1 { r } else { (r as u32) as u64 });
-            } else {
-                self.cpu
-                    .write_sp(rd, if sf == 1 { r } else { (r as u32) as u64 });
-            }
+        if w & 0x1f00_0000 == 0x1100_0000 {
+            self.add_sub_immediate(w);
             return Ok(());
         }
         // ADD/SUB shifted or extended register (bits 28..24 = 01011)

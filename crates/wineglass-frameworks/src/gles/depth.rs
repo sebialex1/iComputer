@@ -41,6 +41,7 @@ pub(super) enum Pass {
     Body,
     Metal,
     Sprite,
+    Ball,
     Shadow,
     Highlight,
     Basic,
@@ -147,10 +148,13 @@ pub(super) fn render(
     let compare = ctx.depth_func;
     let cull = ctx.caps.contains(&0x0b44).then_some(ctx.cull_face);
     let write = ctx.depth_mask.unwrap_or(true)
-        && !matches!(pass, Pass::Shadow | Pass::Highlight | Pass::Sprite);
+        && !matches!(
+            pass,
+            Pass::Shadow | Pass::Highlight | Pass::Sprite | Pass::Ball
+        );
     let translucent = matches!(
         pass,
-        Pass::Glass | Pass::Tint | Pass::Shadow | Pass::Highlight | Pass::Sprite
+        Pass::Glass | Pass::Tint | Pass::Shadow | Pass::Highlight | Pass::Sprite | Pass::Ball
     );
     static TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let start = TIMINGS
@@ -370,7 +374,7 @@ pub(super) fn render(
                             _ => 1.,
                         }
                     };
-                    let haze = if fog.is_some() || pass == Pass::Sprite {
+                    let haze = if fog.is_some() || matches!(pass, Pass::Sprite | Pass::Ball) {
                         ((distance - 0.4 - range[0]) * range[1]).clamp(0., 1.)
                     } else {
                         0.
@@ -382,7 +386,7 @@ pub(super) fn render(
                                 * (1. - ((distance - 5.4) * 0.1).clamp(0., 1.))
                         }
                         Pass::Highlight => coverage() * lane(3) / 255.,
-                        Pass::Sprite => coverage() * lane(3) / 255. * (1. - haze),
+                        Pass::Sprite | Pass::Ball => coverage() * lane(3) / 255. * (1. - haze),
                         Pass::Glass | Pass::Tint => lane(3) / 255.,
                         _ => 1.,
                     };
@@ -394,12 +398,15 @@ pub(super) fn render(
                     for k in 0..3 {
                         let light = match pass {
                             Pass::Glass => lane(k) * pixel.map_or(1., |p| 0.3 + p[0] as f32 / 255.),
+                            // The mask encodes reflection strength and white highlight.
+                            Pass::Ball => pixel
+                                .map_or(lane(k), |p| lane(k) * p[0] as f32 / 255. + p[1] as f32),
                             Pass::Shadow => 0.,
                             Pass::Highlight => 255.,
                             Pass::Metal | Pass::Tint => lane(k),
                             _ => lane(k) * shade * pixel.map_or(1., |p| p[k] as f32 / 255.),
                         };
-                        let value = if pass == Pass::Sprite {
+                        let value = if matches!(pass, Pass::Sprite | Pass::Ball) {
                             light
                         } else {
                             light * (1. - haze) + 255. * sky[k] * haze
@@ -578,4 +585,37 @@ fn decals_apply_texture_alpha_and_leave_depth_unchanged() {
     let tex = ctx.back[0].texture.as_ref().unwrap();
     assert_eq!(tex.rgba[..4], [127, 127, 127, 255]);
     assert!((ctx.depth.pixels[0] - 0.4).abs() < 0.00001);
+}
+
+#[test]
+fn ball_mask_is_depth_tested_and_fades_without_writing_depth() {
+    let source = Arc::new(Texture {
+        size: [1, 1],
+        rgba: vec![128, 40, 0, 255],
+    });
+    let mut ctx = Context::default();
+    let tri = [[0., 0.], [1., 0.], [0., 1.]].map(|pos| Vertex {
+        pos,
+        uv: [0.; 2],
+        color: [100, 100, 100, 255],
+    });
+    for (pass, z, inv_w, expected) in [
+        (Pass::Depth, 0.5, 1., [0; 4]),
+        (Pass::Ball, 0.6, 1., [0; 4]),
+        (Pass::Ball, 0.4, 0.01, [0; 4]),
+        (Pass::Ball, 0.4, 1., [90, 90, 90, 255]),
+    ] {
+        assert!(render(
+            &mut ctx,
+            &tri,
+            [8, 8],
+            &[[z, inv_w]; 3],
+            Some(&source),
+            pass,
+            None,
+            [5., 0.05]
+        ));
+        assert_eq!(&ctx.back[0].texture.as_ref().unwrap().rgba[..4], &expected);
+        assert_eq!(ctx.depth.pixels[0], 0.5);
+    }
 }

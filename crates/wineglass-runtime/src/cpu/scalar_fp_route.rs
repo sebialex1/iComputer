@@ -99,7 +99,27 @@ mod equivalence_tests {
             StubRegistry::new(),
             vec![],
         );
+        fast.fast_instruction_slice = true;
         let mut words = Vec::new();
+        for cond in 0..16 {
+            words.extend([0x54ffffe0 | cond, 0x54000040 | cond]);
+            for width in [0, 1 << 22] {
+                words.extend([
+                    0x1e212000 | width,
+                    0x1e202008 | width,
+                    0x1e21040a | width | (cond << 12),
+                    0x1e210c02 | width | (cond << 12),
+                ]);
+            }
+        }
+        for width in [0, 1 << 31] {
+            for op in [
+                0x2a0103e0, 0x2a1f03e0, 0x2a0003ff, 0x110007ff, 0x714007ff, 0x51000420, 0x31000401,
+            ] {
+                words.push(op | width);
+            }
+        }
+        let loop_words = words.len();
         for double in [false, true] {
             let ftype = u32::from(double) << 22;
             for (dst, lhs, rhs, acc) in [(7, 0, 1, 2), (0, 0, 1, 2), (1, 0, 1, 2), (2, 0, 1, 2)] {
@@ -144,15 +164,18 @@ mod equivalence_tests {
                 0x3f90_0000_3c80_0000,
             ],
         ];
-        for word in words {
-            assert_ne!(
-                scalar_fp_route(word),
-                ScalarFpRoute::Fallback,
-                "{word:#010x}"
-            );
+        for (i, word) in words.into_iter().enumerate() {
+            if i >= loop_words {
+                assert_ne!(
+                    scalar_fp_route(word),
+                    ScalarFpRoute::Fallback,
+                    "{word:#010x}"
+                );
+            }
             for values in edge_cases {
                 let mut cpu = CpuState::new(pc + 4, 0x4000);
                 cpu.fp[..3].copy_from_slice(&values);
+                cpu.x[..3].copy_from_slice(&values);
                 cpu.fp_hi.fill(0x1122_3344_5566_7788);
                 cpu.x[26] = (1 << 24) | (2 << 22);
                 cpu.x[27] = 0x90;

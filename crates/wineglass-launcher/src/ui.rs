@@ -953,10 +953,16 @@ fn collect_index(prefs: &Preferences, cache: &BTreeMap<PathBuf, Arc<AppInfo>>) -
     }
     (apps, warning)
 }
-pub fn row(ui: &mut Ui, p: Colors, label: &str, content: impl FnOnce(&mut Ui)) {
-    row_h(ui, p, label, 32., content);
+pub fn row(ui: &mut Ui, p: Colors, label: &str, help: &str, content: impl FnOnce(&mut Ui)) {
+    row_h(ui, p, label, 32., content).on_hover_text(help);
 }
-pub fn row_h(ui: &mut Ui, p: Colors, label: &str, height: f32, content: impl FnOnce(&mut Ui)) {
+pub fn row_h(
+    ui: &mut Ui,
+    p: Colors,
+    label: &str,
+    height: f32,
+    content: impl FnOnce(&mut Ui),
+) -> Response {
     let at = ui.cursor().min;
     ui.painter().hline(
         at.x..=ui.max_rect().right(),
@@ -967,10 +973,12 @@ pub fn row_h(ui: &mut Ui, p: Colors, label: &str, height: f32, content: impl FnO
         vec2(ui.available_width(), height),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.label(RichText::new(label).size(10.5));
+            let name = ui.label(RichText::new(label).size(10.5));
             ui.with_layout(Layout::right_to_left(Align::Center), content);
+            name
         },
-    );
+    )
+    .inner
 }
 pub fn toggle(ui: &mut Ui, b: &mut bool, p: Colors) -> Response {
     let (r, mut res) = ui.allocate_exact_size(vec2(28., 15.), Sense::click());
@@ -1100,6 +1108,41 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }],
         );
+    }
+    #[test]
+    fn hovering_display_label_explains_maximizing_without_toggling() {
+        let mut app = Launcher::new(None, PathBuf::new(), None);
+        app.page = Page::Display;
+        let before = app.prefs.maximized;
+        let ctx = Context::default();
+        let mut events = vec![];
+        let mut found = false;
+        for i in 0..12 {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(580., 315.))),
+                    time: Some(i as f64 * 0.25),
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.paint(ctx);
+                },
+            );
+            for shape in out.shapes {
+                if let Shape::Text(t) = shape.shape {
+                    if t.galley.text() == "Open maximized" && i == 1 {
+                        events.push(Event::PointerMoved(t.pos + t.galley.size() * 0.5));
+                    }
+                    if t.galley.text().contains("expanded to fill the desktop") {
+                        assert!(i > 1);
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found);
+        assert_eq!(app.prefs.maximized, before);
     }
     #[test]
     fn settings_sidebar_navigation_opens_folders_and_returns_to_library() {
