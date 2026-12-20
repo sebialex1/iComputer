@@ -13,6 +13,15 @@ Exact errors, what was tried, what remains. No vague "stuck" claims.
   exists, and that the 21 directory does not provide it.
 - Consequence: the APK `minSdkVersion` must be 26, matching the Rust target.
 
+### Local `--release` link killed under memory pressure
+
+- Symptom: `cargo ndk -t arm64-v8a -P 26 build --release --locked` exited 143 with
+  no release `.so` produced. `free -g` afterwards showed 7 GB total, ~1 GB
+  available, no rustc running; several streams were compiling at once.
+- Decision: do not fight for a local release link. Release is built in GitHub
+  Actions, which is also where the deliverable APK comes from. Debug link green
+  is the local gate.
+
 ## Open
 
 ### No Android device and no arm64 emulator on this host

@@ -22,6 +22,14 @@ Updated after every meaningful step. Newest entry first.
   the launcher can react to an asynchronous pick without blocking.
 - Pushed `android-port` to GitHub.
 
+- Wired the launcher's new host actions: `ImportIpa` calls `intent::pick_ipa`,
+  `CopyText` and `ShareText` call the clipboard and share bridges, each logging
+  the outcome, and the frame loop polls `intent::take_pick()` so the
+  asynchronous picker result reaches `LauncherUi::pick_finished`. This closed the
+  release-build `E0004` non-exhaustive-match error the guest stream reported.
+- Whole-crate debug link green with `-P 26` (146 MB `.so`). Local release linking
+  is delegated to CI after being killed under memory pressure.
+
 ### In progress
 
 - `launcher_ui` stream: redesigned liquid-glass launcher, library, icons, log

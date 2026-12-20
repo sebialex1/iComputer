@@ -16,6 +16,27 @@ cd /home/mxxme/iComputer && cargo test --locked --workspace
 ```
 Result: exit 0. All reported suites finished `test result: ok`, no failures.
 
+## Android debug link (whole crate, after wiring import/clipboard/share)
+
+```
+cd crates/wineglass-android
+ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
+  cargo ndk -t arm64-v8a -P 26 build --locked
+```
+Result: exit 0. Produced
+`crates/wineglass-android/target/aarch64-linux-android/debug/libwineglass_android.so`
+at 16:38, 146,687,376 bytes. Warnings only (pre-existing unused imports in
+`wineglass-host`, dead-code seams); no errors.
+
+Caveat recorded from the `guest_runtime` stream and confirmed here: a green
+`cargo check` can come from a stale fingerprint while `build` fails on the same
+tree, so only the `build` result counts as proof the crate compiles and links.
+
+Local `--release` linking was attempted and was killed under memory pressure on
+this 8 GB machine (no release `.so` produced, no rustc alive afterwards, only
+~1 GB RAM available). Release compilation is deliberately delegated to GitHub
+Actions, per instruction not to build release APKs locally.
+
 ## Android cross-compile
 
 `cargo ndk -t arm64-v8a -P 26 check --locked` (CARGO_BUILD_JOBS=2) — exit 0 after
