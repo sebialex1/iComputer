@@ -400,6 +400,29 @@ impl StubRegistry {
             }),
         );
 
+        // Darwin lconv in the C locale. The ten string fields have static
+        // lifetime, and unspecified monetary values use CHAR_MAX.
+        let mut locale = None;
+        self.register(
+            "localeconv",
+            stub_handler(move |_, mem, _| {
+                if locale.is_none() {
+                    if let Some(base) = mem.allocate_scratch(112) {
+                        let mut data = [0u8; 112];
+                        for i in 0..10 {
+                            let ptr = base + if i == 0 { 96 } else { 97 };
+                            data[8 * i..8 * i + 8].copy_from_slice(&ptr.to_le_bytes());
+                        }
+                        data[80..94].fill(127);
+                        data[96] = b'.';
+                        if mem.write_bytes(base, &data).is_ok() {
+                            locale = Some(base);
+                        }
+                    }
+                }
+                StubOutcome::Return(locale.unwrap_or(0))
+            }),
+        );
         self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
         self.register(
             "_tlv_bootstrap",
@@ -815,15 +838,26 @@ impl StubRegistry {
                 } as u64)
             }),
         );
-        self.register(
-            "strtod",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let s = mem.read_cstring(a.args[0], 128).unwrap_or_default();
-                let v: f64 = s.trim().parse().unwrap_or(0.0);
-                StubOutcome::ReturnFloat(v.to_bits())
-            }),
-        );
-        self.register("atof", self.handlers["strtod"].clone());
+        for name in ["strtod", "atof"] {
+            self.register(
+                name,
+                stub_handler(move |a, mem, _| {
+                    let s = mem.read_cstring(a.args[0], 4096).unwrap_or_default();
+                    let text = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    let (v, consumed) = (1..=text.len().min(256))
+                        .rev()
+                        .find_map(|n| {
+                            let v = text.get(..n)?.parse::<f64>().ok()?;
+                            Some((v, s.len() - text.len() + n))
+                        })
+                        .unwrap_or((0.0, 0));
+                    if name == "strtod" && a.args[1] != 0 {
+                        let _ = mem.write_u64(a.args[1], a.args[0].wrapping_add(consumed as u64));
+                    }
+                    StubOutcome::ReturnFloat(v.to_bits())
+                }),
+            );
+        }
         // Darwin's two-double homogenous aggregate returns in d0 and d1.
         self.register(
             "__sincos_stret",
@@ -1688,6 +1722,30 @@ mod tests {
     use crate::memory::GuestMemory;
 
     #[test]
+    fn localeconv_has_stable_decimal_and_grouping_strings() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        let mut last = None;
+        for _ in 0..2 {
+            let Some(StubOutcome::Return(base)) =
+                reg.dispatch("localeconv", [0; 8], 0, 0, 0, &mut mem)
+            else {
+                panic!()
+            };
+            assert_eq!(last.get_or_insert(base), &base);
+            assert_eq!(
+                mem.read_cstring(mem.read_u64(base).unwrap(), 2).unwrap(),
+                "."
+            );
+            assert_eq!(
+                mem.read_cstring(mem.read_u64(base + 8).unwrap(), 2)
+                    .unwrap(),
+                ""
+            );
+        }
+    }
+
+    #[test]
     fn write_stub_captures_guest_stdout() {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
@@ -2047,6 +2105,24 @@ mod tests {
             );
             assert!(stderr.contains("-> 0x0 call_site=0xf00d"), "{stderr}");
         }
+    }
+
+    #[test]
+    fn strtod_returns_the_first_unconsumed_guest_byte() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.write_bytes(0x1000, b" -1.5e2,42\0").unwrap();
+        let val = reg.dispatch(
+            "strtod",
+            [0x1000, 0x1100, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut mem,
+        );
+        assert_eq!(val, Some(StubOutcome::ReturnFloat((-150f64).to_bits())));
+        assert_eq!(mem.read_u64(0x1100).unwrap(), 0x1007);
     }
 
     #[test]
