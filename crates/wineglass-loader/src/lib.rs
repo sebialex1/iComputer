@@ -263,16 +263,31 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     Ok(machine)
 }
 
-/// Run S_MOD_INIT_FUNC_POINTERS in image order after binding and before main.
+/// Run S_MOD_INIT_FUNC_POINTERS and S_INIT_FUNC_OFFSETS in image order after binding and before main.
 pub fn initialize(
     macho: &MachO,
     machine: &mut Machine,
 ) -> std::result::Result<(), wineglass_runtime::ExecError> {
     let args = [machine.cpu.x[0], machine.cpu.x[1], machine.cpu.x[2], 0, 0];
-    for section in macho.sections.iter().filter(|s| s.flags & 0xff == 9) {
-        let count = section.size / 8;
+    for section in &macho.sections {
+        let stride = match section.flags & 0xff {
+            9 => 8,
+            0x16 => 4,
+            _ => continue,
+        };
+        let count = section.size / stride;
         for i in 0..count {
-            let addr = machine.memory.read_u64(section.addr.wrapping_add(i * 8))?;
+            let slot = section.addr.wrapping_add(i * stride);
+            let addr = if stride == 4 {
+                let base = macho
+                    .segments
+                    .iter()
+                    .find(|seg| seg.name == "__TEXT")
+                    .map_or(0, |seg| seg.vmaddr);
+                base.wrapping_add(machine.memory.read_u32(slot)? as u64)
+            } else {
+                machine.memory.read_u64(slot)?
+            };
             eprintln!(
                 "[wineglass:loader] initializer {}/{count} at {addr:#x}",
                 i + 1
@@ -366,6 +381,39 @@ mod tests {
             0
         );
         assert_ne!(m.memory.read_u32(out).unwrap(), 0);
+    }
+
+    #[test]
+    fn init_offsets_are_packed_32_bit_values_relative_to_text() {
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let base = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name == "__TEXT")
+            .unwrap()
+            .vmaddr;
+        let mut m = load(&macho, &data, StubRegistry::with_builtins()).unwrap();
+        let mut section = macho.sections[0].clone();
+        section.flags = 0x16;
+        section.addr = base + 64;
+        section.size = 8;
+        macho.sections = vec![section];
+        for (off, value) in [
+            (64, 128),
+            (68, 136),
+            (128, 0x52800028), // mov w8, #1
+            (132, 0xd65f03c0), // ret
+            (136, 0x52800048), // mov w8, #2
+            (140, 0xd65f03c0),
+        ] {
+            m.memory.write_u32(base + off, value).unwrap();
+        }
+        let entry = m.cpu.pc;
+        let steps = m.steps;
+        initialize(&macho, &mut m).unwrap();
+        assert_eq!(m.cpu.pc, entry);
+        assert_eq!(m.steps - steps, 4);
     }
 
     #[test]
