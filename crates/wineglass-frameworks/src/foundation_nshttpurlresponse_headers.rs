@@ -211,7 +211,7 @@ use super::*;
 /// Per-response data this module owns: the protocol version given to the
 /// designated initializer. Header fields and the status code live in
 /// `FrameworkState::responses`, which the HTTP bridge already maintains.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ResponseHeaders {
     versions: HashMap<u64, String>,
 }

@@ -30,9 +30,18 @@ mod foundation_data;
 mod foundation_format;
 mod foundation_http;
 mod foundation_nscache;
+mod foundation_nscondition;
+mod foundation_nsformatter_base;
+mod foundation_nshttpurlresponse_headers;
+mod foundation_nsindexpath;
 mod foundation_nslock;
+mod foundation_nsmachport;
 mod foundation_nsnull;
+mod foundation_nsoperationqueue;
+mod foundation_nsport;
 mod foundation_nsrecursivelock;
+mod foundation_nsrunloop;
+mod foundation_nsurlconnection_legacy;
 mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
 mod gles;
@@ -49,7 +58,7 @@ pub use touch::{GuestTouch, GuestTouchCall, GuestTouchPhase};
 use wineglass_graphics::{ColorRgba, Rect, SceneNode, TextAlign};
 use wineglass_objc::ObjcRuntime;
 use wineglass_runtime::memory::GuestMemory;
-use wineglass_runtime::stubs::{stub_handler, StubOutcome, StubRegistry};
+use wineglass_runtime::stubs::{stub_handler, StubArgs, StubOutcome, StubRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
@@ -324,6 +333,10 @@ pub struct FrameworkState {
     locks: foundation_nslock::Locks,
     user_defaults: foundation_nsuserdefaults::UserDefaultsStore,
     nscache: foundation_nscache::NsCacheStore,
+    nsmachport: foundation_nsmachport::Ports,
+    nsport: foundation_nsport::PortMessages,
+    nshttp_headers: foundation_nshttpurlresponse_headers::ResponseHeaders,
+    nsrunloop: foundation_nsrunloop::RunLoops,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -341,6 +354,7 @@ pub struct FrameworkState {
 impl FrameworkState {
     pub fn new() -> Self {
         foundation_nsrecursivelock::reset();
+        foundation_nscondition::reset();
         Self {
             objc: {
                 let mut objc = ObjcRuntime::new();
@@ -361,6 +375,7 @@ impl FrameworkState {
                 foundation_nslock::register_class(&mut objc);
                 foundation_nsuserdefaults::register_class(&mut objc);
                 foundation_nscache::register_class(&mut objc);
+                foundation_nsmachport::register_class(&mut objc);
                 foundation_nsnull::register_class(&mut objc);
                 objc
             },
@@ -1676,6 +1691,36 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     {
                         return result;
                     }
+                    if let Some(result) = foundation_nshttpurlresponse_headers::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsindexpath::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsmachport::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsoperationqueue::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsrunloop::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsurlconnection_legacy::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     if let Some(result) = foundation_nsuserdefaults::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -1936,6 +1981,59 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     foundation_nsnull::instance_message(&mut g, receiver, &sel_name, a)
                 {
                     return result;
+                }
+                if let Some(result) = foundation_nsformatter_base::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nshttpurlresponse_headers::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsindexpath::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsmachport::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsoperationqueue::instance_message(
+                    &mut g, receiver, &sel_name, a,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsport::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsrunloop::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsurlconnection_legacy::instance_message(
+                    &mut g, receiver, &sel_name, a,
+                ) {
+                    return result;
+                }
+                if let Some(class) = g.objc.object_class(receiver) {
+                    let class = class.to_string();
+                    if let Some(value) = foundation_nscondition::instance_message(
+                        &class,
+                        receiver,
+                        &sel_name,
+                        a.args[2],
+                        a.on_main_thread,
+                        a.call_site,
+                    ) {
+                        return StubOutcome::Return(value);
+                    }
                 }
                 if let Some(result) = foundation_nsurlrequest_mutable_copy::instance_message(
                     &mut g, receiver, &sel_name, a, mem,

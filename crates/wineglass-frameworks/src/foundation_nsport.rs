@@ -152,7 +152,7 @@ pub(super) struct MissingNote {
 
 /// Per-session `NSPortMessage` model. `Default` is what `FrameworkState::new`
 /// needs; object ids arrive from the ObjC runtime through the `alloc` closure.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PortMessages {
     messages: HashMap<u64, Message>,
     missing: BTreeMap<u8, MissingEntry>,
@@ -175,7 +175,13 @@ impl PortMessages {
     /// in Apple's signature, so nil (0) is stored as nil. Returns false only for
     /// a nil receiver or when the model is full; the guest then gets nil back
     /// rather than a half-built message.
-    pub(super) fn adopt(&mut self, object: u64, send_port: u64, receive_port: u64, components: u64) -> bool {
+    pub(super) fn adopt(
+        &mut self,
+        object: u64,
+        send_port: u64,
+        receive_port: u64,
+        components: u64,
+    ) -> bool {
         if object == 0 {
             return false;
         }
@@ -333,7 +339,7 @@ mod host {
 
     /// `-[NSPortMessage …]`. Returns `None` for objects this module does not
     /// model, so the message chain can try the next module.
-    pub(super) fn instance_message(
+    pub(crate) fn instance_message(
         g: &mut FrameworkState,
         object: u64,
         name: &str,
@@ -348,10 +354,7 @@ mod host {
                 let send_port = a.args[2];
                 let receive_port = a.args[3];
                 let components = a.args[4];
-                match g
-                    .nsport
-                    .create(object, send_port, receive_port, components)
-                {
+                match g.nsport.create(object, send_port, receive_port, components) {
                     Some(message) => Some(StubOutcome::Return(message)),
                     // Model full: nil is the only honest answer left.
                     None => Some(StubOutcome::Return(0)),
@@ -493,7 +496,9 @@ mod tests {
         let mut model = message_with(0x2000, 0x3000, 0);
         // Valid send port: no exception path to skip.
         assert_eq!(model.send_before_date(0x1000, true), Some(false));
-        assert!(model.missing_note(Unsupported::InvalidPortException).is_none());
+        assert!(model
+            .missing_note(Unsupported::InvalidPortException)
+            .is_none());
         // Invalid send port: the documented exception path is recorded.
         assert_eq!(model.send_before_date(0x1000, false), Some(false));
         let invalid = model
@@ -569,7 +574,10 @@ mod tests {
             "#1 invalid-port-exception-unavailable calls=2, #2 no-port-transport calls=1, \
              #3 send-deadline-not-honoured calls=3"
         );
-        assert_eq!(model.missing_note(Unsupported::NoTransport).unwrap().rank, 2);
+        assert_eq!(
+            model.missing_note(Unsupported::NoTransport).unwrap().rank,
+            2
+        );
         assert_eq!(
             model.missing_note(Unsupported::NoTransport).unwrap().impact,
             4

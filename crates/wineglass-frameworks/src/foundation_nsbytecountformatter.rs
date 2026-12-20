@@ -391,7 +391,9 @@ pub(super) fn instance_message(
         "includesActualByteCount" => u64::from(settings_for(receiver).includes_actual_byte_count),
         "setIncludesActualByteCount:" => {
             let include = a.args[2] != 0;
-            update_settings(receiver, |settings| settings.includes_actual_byte_count = include);
+            update_settings(receiver, |settings| {
+                settings.includes_actual_byte_count = include
+            });
             0
         }
         // Swift surfaces `isAdaptive`; the Objective-C property answers to both.
@@ -404,7 +406,9 @@ pub(super) fn instance_message(
         "zeroPadsFractionDigits" => u64::from(settings_for(receiver).zero_pads_fraction_digits),
         "setZeroPadsFractionDigits:" => {
             let pads = a.args[2] != 0;
-            update_settings(receiver, |settings| settings.zero_pads_fraction_digits = pads);
+            update_settings(receiver, |settings| {
+                settings.zero_pads_fraction_digits = pads
+            });
             0
         }
         "allowsNonnumericFormatting" => {
@@ -449,7 +453,10 @@ mod tests {
             format_byte_count(1000, &settings(STYLE_BINARY)),
             "1000 bytes"
         );
-        assert_eq!(format_byte_count(999, &settings(STYLE_DECIMAL)), "999 bytes");
+        assert_eq!(
+            format_byte_count(999, &settings(STYLE_DECIMAL)),
+            "999 bytes"
+        );
         assert_eq!(
             format_byte_count(1_000_000, &settings(STYLE_DECIMAL)),
             "1 MB"
@@ -490,17 +497,23 @@ mod tests {
         assert_eq!(format_byte_count(722_842, &s), "723 KB (722,842 bytes)");
         // Singular byte count in the parenthetical.
         assert_eq!(
-            format_byte_count(1000, &Settings {
-                includes_actual_byte_count: true,
-                ..settings(STYLE_DECIMAL)
-            }),
+            format_byte_count(
+                1000,
+                &Settings {
+                    includes_actual_byte_count: true,
+                    ..settings(STYLE_DECIMAL)
+                }
+            ),
             "1 KB (1,000 bytes)"
         );
         assert_eq!(
-            format_byte_count(1, &Settings {
-                includes_actual_byte_count: true,
-                ..Settings::default()
-            }),
+            format_byte_count(
+                1,
+                &Settings {
+                    includes_actual_byte_count: true,
+                    ..Settings::default()
+                }
+            ),
             "1 byte (1 byte)"
         );
     }
@@ -574,6 +587,6 @@ mod tests {
         };
         assert_eq!(format_byte_count(5_500_000, &mb_only), "5.5 MB");
         // 1500 bytes cannot reach MB, so the forced unit carries a fraction.
-        assert_eq!(format_byte_count(1500, &mb_only), "0.0015 MB"?);
+        assert_eq!(format_byte_count(1500, &mb_only), "0.0015 MB");
     }
 }

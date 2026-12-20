@@ -142,7 +142,7 @@ pub(super) struct MissingNote {
 
 /// Per-session `NSMachPort` model. `Default` is what `FrameworkState::new`
 /// needs; object ids arrive from the ObjC runtime through the `alloc` closure.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Ports {
     ports: HashMap<u64, Port>,
     missing: BTreeMap<u8, MissingEntry>,

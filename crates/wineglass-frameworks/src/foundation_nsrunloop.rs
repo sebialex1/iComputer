@@ -111,7 +111,7 @@ mod engine {
     }
 
     /// Per-run-loop source bookkeeping and the mode stack.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Clone, Default)]
     pub struct Engine {
         timers: Vec<Timer>,
         ports: Vec<(u64, String)>,
@@ -304,7 +304,7 @@ mod engine {
 
     /// Stable identity for `currentRunLoop` / `mainRunLoop`. Kept separate
     /// from object allocation so the identity rules are testable.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Clone, Default)]
     pub struct Loops {
         pub main: Option<u64>,
         pub background: Option<u64>,
@@ -339,7 +339,7 @@ mod engine {
     /// Ranked missing-API accounting for this module. Kept here (rather than
     /// in the shared log) so the ranking is unit-testable and the module can
     /// report without a host handle.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Clone, Default)]
     pub struct Missing {
         entries: Vec<(String, u64)>,
     }
@@ -705,7 +705,7 @@ pub(super) struct TimerMeta {
 }
 
 /// Everything this module keeps per `FrameworkState`.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct RunLoops {
     loops: engine::Loops,
     engines: HashMap<u64, engine::Engine>,
