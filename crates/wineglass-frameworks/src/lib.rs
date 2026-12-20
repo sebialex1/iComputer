@@ -34,6 +34,7 @@ mod foundation_nscondition;
 mod foundation_nsformatter_base;
 mod foundation_nshttpurlresponse_headers;
 mod foundation_nsindexpath;
+mod foundation_nsindexset;
 mod foundation_nsinputstream;
 mod foundation_nsjsonserialization;
 mod foundation_nskeyedarchiver;
@@ -352,6 +353,7 @@ pub struct FrameworkState {
     nsport: foundation_nsport::PortMessages,
     nshttp_headers: foundation_nshttpurlresponse_headers::ResponseHeaders,
     nsrunloop: foundation_nsrunloop::RunLoops,
+    nsindexset: foundation_nsindexset::IndexSets,
     ns_input_streams: foundation_nsinputstream::Streams,
     ns_output_streams: foundation_nsoutputstream::OutputStreams,
     nsthread: foundation_nsthread::Threads,
@@ -1818,6 +1820,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nsindexset::class_message(
+                        &mut g, &cls_name, &sel_name, a,
+                    ) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -2214,6 +2221,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return StubOutcome::Return(value);
                     }
+                }
+                if let Some(result) = foundation_nsindexset::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;

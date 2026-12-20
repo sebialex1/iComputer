@@ -348,7 +348,7 @@ pub(super) struct MissingNote {
     pub reason: &'static str,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Accounting {
     missing: BTreeMap<u8, MissingEntry>,
 }
@@ -415,7 +415,7 @@ struct Entry {
 
 /// Every live index set, keyed by its ObjC object id. `FrameworkState` owns one
 /// of these; the guest sees ordinary `NSIndexSet` objects.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct IndexSets {
     objects: BTreeMap<u64, Entry>,
     missing: Accounting,
