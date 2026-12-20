@@ -178,6 +178,9 @@ impl Drop for Renderbuffer {
     }
 }
 
+#[path = "framebuffer_completeness.rs"]
+mod framebuffer_completeness;
+
 #[path = "framebuffers_gpu_pending.rs"]
 mod gpu_pending;
 
@@ -229,39 +232,56 @@ struct Framebuffer {
 
 impl Framebuffer {
     fn status(&self, window_color_size: Option<[u32; 2]>) -> u32 {
-        // Check attachment validity before size consistency.
-        let mut sizes = [None; 3];
-        for (i, attached) in self.attachments.iter().enumerate() {
-            if let Some(image) = attached {
-                let actual = if i == 0 && matches!(image, Attachment::Renderbuffer(_)) {
-                    window_color_size.or_else(|| image.size_for_slot(i))
-                } else {
-                    image.size_for_slot(i)
+        use framebuffer_completeness::{Attachments, Format, Image, Slot, Source};
+        // Describe each attachment point for the completeness decision: a
+        // format that is not renderable for its slot, a deleted object, or a
+        // texture without a level-zero image is a broken attachment.
+        let slot = |index: usize| match &self.attachments[index] {
+            None => Slot::Empty,
+            Some(Attachment::Renderbuffer(image)) => {
+                let image = image.lock().unwrap();
+                let format = Format::from_gl(image.format);
+                let renderable = match index {
+                    0 => format.color_renderable(),
+                    1 => format.depth_renderable(),
+                    _ => format.stencil_renderable(),
                 };
-                let Some(size) = actual else {
-                    return INCOMPLETE_ATTACHMENT;
-                };
-                sizes[i] = Some(size);
+                if !renderable {
+                    return Slot::Broken;
+                }
+                Slot::Ready(Image {
+                    source: Source::Renderbuffer,
+                    format,
+                    size: image.size,
+                })
             }
-        }
-        let mut sizes = sizes.into_iter().flatten();
-        let Some(first) = sizes.next() else {
-            return MISSING_ATTACHMENT;
+            Some(Attachment::Texture(texture)) => {
+                let texture = texture.lock().unwrap();
+                let Some(image) = texture.as_ref() else {
+                    return Slot::Broken;
+                };
+                if index != 0 || !matches!(image.internal, 0x1907 | 0x1908) {
+                    return Slot::Broken;
+                }
+                match (
+                    u32::try_from(image.pixels.size[0]),
+                    u32::try_from(image.pixels.size[1]),
+                ) {
+                    (Ok(width), Ok(height)) => Slot::Ready(Image {
+                        source: Source::Texture,
+                        format: Format::from_gl(image.internal),
+                        size: [width, height],
+                    }),
+                    _ => Slot::Broken,
+                }
+            }
         };
-        if sizes.any(|size| size != first) {
-            return INCOMPLETE_DIMENSIONS;
-        }
-        let color_texture = matches!(self.attachments[0], Some(Attachment::Texture(_)))
-            && self.attachments[1].is_none()
-            && self.attachments[2].is_none();
-        let plain_window = window_color_size.is_some()
-            && self.attachments[1].is_none()
-            && self.attachments[2].is_none();
-        if color_texture || plain_window {
-            COMPLETE
-        } else {
-            UNSUPPORTED
-        }
+        let attachments = Attachments {
+            color: slot(0),
+            depth: slot(1),
+            stencil: slot(2),
+        };
+        framebuffer_completeness::status(&attachments, window_color_size).constant()
     }
 
     fn pending_renderbuffer(&self) -> bool {

@@ -3,6 +3,7 @@ mod buffers;
 mod draw;
 mod draw_coverage_trace;
 mod framebuffers;
+mod glpolygonoffset;
 mod lines;
 mod mesh_shader;
 mod offscreen;
@@ -58,6 +59,7 @@ pub struct Context {
     depth_mask: Option<bool>,
     depth_clear: Option<f32>,
     stencil_clear: u32,
+    polygon_offset: glpolygonoffset::PolygonOffset,
     line_width: Option<f32>,
     scissor: Option<[i32; 4]>,
     bound: HashMap<u32, u32>,
@@ -482,9 +484,15 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     }
                     "glEnable" => {
                         ctx.caps.insert(arg[0]);
+                        if arg[0] == glpolygonoffset::GL_POLYGON_OFFSET_FILL {
+                            ctx.polygon_offset.set_fill_enabled(true);
+                        }
                     }
                     "glDisable" => {
                         ctx.caps.remove(&arg[0]);
+                        if arg[0] == glpolygonoffset::GL_POLYGON_OFFSET_FILL {
+                            ctx.polygon_offset.set_fill_enabled(false);
+                        }
                     }
                     "glIsEnabled" => return StubOutcome::Return(ctx.caps.contains(&arg[0]) as u64),
                     "glBlendFunc" => {
@@ -557,12 +565,23 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             .or(default_scissor)
                             .unwrap_or_default()
                             .map(|n| n as f32);
+                        // Both start at zero and hold whatever glPolygonOffset set.
+                        let polygon_factor = [ctx
+                            .polygon_offset
+                            .query(glpolygonoffset::GL_POLYGON_OFFSET_FACTOR)
+                            .unwrap_or(0.)];
+                        let polygon_units = [ctx
+                            .polygon_offset
+                            .query(glpolygonoffset::GL_POLYGON_OFFSET_UNITS)
+                            .unwrap_or(0.)];
                         let values: &[f32] = match arg[0] {
                             COLOR_CLEAR_VALUE => &ctx.clear,
                             DEPTH_CLEAR_VALUE => &depth,
                             SCISSOR_BOX => &scissor,
                             lines::LINE_WIDTH => &width,
                             lines::ALIASED_LINE_WIDTH_RANGE => &lines::WIDTH_RANGE,
+                            glpolygonoffset::GL_POLYGON_OFFSET_FACTOR => &polygon_factor,
+                            glpolygonoffset::GL_POLYGON_OFFSET_UNITS => &polygon_units,
                             _ => {
                                 ctx.fail(0x500);
                                 return StubOutcome::Return(0);
@@ -611,6 +630,25 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
             }),
         );
     }
+    // glPolygonOffset carries two floats, so it needs its own handler rather
+    // than a slot in the integer-name list above. The state it sets is read by
+    // glGetFloatv and by the polygon-offset enable in glEnable/glDisable.
+    let st = state.clone();
+    reg.register(
+        "glPolygonOffset",
+        stub_handler(move |a, _, _| {
+            let mut g = st.lock().unwrap();
+            let id = g.current_context;
+            if id == 0 {
+                return StubOutcome::Return(0);
+            }
+            g.gl.entry(id).or_default().polygon_offset.set(
+                f32::from_bits(a.fp[0] as u32),
+                f32::from_bits(a.fp[1] as u32),
+            );
+            StubOutcome::Return(0)
+        }),
+    );
 }
 
 #[test]
@@ -643,6 +681,68 @@ fn context_local_names_and_bindings() {
         .unwrap();
     }
     assert_eq!(state.lock().unwrap().gl[&1].bound[&FRAMEBUFFER], 1);
+}
+
+#[test]
+fn polygon_offset_state_is_set_and_queryable_through_gl_entry_points() {
+    let mut reg = StubRegistry::with_builtins();
+    let state = Arc::new(Mutex::new(FrameworkState::new()));
+    install(&mut reg, state.clone());
+    state.lock().unwrap().current_context = 1;
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x1000);
+    let fp = [
+        (-1.5f32).to_bits() as u64,
+        (2.25f32).to_bits() as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    reg.dispatch_fp("glPolygonOffset", [0; 8], fp, 0, 0, 0, [0; 31], &mut mem)
+        .unwrap();
+    for (pname, expected) in [
+        (glpolygonoffset::GL_POLYGON_OFFSET_FACTOR, -1.5f32),
+        (glpolygonoffset::GL_POLYGON_OFFSET_UNITS, 2.25f32),
+    ] {
+        reg.dispatch(
+            "glGetFloatv",
+            [pname as u64, 0x1000, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut mem,
+        )
+        .unwrap();
+        assert_eq!(f32::from_bits(mem.read_u32(0x1000).unwrap()), expected);
+    }
+    // The enable and the values share one state, so glDisable turns the offset
+    // off without discarding what glPolygonOffset stored.
+    reg.dispatch(
+        "glEnable",
+        [glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64, 0, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut mem,
+    )
+    .unwrap();
+    assert!(state.lock().unwrap().gl[&1].polygon_offset.fill_enabled());
+    reg.dispatch(
+        "glDisable",
+        [glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64, 0, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut mem,
+    )
+    .unwrap();
+    let ctx = &state.lock().unwrap().gl[&1];
+    assert!(!ctx.polygon_offset.fill_enabled());
+    assert_eq!(ctx.polygon_offset.factor(), -1.5);
+    assert_eq!(ctx.polygon_offset.units(), 2.25);
 }
 
 #[test]
