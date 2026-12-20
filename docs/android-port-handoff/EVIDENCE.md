@@ -1,3 +1,20 @@
+## 2026-12-21 wiring pass test evidence
+
+Commands (all through the serialised build wrapper, `--offline --locked`):
+
+- `test -p wineglass-frameworks` -> `1110 passed; 0 failed; 4 ignored`
+- `test -p wineglass-host` -> `276 passed; 0 failed; 5 ignored`
+- `test -p wineglass-objc` -> `32 passed; 0 failed`
+- `test -p wineglass-runtime` -> `490 passed; 2 failed`, both failures in
+  `stubs::guest_tcp::readiness::tests` from the deliberately uncommitted
+  `guest_tcp_readiness.rs` experiment
+- `cargo fmt --all -- --check` -> exit 0
+- `cd crates/wineglass-android && cargo check --target aarch64-linux-android`
+  with the NDK clang -> exit 0, 30 warnings, no test target exists for the
+  cdylib crate
+
+No device run exists for this pass. The installed APK predates these commits.
+
 # Evidence
 
 ## 2026-12-20 integration review

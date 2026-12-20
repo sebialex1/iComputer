@@ -345,4 +345,19 @@ scratch to ~/.wg-scratch and /var/tmp; that is the standing guidance now.
 Open: CI artifacts need an authenticated download, and the PAT is scoped to push
 only, so on-device verification of the portrait-launch demo bug (T499/T500) is
 still pending an install path. Incoming agent modules await registration in the
-shared lib.rs hubs.
+shared lib.rs hubs.## 2026-12-21 wiring pass complete (local, unpushed)
+
+- This pass wired 33 modules into reachable call paths and rejected or blocked
+  the remainder with written reasons; `docs/android-port-handoff/WIRED_LEDGER.md`
+  has one row per decision.
+- Local commits on top of `6c1d71b`: `c718e51`, `bf5a958`, `e145f46`, `9ee6de7`,
+  `300a6c2`, `92a5382`, `d78b112`, `337b660`, `ccbf1ec`, `b4894c8`, `6c393dc`,
+  `d6e703e` plus this docs commit. Pushed HEAD is still `281745f`.
+- Final gates: frameworks 1110 passed / 0 failed / 4 ignored, host 276 / 0,
+  objc 32 / 0, runtime 490 passed / 2 failed (both the preserved
+  `guest_tcp_readiness.rs` experiment), `cargo fmt --all -- --check` exit 0,
+  Android `cargo check --target aarch64-linux-android` exit 0.
+- No workflow was started and nothing was pushed. No device run of this code
+  exists: the installed APK predates these commits.
+
+

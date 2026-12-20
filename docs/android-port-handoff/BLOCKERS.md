@@ -1,3 +1,31 @@
+## 2026-12-21 remaining blockers
+
+- `guest_tcp_readiness.rs`: still an uncommitted experiment; its two failing
+  poll-readiness tests are expected and the file is preserved untouched.
+- `os_readlink.rs`: no guest VFS readlink path exists; paths resolve through
+  guest open/stat only.
+- `os_sem_wait_sem_post.rs`: no POSIX semaphore ABI; only a Mach semaphore park
+  hook exists.
+- `net/auth_basic.rs`: no credential source populates a credential store, so
+  wiring it would answer zero challenges.
+- `uikit_coregraphics_context_state.rs`, `uikit_coregraphics_gradients.rs`:
+  the bitmap rasteriser applies no CTM, clip, line state or gradient painter,
+  so handlers would accept input and change no pixel.
+- `uikit_cabasicanimation.rs`: the scene conversion path takes no frame time
+  and there is no CAAnimation dispatch.
+- `uikit_uiwebview_load_request.rs`: no WebView object class, HTML engine or
+  pump hook.
+- `gles/glreadpixels_depth.rs`, `gles/gldrawarrays_instancing.rs`: no
+  glReadPixels handler, no per-pixel depth storage, no instanced draw entry
+  point or divisor state.
+- Android `input_ime_action_key_handling`: no returnKeyType and no Return press
+  delivery; `per-app_save_data_export`: no document-create intent and
+  `external_root()` is None.
+- Android crate has no test target: its modules are compile-checked only.
+- Two isa differential modules remain rejected: the ABS/NEG module's own claim
+  contradicts the decoder and LLVM, and the REV64/REV32 harness has defects
+  that neither prove nor disprove the model.
+
 # Blockers
 
 ## Open: current integration
