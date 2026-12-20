@@ -11,10 +11,15 @@
 //! is in logical points, which on Android are density-independent pixels.
 //!
 //! What this build can honestly do: index IPAs from the app's own storage,
-//! import from the drop folder, launch through the host, show bundle details,
-//! hide and restore apps, and read the log. What it cannot: show a system file
-//! picker, clear per-app data, or reach the clipboard and share sheet. Those
-//! three are explicit stubs that write a line to the log rather than pretend.
+//! import from the drop folder, open the system document picker, launch through
+//! the host, show bundle details, hide and restore apps, read the log, and ask
+//! the host to copy or share the log text. Per-app data cannot be cleared: that
+//! is an explicit stub that writes a line to the log rather than pretend.
+//!
+//! The picker, the clipboard and the share sheet need the activity, which this
+//! module does not have, so `frame` asks the host to do them by returning an
+//! `Action`. The host calls [`crate::intent`] and reports the result back
+//! through [`LauncherUi::pick_finished`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,8 +45,26 @@ mod prefs;
 #[path = "launcher/theme.rs"]
 mod theme;
 
+/// Build identity. The commit comes from the build environment when the
+/// packaging build supplies it; there is no build script in this crate to
+/// generate one, so the row says so instead of inventing a hash.
+const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
+    Some(commit) => commit,
+    None => "not embedded",
+};
+
+/// Something only the host can do, returned from [`LauncherUi::frame`].
+///
+/// The host performs the action after presenting the frame. `ImportIpa` opens
+/// the system document picker and answers later through
+/// [`LauncherUi::pick_finished`]; `CopyText` and `ShareText` hand text to the
+/// clipboard and the share sheet. Every variant is logged by the host, and a
+/// failure is reported in the log rather than silently swallowed.
 pub enum Action {
     Launch(PathBuf),
+    ImportIpa,
+    CopyText(String),
+    ShareText(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +76,20 @@ enum Page {
 
 /// One drawable library item, cloned out of the scan so the grid can hold
 /// `&mut self` while painting.
+/// A cheap snapshot of every visible launcher state, used to decide whether a
+/// frame needs a settling pass.
+#[derive(PartialEq)]
+struct Signature {
+    page: u8,
+    detail: Option<PathBuf>,
+    notice: Option<String>,
+    sheet_notice: Option<String>,
+    log_notice: Option<String>,
+    log_len: usize,
+    apps: usize,
+    prefs: prefs::Preferences,
+}
+
 #[derive(Clone)]
 struct Item {
     path: PathBuf,
@@ -63,6 +100,14 @@ struct Item {
 
 pub struct LauncherUi {
     data: Data,
+    /// Logical width of the window, taken from the frame input. The grid is
+    /// measured from this rather than `ui.available_width()`, because a scroll
+    /// area can hand out an unbounded width.
+    width: f32,
+    /// Logical height and density of the window, also taken from the frame
+    /// input, so the About section can state the real display it runs on.
+    height: f32,
+    density: f32,
     /// Kept across frames: egui memory holds scroll offsets and texture
     /// bookkeeping, and recreating it would reset both every frame.
     ctx: Context,
@@ -101,6 +146,9 @@ impl LauncherUi {
             ctx: Context::default(),
             prefs,
             settings_file,
+            width: 360.0,
+            height: 780.0,
+            density: 3.0,
             entries: Vec::new(),
             cache: BTreeMap::new(),
             icons: icons::IconCache::default(),
@@ -134,38 +182,143 @@ impl LauncherUi {
             ctx.set_style(style(&self.prefs));
             self.styled = Some(key);
         }
-        let before = self.prefs.clone();
-        let palette = theme::Palette::new(self.prefs.accent, self.prefs.opaque);
-
-        ctx.begin_frame(raw);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show(&ctx, |ui| {
-                theme::backdrop(ui.painter(), ui.max_rect(), palette);
-                match self.page {
-                    Page::Library => self.library(ui, palette),
-                    Page::Settings => self.settings_page(ui, palette),
-                    Page::Logs => self.logs_page(ui, palette),
-                }
-            });
-        if self.detail.is_some() {
-            self.app_sheet(&ctx, palette);
+        let screen_rect = raw.screen_rect;
+        if let Some(rect) = screen_rect {
+            self.width = rect.width();
+            self.height = rect.height();
+        } else if size[0] > 0 && pixels_per_point > 0.0 {
+            self.width = size[0] as f32 / pixels_per_point;
+            self.height = size[1] as f32 / pixels_per_point;
         }
-        if before != self.prefs {
-            if let Err(error) = self.prefs.save(&self.settings_file) {
-                wlog!(self.data.log, "launcher settings: {error:#}");
-                self.notice = Some("Settings could not be saved — see the log.".into());
+        self.density = pixels_per_point;
+        let time = raw.time;
+        let mut input = Some(raw);
+        let mut output: Option<FullOutput> = None;
+        // The host presents a frame only when something happened, so a tap
+        // that changes state must leave the UI already settled. When the state
+        // changed during a pass, run one more pass without events and present
+        // that instead, carrying the first pass's texture uploads with it.
+        for pass in 0..3 {
+            let before = self.signature();
+            let prefs_was = self.prefs.clone();
+            let palette = theme::Palette::new(self.prefs.accent, self.prefs.opaque);
+            // egui rescales its input when the zoom factor changes on the first
+            // frame, which can rewrite both the screen size and the pixel ratio.
+            // Repeating the call per pass lets the second pass see the real
+            // geometry, so the first presented frame is already correct.
+            ctx.set_pixels_per_point(pixels_per_point);
+            ctx.begin_frame(input.take().unwrap_or_else(|| RawInput {
+                screen_rect,
+                time,
+                ..Default::default()
+            }));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(&ctx, |ui| {
+                    theme::backdrop(ui.painter(), ui.max_rect(), palette);
+                    match self.page {
+                        Page::Library => self.library(ui, palette),
+                        Page::Settings => self.settings_page(ui, palette),
+                        Page::Logs => self.logs_page(ui, palette),
+                    }
+                });
+            if self.detail.is_some() {
+                self.app_sheet(&ctx, palette);
+            }
+            if prefs_was != self.prefs {
+                if let Err(error) = self.prefs.save(&self.settings_file) {
+                    wlog!(self.data.log, "launcher settings: {error:#}");
+                    self.notice = Some("Settings could not be saved — see the log.".into());
+                }
+            }
+            let pass_output = ctx.end_frame();
+            let geometry_ok = (ctx.pixels_per_point() - pixels_per_point).abs() < 0.01
+                && screen_rect.is_none_or(|rect| {
+                    let now = ctx.screen_rect();
+                    (now.width() - rect.width()).abs() < 1.0
+                        && (now.height() - rect.height()).abs() < 1.0
+                });
+            let settled = pass > 0 && geometry_ok && self.signature() == before;
+            output = Some(match output.take() {
+                Some(earlier) => {
+                    let mut merged = pass_output;
+                    let mut set = earlier.textures_delta.set;
+                    set.extend(std::mem::take(&mut merged.textures_delta.set));
+                    let mut free = earlier.textures_delta.free;
+                    free.extend(std::mem::take(&mut merged.textures_delta.free));
+                    merged.textures_delta.set = set;
+                    merged.textures_delta.free = free;
+                    merged
+                }
+                None => pass_output,
+            });
+            if settled {
+                break;
             }
         }
-        let output = ctx.end_frame();
-        (ctx, output, self.pending.take())
+        (
+            ctx,
+            output.expect("a frame always produces output"),
+            self.pending.take(),
+        )
+    }
+
+    /// Everything the launcher can visibly change in one pass.
+    fn signature(&self) -> Signature {
+        Signature {
+            page: match self.page {
+                Page::Library => 0,
+                Page::Settings => 1,
+                Page::Logs => 2,
+            },
+            detail: self.detail.clone(),
+            notice: self.notice.clone(),
+            sheet_notice: self.sheet_notice.clone(),
+            log_notice: self.log_notice.clone(),
+            log_len: self.log_text.as_ref().map_or(0, String::len),
+            apps: self.entries.len(),
+            prefs: self.prefs.clone(),
+        }
     }
 
     /// Called when the host returns from a guest so the library re-scans.
     pub fn reloaded(&mut self) {
-        self.rescan();
+        if self.prefs.rescan_on_resume {
+            wlog!(self.data.log, "resume: rescanning the library");
+            self.rescan();
+        } else {
+            wlog!(self.data.log, "resume: rescan skipped, the setting is off");
+        }
         if self.page == Page::Logs {
             self.load_log();
+        }
+    }
+
+    /// Reports the result of the system document picker that the host opened
+    /// for [`Action::ImportIpa`].
+    ///
+    /// The picker copies the chosen file into the drop folder first, so the
+    /// import is complete once the library is rescanned; nothing large is
+    /// copied here on the UI thread.
+    pub fn pick_finished(&mut self, outcome: crate::intent::PickOutcome) {
+        match outcome {
+            crate::intent::PickOutcome::Imported(path) => {
+                let name = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "The app".into());
+                wlog!(self.data.log, "import: picker delivered {}", path.display());
+                self.rescan();
+                self.notice = Some(format!("{name} is in the library. Tap it to launch."));
+            }
+            crate::intent::PickOutcome::Cancelled => {
+                wlog!(self.data.log, "import: picker cancelled");
+                self.notice = None;
+            }
+            crate::intent::PickOutcome::Failed(error) => {
+                wlog!(self.data.log, "import: picker failed: {error}");
+                self.notice = Some(format!("Import failed: {error}"));
+            }
         }
     }
 
@@ -181,6 +334,11 @@ impl LauncherUi {
         let alive: std::collections::HashSet<PathBuf> =
             entries.iter().map(|entry| entry.path.clone()).collect();
         self.icons.retain(&alive);
+        wlog!(
+            self.data.log,
+            "library: rescanned, {} app(s)",
+            entries.len()
+        );
         self.entries = entries;
     }
 
@@ -202,7 +360,7 @@ impl LauncherUi {
                     settings = true;
                 }
                 ui.add_space(8.0);
-                if theme::pill(ui, "Import", &p, false).clicked() {
+                if theme::pill(ui, "Import", &p, true).clicked() {
                     import = true;
                 }
             });
@@ -222,15 +380,14 @@ impl LauncherUi {
                 if empty {
                     self.empty_state(ui, &p);
                 }
-                for (group, items) in &groups {
+                for (index, (group, items)) in groups.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(24.0);
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(theme::SIDE + 2.0);
-                        theme::Glyph::Folder.paint(
-                            ui.painter(),
-                            Rect::from_min_size(ui.cursor().min, Vec2::splat(14.0)),
-                            p.faint,
-                        );
-                        ui.add_space(18.0);
+                        let (glyph, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        theme::Glyph::Folder.paint(ui.painter(), glyph, p.faint);
                         ui.label(
                             RichText::new(group.to_uppercase())
                                 .size(11.0)
@@ -238,8 +395,14 @@ impl LauncherUi {
                         );
                     });
                     ui.add_space(8.0);
-                    let available = (ui.available_width() - 2.0 * theme::SIDE).max(1.0);
-                    let columns = ((available / 78.0).floor() as usize).clamp(3, 5);
+                    // Measured from the window, not from the scroll area, so a
+                    // row can never be offered more width than the screen has.
+                    let available = (self.width - 2.0 * theme::SIDE).max(1.0);
+                    let columns = if available >= 330.0 {
+                        self.prefs.columns.clamp(3, 5) as usize
+                    } else {
+                        3
+                    };
                     let cell_width = available / columns as f32;
                     for row in items.chunks(columns) {
                         ui.horizontal(|ui| {
@@ -249,19 +412,11 @@ impl LauncherUi {
                                 self.app_cell(ui, &p, item, cell_width, &mut launch, &mut info);
                             }
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                     }
                 }
                 if !empty {
-                    ui.add_space(2.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Touch and hold an app for details")
-                                .size(11.0)
-                                .color(p.faint),
-                        );
-                    });
-                    ui.add_space(18.0);
+                    ui.add_space(24.0);
                 }
                 if ui.input(|i| i.pointer.any_released()) {
                     self.pressed = None;
@@ -269,7 +424,9 @@ impl LauncherUi {
             });
 
         if import {
-            self.import_drop();
+            wlog!(self.data.log, "import: opening the system document picker");
+            self.pending = Some(Action::ImportIpa);
+            self.notice = None;
         }
         if settings {
             self.page = Page::Settings;
@@ -306,30 +463,34 @@ impl LauncherUi {
         launch: &mut Option<PathBuf>,
         info: &mut Option<PathBuf>,
     ) {
-        let icon_side = (cell_width - 14.0).clamp(46.0, 62.0);
-        let height = icon_side + 32.0;
+        let icon_side = (self.prefs.icon_size as f32)
+            .min(cell_width - 18.0)
+            .clamp(40.0, 80.0);
+        let height = icon_side + 30.0;
         let (rect, response) = ui.allocate_exact_size(vec2(cell_width, height), Sense::click());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item.name));
         if response.is_pointer_button_down_on() {
             ui.painter()
-                .rect_filled(rect.shrink2(vec2(4.0, 2.0)), 16.0, p.glass);
+                .rect_filled(rect.shrink2(vec2(3.0, 1.0)), 16.0, p.glass);
         }
         let texture = self
             .icons
             .texture(ui.ctx(), &item.path, item.info.icon.as_ref());
         let icon_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + icon_side / 2.0 + 2.0),
+            pos2(rect.center().x, rect.top() + 2.0 + icon_side / 2.0),
             Vec2::splat(icon_side),
         );
         theme::app_icon(ui, icon_rect, texture.as_ref(), &item.name, p);
-        let budget = ((cell_width - 6.0) / 6.4) as usize;
-        let label = library::elide(&item.name, budget.clamp(5, 20));
+        // Measured against the cell, so a long name is shortened with an
+        // ellipsis instead of being clipped by the screen edge.
+        let font = FontId::proportional(12.5);
+        let label = theme::elide_to(ui, &item.name, font.clone(), cell_width - 7.0);
         ui.painter().text(
-            pos2(rect.center().x, rect.bottom() - 13.0),
+            pos2(rect.center().x, rect.bottom() - 11.0),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.0),
+            font,
             p.text,
         );
 
@@ -353,40 +514,21 @@ impl LauncherUi {
     }
 
     fn empty_state(&mut self, ui: &mut Ui, p: &theme::Palette) {
-        ui.add_space(28.0);
-        ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 30.0, p.glass);
-            ui.painter()
-                .circle_stroke(rect.center(), 30.0, Stroke::new(1.0_f32, p.edge));
-            theme::Glyph::Import.paint(
-                ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(26.0)),
-                p.muted,
-            );
-            ui.add_space(16.0);
-            ui.label(RichText::new("No apps yet").size(18.0).color(p.text));
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Copy .ipa files into the import folder, then tap Import.")
-                        .size(13.0)
-                        .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(library::elide(&self.import.display().to_string(), 64))
-                        .size(11.0)
-                        .monospace()
-                        .color(p.faint),
-                )
-                .wrap(),
-            );
-        });
         ui.add_space(24.0);
+        let width = (self.width - 2.0 * theme::SIDE - 4.0).max(120.0);
+        ui.horizontal(|ui| {
+            ui.add_space(theme::SIDE);
+            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("No apps yet. Tap Import to add an .ipa file.")
+                            .size(13.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            });
+        });
     }
 
     fn import_drop(&mut self) {
@@ -441,8 +583,8 @@ impl LauncherUi {
         }
         self.notice_bar(ui, &p);
         let mut open_logs = false;
+        let mut import_drop = false;
         let mut restore = None;
-        let mut accent = self.prefs.accent;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -450,33 +592,36 @@ impl LauncherUi {
             .show(ui, |ui| {
                 theme::section(ui, &p, "Appearance");
                 theme::card(ui, &p, |ui| {
-                    self.accent_row(ui, &p, accent, &mut accent);
-                    let mut opaque = self.prefs.opaque;
-                    if theme::toggle_row(ui, &p, false, "Reduce transparency", &mut opaque) {
-                        self.prefs.opaque = opaque;
+                    let icon = format!("{} dp", self.prefs.icon_size);
+                    if theme::tap_row(ui, &p, true, "Icon size", Some(&icon)).clicked() {
+                        self.prefs.icon_size = match self.prefs.icon_size {
+                            48 => 56,
+                            56 => 64,
+                            64 => 72,
+                            _ => 48,
+                        };
+                    }
+                    let columns = format!("{} columns", self.prefs.columns);
+                    if theme::tap_row(ui, &p, false, "Grid", Some(&columns)).clicked() {
+                        self.prefs.columns = if self.prefs.columns >= 5 {
+                            4
+                        } else {
+                            self.prefs.columns + 1
+                        };
                     }
                 });
 
-                theme::section(ui, &p, "Library");
+                theme::section(ui, &p, "Folders");
                 theme::card(ui, &p, |ui| {
-                    theme::value_row(
-                        ui,
-                        &p,
-                        true,
-                        "Import folder",
-                        &self.import.display().to_string(),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(theme::SIDE + 14.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Files copied here appear in the library after Import.")
-                                .size(11.5)
-                                .color(p.faint),
-                        )
-                        .wrap(),
-                    );
+                    theme::value_row(ui, &p, true, "Imported apps", &short_path(&self.apps));
+                    theme::value_row(ui, &p, false, "Drop folder", &short_path(&self.import));
+                    if theme::tap_row(ui, &p, false, "Import from drop folder", None).clicked() {
+                        import_drop = true;
+                    }
+                    let mut rescan = self.prefs.rescan_on_resume;
+                    if theme::toggle_row(ui, &p, false, "Rescan on resume", &mut rescan) {
+                        self.prefs.rescan_on_resume = rescan;
+                    }
                 });
 
                 let hidden: Vec<(PathBuf, String)> = self
@@ -522,9 +667,9 @@ impl LauncherUi {
                                 egui::Id::new(("restore", index)),
                                 Sense::click(),
                             );
-                            ui.painter().rect_filled(button, 12.0, p.glass);
-                            ui.painter()
-                                .rect_stroke(button, 12.0, Stroke::new(1.0_f32, p.edge));
+                            if response.is_pointer_button_down_on() {
+                                ui.painter().rect_filled(button, 12.0, p.glass_strong);
+                            }
                             ui.painter().text(
                                 button.center(),
                                 Align2::CENTER_CENTER,
@@ -539,61 +684,47 @@ impl LauncherUi {
                     });
                 }
 
-                theme::section(ui, &p, "Activity");
+                theme::section(ui, &p, "Logs");
                 theme::card(ui, &p, |ui| {
                     if theme::tap_row(ui, &p, true, "View log", None).clicked() {
                         open_logs = true;
                     }
                 });
+                note(
+                    ui,
+                    &p,
+                    "Read, copy, share or clear the launcher log inside the app.",
+                );
 
                 theme::section(ui, &p, "About");
                 theme::card(ui, &p, |ui| {
                     theme::value_row(ui, &p, true, "Wineglass Android", env!("CARGO_PKG_VERSION"));
-                    theme::value_row(ui, &p, false, "Accent", p.accent_name());
+                    theme::value_row(ui, &p, false, "Commit", COMMIT);
+                    theme::value_row(
+                        ui,
+                        &p,
+                        false,
+                        "Display",
+                        &format!(
+                            "{:.0} x {:.0} dp @ {:.2}x",
+                            self.width, self.height, self.density
+                        ),
+                    );
                 });
                 ui.add_space(28.0);
             });
 
-        if accent != self.prefs.accent {
-            self.prefs.accent = accent;
-        }
         if let Some(path) = restore {
             self.prefs.restore(&path);
             wlog!(self.data.log, "restored hidden app {}", path.display());
+        }
+        if import_drop {
+            self.import_drop();
         }
         if open_logs {
             self.page = Page::Logs;
             self.log_notice = None;
             self.load_log();
-        }
-    }
-
-    fn accent_row(&mut self, ui: &mut Ui, p: &theme::Palette, current: usize, chosen: &mut usize) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-        theme::divider(ui, p, rect.top(), true);
-        ui.painter().text(
-            pos2(rect.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            "Accent",
-            FontId::proportional(15.5),
-            p.text,
-        );
-        for (index, accent) in theme::ACCENTS.iter().enumerate() {
-            let center = pos2(
-                rect.right() - 24.0 - (theme::ACCENTS.len() - 1 - index) as f32 * 44.0,
-                rect.center().y,
-            );
-            let target = Rect::from_center_size(center, Vec2::splat(theme::TAP));
-            let response = ui.interact(target, egui::Id::new(("accent", index)), Sense::click());
-            let color = Color32::from_rgb(accent.rgb.0, accent.rgb.1, accent.rgb.2);
-            ui.painter().circle_filled(center, 13.0, color);
-            if current == index {
-                ui.painter()
-                    .circle_stroke(center, 17.0, Stroke::new(1.5_f32, p.text));
-            }
-            if response.clicked() {
-                *chosen = index;
-            }
         }
     }
 
@@ -607,6 +738,7 @@ impl LauncherUi {
         let mut copy = false;
         let mut share = false;
         let mut refresh = false;
+        let mut clear = false;
         ui.horizontal(|ui| {
             ui.add_space(theme::SIDE);
             if theme::pill(ui, "Copy", &p, false).clicked() {
@@ -619,6 +751,10 @@ impl LauncherUi {
             ui.add_space(4.0);
             if theme::pill(ui, "Refresh", &p, false).clicked() {
                 refresh = true;
+            }
+            ui.add_space(4.0);
+            if theme::pill(ui, "Clear", &p, false).clicked() {
+                clear = true;
             }
         });
         ui.add_space(2.0);
@@ -662,22 +798,40 @@ impl LauncherUi {
         if copy {
             wlog!(
                 self.data.log,
-                "log copy: the clipboard bridge is pending, nothing was copied"
+                "log copy: handing {} characters to the clipboard bridge",
+                text.chars().count()
             );
-            self.log_notice =
-                Some("Copy needs the clipboard bridge, which is pending. Logged.".into());
+            self.pending = Some(Action::CopyText(text.clone()));
+            self.log_notice = Some("Copying the log to the clipboard.".into());
         }
         if share {
             wlog!(
                 self.data.log,
-                "log share: the share sheet bridge is pending, nothing was shared"
+                "log share: handing {} characters to the share sheet bridge",
+                text.chars().count()
             );
-            self.log_notice =
-                Some("Share needs the share sheet bridge, which is pending. Logged.".into());
+            self.pending = Some(Action::ShareText(text.clone()));
+            self.log_notice = Some("Opening the share sheet for the log.".into());
         }
         if refresh {
             self.load_log();
             self.log_notice = None;
+        }
+        if clear {
+            let path = self.data.paths.log_file();
+            // The log writer appends, so emptying the file is enough to clear
+            // it without touching the host's handle.
+            match std::fs::write(&path, b"") {
+                Ok(()) => {
+                    wlog!(self.data.log, "log cleared from the in-app viewer");
+                    self.load_log();
+                    self.log_notice = Some("Log cleared.".into());
+                }
+                Err(error) => {
+                    wlog!(self.data.log, "log clear: {error}");
+                    self.log_notice = Some(format!("Could not clear the log: {error}"));
+                }
+            }
         }
     }
 
@@ -760,18 +914,29 @@ impl LauncherUi {
                                         self.icons.texture(ctx, &path, info.icon.as_ref());
                                     theme::app_icon(ui, rect, texture.as_ref(), &info.name, &p);
                                     ui.add_space(14.0);
+                                    let room = (width - 74.0 - 14.0 - 12.0).max(80.0);
                                     ui.vertical(|ui| {
                                         ui.add_space(2.0);
                                         ui.label(
-                                            RichText::new(library::elide(&info.name, 22))
-                                                .size(19.0)
-                                                .color(p.text),
+                                            RichText::new(theme::elide_to(
+                                                ui,
+                                                &info.name,
+                                                FontId::proportional(19.0),
+                                                room,
+                                            ))
+                                            .size(19.0)
+                                            .color(p.text),
                                         );
                                         ui.add_space(2.0);
                                         ui.label(
-                                            RichText::new(library::elide(&info.id, 34))
-                                                .size(12.0)
-                                                .color(p.muted),
+                                            RichText::new(theme::elide_to(
+                                                ui,
+                                                &info.id,
+                                                FontId::proportional(12.0),
+                                                room,
+                                            ))
+                                            .size(12.0)
+                                            .color(p.muted),
                                         );
                                         if !info.version.is_empty() {
                                             ui.label(
@@ -783,7 +948,7 @@ impl LauncherUi {
                                     });
                                 });
                                 ui.add_space(10.0);
-                                theme::value_row(ui, &p, true, "Source", &group);
+                                theme::value_row(ui, &p, false, "Source", &group);
                                 theme::value_row(
                                     ui,
                                     &p,
@@ -860,16 +1025,16 @@ impl LauncherUi {
 
     fn back_header(&mut self, ui: &mut Ui, p: &theme::Palette, title: &str) -> bool {
         let mut back = false;
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(theme::SIDE - 6.0);
             if theme::icon_button(ui, theme::Glyph::Back, p, "Back").clicked() {
                 back = true;
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(title).size(26.0).color(p.text));
+            ui.label(RichText::new(title).size(28.0).color(p.text));
         });
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         back
     }
 
@@ -887,6 +1052,31 @@ impl LauncherUi {
 
 /// Groups consecutive items by source folder. The scan already sorts by group,
 /// so this preserves its order while collecting each folder's apps.
+/// The last two components of a folder path. The absolute path inside the
+/// app's sandbox is noise on a phone, and printing it leaks storage layout.
+fn short_path(path: &Path) -> String {
+    let mut parts: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let parts = parts.split_off(parts.len().saturating_sub(2));
+    if parts.is_empty() {
+        return String::from("app storage");
+    }
+    parts.join("/")
+}
+
+/// A quiet line of explanation, aligned with the card content it belongs to.
+fn note(ui: &mut Ui, p: &theme::Palette, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(theme::SIDE + 14.0);
+        ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.faint)).wrap());
+    });
+}
+
 fn group_items(items: &[Item]) -> Vec<(String, Vec<Item>)> {
     let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
     for item in items {

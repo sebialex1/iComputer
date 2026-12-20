@@ -176,8 +176,8 @@ impl GuestSession {
             log,
             "guest startup budget: {remaining} steps (initializers: {includes_initializers})"
         );
-        let outcome = wineglass_loader::initialize(&macho, &mut machine)
-            .and_then(|_| machine.run(remaining));
+        let outcome =
+            wineglass_loader::initialize(&macho, &mut machine).and_then(|_| machine.run(remaining));
         match &outcome {
             Ok(run) => wlog!(
                 log,
@@ -254,8 +254,7 @@ impl GuestSession {
             .unwrap()
             .to_scene_and_actions()
             .ok_or_else(|| {
-                "launch blocker: guest did not build a live UIKit scene (no UIWindow)"
-                    .to_string()
+                "launch blocker: guest did not build a live UIKit scene (no UIWindow)".to_string()
             })?;
         wlog!(
             log,
@@ -286,7 +285,6 @@ impl GuestSession {
             .stub_log
             .last()
             .map(|call| format!("{} call_site=0x{:x}", call.name, call.call_site));
-        let _unused = initial_actions;
         std::thread::Builder::new()
             .name("wineglass-guest".into())
             .spawn(move || {
@@ -353,12 +351,7 @@ impl GuestSession {
     }
 
     pub fn shutdown(&mut self) {
-        if self
-            .done
-            .lock()
-            .map(|slot| slot.is_none())
-            .unwrap_or(false)
-        {
+        if self.done.lock().map(|slot| slot.is_none()).unwrap_or(false) {
             wlog!(self.log, "guest shutdown requested");
         }
         let _ = self.commands.send(Command::Shutdown);
@@ -379,7 +372,7 @@ fn run_live(
     mut last_draws: Option<Arc<Vec<wineglass_graphics::scene::Draw>>>,
 ) -> GuestExit {
     let epoch = Instant::now();
-    let mut tick_enabled = mailbox.is_some();
+    let tick_enabled = mailbox.is_some();
     let mut frame_sequence = 0u64;
 
     // The Android surface is already up when the guest starts, so this is the
@@ -390,12 +383,8 @@ fn run_live(
             .unwrap()
             .prepare_application_did_become_active(expected_window, true);
         if let Some(call) = call {
-            match machine.call_guest_callback(
-                call.imp,
-                &call.args,
-                &[],
-                ACTIVATION_CALLBACK_STEPS,
-            ) {
+            match machine.call_guest_callback(call.imp, &call.args, &[], ACTIVATION_CALLBACK_STEPS)
+            {
                 Ok(_) => wlog!(log, "guest applicationDidBecomeActive returned"),
                 Err(error) => wlog!(log, "guest foreground activation failed: {error}"),
             }
@@ -691,7 +680,17 @@ fn inspect_resources(files: &Files, mut log: impl FnMut(String)) -> Result<()> {
         if name.contains(".storyboardc/")
             || matches!(
                 name.rsplit('.').next(),
-                Some("car" | "xcassets" | "storyboard" | "xib" | "nib" | "png" | "jpg" | "jpeg" | "heic")
+                Some(
+                    "car"
+                        | "xcassets"
+                        | "storyboard"
+                        | "xib"
+                        | "nib"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "heic"
+                )
             )
         {
             indexed += 1;
@@ -740,7 +739,11 @@ fn load_bundle(path: &Path, data: &Data) -> Result<(Vec<u8>, Option<AppContainer
         }
     }
     // Scoped storage: the container is inside this app's own files directory.
-    let root = data.paths.files.join("containers").join(format!("app-{id}"));
+    let root = data
+        .paths
+        .files
+        .join("containers")
+        .join(format!("app-{id}"));
     for sub in ["Documents", "Library", "Library/Preferences", "tmp"] {
         fs::create_dir_all(root.join(sub))?;
     }

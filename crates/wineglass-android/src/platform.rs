@@ -6,7 +6,7 @@
 //! `TerminateWindow` and rebuilt after a resume. That covers rotation and
 //! surface recreation without ever presenting a stale surface.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,12 @@ impl Host {
             if self.guest.is_some() {
                 self.dirty = true;
             }
+            // The document picker answers asynchronously from a Java thread, so
+            // the outcome is picked up here rather than at the call site.
+            if let Some(outcome) = crate::intent::take_pick() {
+                self.launcher.pick_finished(outcome);
+                self.dirty = true;
+            }
             if self.dirty {
                 self.dirty = false;
                 self.frame();
@@ -212,8 +218,7 @@ impl Host {
                     InputEvent::MotionEvent(motion) => {
                         let action = motion.action();
                         let index = motion.pointer_index();
-                        let Some(pointer) =
-                            motion.pointers().find(|p| p.pointer_index() == index)
+                        let Some(pointer) = motion.pointers().find(|p| p.pointer_index() == index)
                         else {
                             return InputStatus::Unhandled;
                         };
@@ -304,6 +309,18 @@ impl Host {
         }
         let ppp = self.pixels_per_point;
         let events = std::mem::take(&mut self.pending);
+        // egui reads the device pixel ratio from the viewport, not from the raw
+        // input, so a 3x phone screen still lays out in density-independent
+        // points instead of rendering everything at one third size.
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(ppp),
+                monitor_size: Some(Vec2::new(size[0] as f32 / ppp, size[1] as f32 / ppp)),
+                ..Default::default()
+            },
+        );
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -311,6 +328,7 @@ impl Host {
             )),
             events,
             time: Some(unix_seconds()),
+            viewports,
             ..Default::default()
         };
         let started = Instant::now();
@@ -324,12 +342,43 @@ impl Host {
         } else {
             self.launcher.frame(raw, size, ppp)
         };
+        // egui asks for another frame when an animation or transition is
+        // running; without this the liquid-glass motion would freeze between
+        // touches.
+        let repaint = output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.repaint_delay.is_zero());
         if let Err(error) = gpu.paint(&ctx, output) {
             wlog!(self.log, "present failed: {error}");
         }
         if let Some(action) = action {
             match action {
                 Action::Launch(bundle) => self.enter_guest(bundle),
+                Action::ImportIpa => {
+                    wlog!(self.log, "opening the system document picker for an IPA");
+                    if let Err(error) = crate::intent::pick_ipa(&self.app) {
+                        wlog!(self.log, "import could not start: {error}");
+                        self.launcher
+                            .pick_finished(crate::intent::PickOutcome::Failed(error));
+                    }
+                }
+                Action::CopyText(text) => {
+                    let bytes = text.len();
+                    match crate::intent::copy_text(&self.app, &text) {
+                        Ok(()) => {
+                            wlog!(self.log, "copied {bytes} bytes of text to the clipboard")
+                        }
+                        Err(error) => wlog!(self.log, "clipboard copy failed: {error}"),
+                    }
+                }
+                Action::ShareText(text) => {
+                    let bytes = text.len();
+                    match crate::intent::share_text(&self.app, &text) {
+                        Ok(()) => wlog!(self.log, "share sheet requested with {bytes} bytes"),
+                        Err(error) => wlog!(self.log, "share sheet failed: {error}"),
+                    }
+                }
             }
         }
         if let Some(guest) = self.guest.as_mut() {
@@ -340,6 +389,9 @@ impl Host {
                 };
                 self.leave_guest(&reason);
             }
+        }
+        if repaint {
+            self.dirty = true;
         }
         let elapsed = started.elapsed();
         if elapsed > Duration::from_millis(40) {

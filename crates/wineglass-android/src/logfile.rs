@@ -22,7 +22,11 @@ impl Log {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
         Self {
             path,
             file: Arc::new(Mutex::new(file)),

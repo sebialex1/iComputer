@@ -52,9 +52,9 @@ impl Gpu {
             instance
                 .create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: RawDisplayHandle::Android(AndroidDisplayHandle::new()),
-                    raw_window_handle: RawWindowHandle::AndroidNdk(
-                        AndroidNdkWindowHandle::new(handle),
-                    ),
+                    raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(
+                        handle,
+                    )),
                 })
                 .map_err(|e| format!("Vulkan surface unavailable: {e}"))?
         };
@@ -118,8 +118,9 @@ impl Gpu {
     /// Sizes the swapchain to the current window, clamped to what the driver
     /// supports so a rotation cannot configure an impossible surface.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let width = width.clamp(1, self.config.width.max(width));
-        let height = height.clamp(1, self.config.height.max(height));
+        let max = self.device.limits().max_texture_dimension_2d;
+        let width = width.clamp(1, max);
+        let height = height.clamp(1, max);
         if width == self.config.width && height == self.config.height {
             return;
         }
@@ -128,11 +129,7 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub fn paint(
-        &mut self,
-        ctx: &egui::Context,
-        output: egui::FullOutput,
-    ) -> Result<(), String> {
+    pub fn paint(&mut self, ctx: &egui::Context, output: egui::FullOutput) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(SurfaceError::Lost | SurfaceError::Outdated) => {
@@ -142,9 +139,7 @@ impl Gpu {
             Err(SurfaceError::Timeout) => return Err("surface timeout".into()),
             Err(e) => return Err(format!("surface error: {e}")),
         };
-        let view = frame
-            .texture
-            .create_view(&TextureViewDescriptor::default());
+        let view = frame.texture.create_view(&TextureViewDescriptor::default());
         for (id, delta) in &output.textures_delta.set {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
@@ -183,8 +178,7 @@ impl Gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            self.renderer
-                .render(&mut pass, &shapes, &descriptor);
+            self.renderer.render(&mut pass, &shapes, &descriptor);
         }
         self.queue.submit(Some(encoder.finish()));
         frame.present();

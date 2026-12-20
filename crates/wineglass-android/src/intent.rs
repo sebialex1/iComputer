@@ -16,7 +16,7 @@
 //! without the Java call actually returning.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use android_activity::AndroidApp;
 use jni::objects::{JObject, JString, JValue};
@@ -25,6 +25,32 @@ use jni::{JNIEnv, JavaVM};
 use crate::appdata::Paths;
 use crate::logfile::Log;
 use crate::wlog;
+
+/// What happened to the last file-picker request, polled by the host once per
+/// frame. The picker is asynchronous, so this is how the launcher learns the
+/// outcome without blocking the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickOutcome {
+    /// The document was copied into the import folder at this path.
+    Imported(PathBuf),
+    /// The user dismissed the picker.
+    Cancelled,
+    /// The picker or the copy failed with this reason.
+    Failed(String),
+}
+
+static PENDING_PICK: Mutex<Option<PickOutcome>> = Mutex::new(None);
+
+fn publish(outcome: PickOutcome) {
+    if let Ok(mut slot) = PENDING_PICK.lock() {
+        *slot = Some(outcome);
+    }
+}
+
+/// Takes the pending picker outcome, if one has arrived since the last poll.
+pub fn take_pick() -> Option<PickOutcome> {
+    PENDING_PICK.lock().ok().and_then(|mut slot| slot.take())
+}
 
 /// Log file used by the JNI callbacks, which run without an `AndroidApp`.
 /// It is set by the one call that can lead to a callback (`pick_ipa`), using
@@ -163,15 +189,27 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
 ) {
     if path.is_null() {
         log_line("import: file picker cancelled, nothing was imported");
+        publish(PickOutcome::Cancelled);
         return;
     }
     match java_string(&mut env, &path) {
-        Ok(path) if !path.is_empty() => log_line(&format!(
-            "import: copy placed at {path}; it is in the drop folder until imported"
-        )),
-        Ok(_) => log_line("import: picker returned an empty path, nothing was imported"),
+        Ok(path) if !path.is_empty() => {
+            log_line(&format!(
+                "import: copy placed at {path}; it is in the drop folder until imported"
+            ));
+            publish(PickOutcome::Imported(PathBuf::from(path)));
+        }
+        Ok(_) => {
+            log_line("import: picker returned an empty path, nothing was imported");
+            publish(PickOutcome::Cancelled);
+        }
         Err(error) => {
-            log_line(&format!("import: picked file but the path was unreadable: {error}"))
+            log_line(&format!(
+                "import: picked file but the path was unreadable: {error}"
+            ));
+            publish(PickOutcome::Failed(format!(
+                "the picked path was unreadable: {error}"
+            )));
         }
     }
 }
@@ -188,6 +226,7 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
         Err(error) => format!("<unreadable message: {error}>"),
     };
     log_line(&format!("import: picker failed: {detail}"));
+    publish(PickOutcome::Failed(detail));
 }
 
 /// Called by `WineglassActivity` after the share chooser was started.
