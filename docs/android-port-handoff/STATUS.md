@@ -250,3 +250,8 @@ yet. Next command after their changes land:
 ## 2026-12-20 21:40 networking diagnosis
 - The 0x1001136b0 thread is the cocos texture loader, not HTTP. HTTP is a 4-thread std::thread pool (CCHttpClient::send 0x100240f7c -> enqueue 0x100240c18 -> notify_one). Device log shows ~15 notify_one wakes (pool tasks run) but no getaddrinfo/socket/open import is ever called, so the worker stops inside guest curl/OpenSSL before DNS.
 - Added [wineglass:workercall] trace for non-main thread imports (cap 4000). Next: push, wait for CI, install APK, open Featured, read `adb logcat -d -s RustStdoutStderr | grep workercall`.
+
+## 2026-12-20 21:55 ROOT CAUSE FOUND (network)
+- Worker trace: the HTTP pool task runs strlen/strpbrk then three sscanf calls (site 0x10055d160/228/248) = libcurl 7.48 Curl_parse_url trying "%15[^\n/:]://%c%[^\n]" and fallbacks, then returns without DNS. Our sscanf stub (stubs/scanf.rs) only supported numeric conversions, so every URL parse failed (CURLE_URL_MALFORMAT) before any socket/getaddrinfo.
+- Fix: sscanf now supports %c, %s, %[set] with widths/suppression (test sscanf_scansets_parse_urls_like_libcurl). This is a global libc fix, not GD specific.
+- Next: CI APK, install, open Featured, check [wineglass:guest-net]/[guest-https] lines and workercall trace beyond sscanf.

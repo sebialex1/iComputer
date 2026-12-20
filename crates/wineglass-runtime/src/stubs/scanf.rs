@@ -72,6 +72,7 @@ fn scan(a: &StubArgs, mem: &mut GuestMemory, input: &[u8], fmt: &[u8]) -> u64 {
             width = (width * 10 + usize::from(d - b'0')).min(MAX_SCAN_BYTES);
             f += 1;
         }
+        let had_width = width != 0;
         if width == 0 {
             width = MAX_SCAN_BYTES;
         }
@@ -99,6 +100,83 @@ fn scan(a: &StubArgs, mem: &mut GuestMemory, input: &[u8], fmt: &[u8]) -> u64 {
             break;
         };
         f += 1;
+        if matches!(spec, b'c' | b's' | b'[') {
+            // Character-class conversions (curl's URL parser relies on these).
+            let mut set = [false; 256];
+            if spec == b'[' {
+                let negate = fmt.get(f) == Some(&b'^');
+                if negate {
+                    f += 1;
+                }
+                let first = f;
+                while f < fmt.len() && (fmt[f] != b']' || f == first) {
+                    if fmt.get(f + 1) == Some(&b'-')
+                        && fmt.get(f + 2).is_some_and(|&hi| hi != b']')
+                        && fmt[f] <= fmt[f + 2]
+                    {
+                        for b in fmt[f]..=fmt[f + 2] {
+                            set[usize::from(b)] = true;
+                        }
+                        f += 3;
+                    } else {
+                        set[usize::from(fmt[f])] = true;
+                        f += 1;
+                    }
+                }
+                f += 1; // closing ']'
+                if negate {
+                    for v in set.iter_mut() {
+                        *v = !*v;
+                    }
+                }
+            } else if spec == b's' {
+                for (b, v) in set.iter_mut().enumerate() {
+                    *v = !c_space(b as u8);
+                }
+                while i < input.len() && c_space(input[i]) {
+                    i += 1;
+                }
+            }
+            if i >= input.len() {
+                return if assigned == 0 { EOF } else { assigned };
+            }
+            let limit = if spec == b'c' {
+                if had_width {
+                    width
+                } else {
+                    1
+                }
+            } else {
+                width
+            };
+            let mut n = 0;
+            while n < limit
+                && i + n < input.len()
+                && (spec == b'c' || set[usize::from(input[i + n])])
+            {
+                n += 1;
+            }
+            if n == 0 || (spec == b'c' && n < limit) {
+                break;
+            }
+            let text = &input[i..i + n];
+            i += n;
+            if suppress {
+                continue;
+            }
+            let Some(ptr) = destination(a, mem, assigned as usize).filter(|p| *p != 0) else {
+                break;
+            };
+            let mut out = text.to_vec();
+            if spec != b'c' {
+                out.push(0);
+            }
+            if mem.write_bytes(ptr, &out).is_err() {
+                break;
+            }
+            assigned += 1;
+            continue;
+        }
         let integer = matches!(spec, b'd' | b'i' | b'u' | b'x' | b'X' | b'o');
         let float = matches!(spec, b'f' | b'F' | b'e' | b'E' | b'g' | b'G') && size >= 4;
         if !(integer || float) {

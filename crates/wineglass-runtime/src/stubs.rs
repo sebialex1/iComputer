@@ -2084,6 +2084,31 @@ mod tests {
     }
 
     #[test]
+    fn sscanf_scansets_parse_urls_like_libcurl() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.map_region(0x8000, 0x1000);
+        mem.write_bytes(0x1000, b"https://www.boomlings.com/database/x.php\0")
+            .unwrap();
+        mem.write_bytes(0x1100, b"%15[^\n/:]://%c%[^\n]\0").unwrap();
+        for (i, dst) in [0x1800u64, 0x1900, 0x1a00].into_iter().enumerate() {
+            mem.write_u64(0x8000 + i as u64 * 8, dst).unwrap();
+        }
+        let args = [0x1000, 0x1100, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            reg.dispatch("_sscanf", args, 0, 0, 0x8000, &mut mem),
+            Some(StubOutcome::Return(3))
+        );
+        assert_eq!(mem.read_cstring(0x1800, 32).unwrap(), "https");
+        assert_eq!(mem.read_bytes(0x1900, 1).unwrap(), b"w");
+        assert_eq!(
+            mem.read_cstring(0x1a00, 64).unwrap(),
+            "ww.boomlings.com/database/x.php"
+        );
+    }
+
+    #[test]
     fn sscanf_reads_bitmap_font_numbers_from_darwin_destinations() {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
