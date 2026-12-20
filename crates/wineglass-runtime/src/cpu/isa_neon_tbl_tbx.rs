@@ -181,7 +181,9 @@ mod differential {
     /// wrong byte offset cannot coincidentally match.
     fn table_register(reg: usize) -> u128 {
         u128::from_le_bytes(std::array::from_fn(|i| {
-            (0x11u8).wrapping_mul(reg as u8 + 1).wrapping_add(i as u8 * 3)
+            (0x11u8)
+                .wrapping_mul(reg as u8 + 1)
+                .wrapping_add(i as u8 * 3)
         }))
     }
 
@@ -256,7 +258,9 @@ mod differential {
     /// Index vectors that put every interesting boundary in every lane in turn.
     fn boundary_vectors() -> Vec<[u8; 16]> {
         let mut vectors = Vec::new();
-        let boundaries = [0u8, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 255];
+        let boundaries = [
+            0u8, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 255,
+        ];
         for rotate in 0..16 {
             vectors.push(std::array::from_fn(|lane| boundaries[(lane + rotate) % 16]));
         }
@@ -456,10 +460,7 @@ mod tests {
     #[test]
     fn out_of_range_choice_follows_the_encoded_op_bit() {
         assert_eq!(OutOfRange::from_extend(false), OutOfRange::Zero);
-        assert_eq!(
-            OutOfRange::from_extend(true),
-            OutOfRange::KeepDestination
-        );
+        assert_eq!(OutOfRange::from_extend(true), OutOfRange::KeepDestination);
     }
 
     #[test]
@@ -471,7 +472,10 @@ mod tests {
         assert!(is_unverified("A32 VTBL/VTBX"));
         assert!(!is_unverified("TBL"));
         let line = unverified_log_line("SME2 LUTI2");
-        assert!(line.starts_with("[cpu:neon-tbl-unsupported] SME2 LUTI2: "), "{line}");
+        assert!(
+            line.starts_with("[cpu:neon-tbl-unsupported] SME2 LUTI2: "),
+            "{line}"
+        );
         assert!(unverified_log_line("TBL").contains("treat as unimplemented"));
     }
 }

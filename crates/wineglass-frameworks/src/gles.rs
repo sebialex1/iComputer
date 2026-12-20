@@ -442,7 +442,8 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                         );
                         match texture_filter_modes::write(current, arg[1], arg[2]) {
                             texture_filter_modes::Write::Accepted(filters) => {
-                                ctx.parameters.insert((id, arg[1]), filters.value_for(arg[1]));
+                                ctx.parameters
+                                    .insert((id, arg[1]), filters.value_for(arg[1]));
                             }
                             texture_filter_modes::Write::InvalidEnum => ctx.fail(0x500),
                             texture_filter_modes::Write::NotAFilter => {
@@ -722,7 +723,16 @@ fn polygon_offset_state_is_set_and_queryable_through_gl_entry_points() {
     // off without discarding what glPolygonOffset stored.
     reg.dispatch(
         "glEnable",
-        [glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64, 0, 0, 0, 0, 0, 0, 0],
+        [
+            glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
         0,
         0,
         0,
@@ -732,7 +742,16 @@ fn polygon_offset_state_is_set_and_queryable_through_gl_entry_points() {
     assert!(state.lock().unwrap().gl[&1].polygon_offset.fill_enabled());
     reg.dispatch(
         "glDisable",
-        [glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64, 0, 0, 0, 0, 0, 0, 0],
+        [
+            glpolygonoffset::GL_POLYGON_OFFSET_FILL as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
         0,
         0,
         0,

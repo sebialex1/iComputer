@@ -127,7 +127,10 @@ mod tests {
     fn monotone_sequences_pass_and_regressions_are_counted() {
         let mut watch = CounterWatch::default();
         assert!(watch.observe(100));
-        assert!(watch.observe(100), "an unchanged read is still non-decreasing");
+        assert!(
+            watch.observe(100),
+            "an unchanged read is still non-decreasing"
+        );
         assert!(watch.observe(101));
         assert_eq!(watch.regressions, 0);
         assert_eq!(watch.samples, 3);

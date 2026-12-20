@@ -250,14 +250,7 @@ pub(super) fn coverage(path: &Path, width: usize, height: usize, even_odd: bool)
 }
 
 /// Add one horizontal span with exact horizontal pixel coverage.
-fn add_span(
-    acc: &mut [u32],
-    width: usize,
-    row: usize,
-    start: f64,
-    end: f64,
-    row_weight: f64,
-) {
+fn add_span(acc: &mut [u32], width: usize, row: usize, start: f64, end: f64, row_weight: f64) {
     let a = start.max(0.0);
     let b = end.min(width as f64);
     if !(b > a) {
@@ -337,7 +330,8 @@ pub(super) fn blend(dst: [u8; 4], fill: Fill, coverage: u8) -> [u8; 4] {
     }
     let inv = 1.0 - src_a;
     // Premultiplied source-over: src_component * alpha * coverage + dst * (1-a).
-    let mix = |s: f64, d: u8| -> u8 { (s * src_a + d as f64 * inv).round().clamp(0.0, 255.0) as u8 };
+    let mix =
+        |s: f64, d: u8| -> u8 { (s * src_a + d as f64 * inv).round().clamp(0.0, 255.0) as u8 };
     let r = mix(fill.r * 255.0, dst[0]);
     let g = mix(fill.g * 255.0, dst[1]);
     let b = mix(fill.b * 255.0, dst[2]);
@@ -738,7 +732,11 @@ mod tests {
         assert_eq!(cov_at(&cov, 10, 0, 0), 255, "corner inside the triangle");
         // Pixel (7,0) meets the hypotenuse x+y=8: over the four sub-rows the
         // inside width is 0.875, 0.625, 0.375, 0.125 -> 1/2 coverage -> 128.
-        assert_eq!(cov_at(&cov, 10, 7, 0), 128, "half-covered by the hypotenuse");
+        assert_eq!(
+            cov_at(&cov, 10, 7, 0),
+            128,
+            "half-covered by the hypotenuse"
+        );
         assert_eq!(cov_at(&cov, 10, 1, 0), 255, "well inside the top edge");
         assert_eq!(cov_at(&cov, 10, 7, 7), 0, "outside the hypotenuse");
         assert_eq!(cov_at(&cov, 10, 9, 9), 0);
@@ -754,7 +752,11 @@ mod tests {
         let nonzero = coverage(&p, 8, 8, false);
         let even_odd = coverage(&p, 8, 8, true);
         assert_eq!(cov_at(&nonzero, 8, 3, 3), 255, "non-zero keeps the overlap");
-        assert_eq!(cov_at(&even_odd, 8, 3, 3), 0, "even-odd punches the overlap out");
+        assert_eq!(
+            cov_at(&even_odd, 8, 3, 3),
+            0,
+            "even-odd punches the overlap out"
+        );
         assert_eq!(cov_at(&nonzero, 8, 0, 0), 255);
         assert_eq!(cov_at(&even_odd, 8, 0, 0), 255);
         assert_eq!(cov_at(&nonzero, 8, 5, 5), 255);
@@ -783,10 +785,16 @@ mod tests {
         assert_eq!(blend([0, 0, 0, 0], red, 255), [255, 0, 0, 255]);
         let half = blend([0, 0, 0, 0], red, 128);
         assert_eq!(half[0], 128);
-        assert!(half[0] <= half[3], "premultiplied channel never exceeds alpha");
+        assert!(
+            half[0] <= half[3],
+            "premultiplied channel never exceeds alpha"
+        );
         // Zero coverage and zero alpha are no-ops.
         assert_eq!(blend([10, 20, 30, 40], red, 0), [10, 20, 30, 40]);
-        assert_eq!(blend([10, 20, 30, 40], Fill::rgb(1.0, 1.0, 1.0, 0.0), 255), [10, 20, 30, 40]);
+        assert_eq!(
+            blend([10, 20, 30, 40], Fill::rgb(1.0, 1.0, 1.0, 0.0), 255),
+            [10, 20, 30, 40]
+        );
         // An opaque fill replaces the destination exactly.
         assert_eq!(
             blend([10, 20, 30, 40], Fill::rgb(0.0, 1.0, 0.0, 1.0), 255),
@@ -813,10 +821,17 @@ mod tests {
         paths.current_mut(0x200).add_rect(0.0, 0.0, 2.0, 2.0);
         let taken = paths.take_current(0x200);
         assert_eq!(taken.subpaths.len(), 1);
-        assert!(paths.take_current(0x200).is_empty(), "fill consumes the path");
+        assert!(
+            paths.take_current(0x200).is_empty(),
+            "fill consumes the path"
+        );
         paths.set_fill(0x200, Fill::rgb(0.0, 0.0, 1.0, 1.0));
         assert_eq!(paths.fill(0x200).b, 1.0);
-        assert_eq!(paths.fill(0x300), Fill::default(), "contexts do not share a fill");
+        assert_eq!(
+            paths.fill(0x300),
+            Fill::default(),
+            "contexts do not share a fill"
+        );
         paths.release_path(0x100);
         assert!(paths.path_mut(0x100).is_none());
     }
@@ -837,7 +852,9 @@ mod tests {
         let stroke = p.note(Unsupported::Stroke, "CGContextStrokePath").unwrap();
         assert_eq!((stroke.rank, stroke.impact), (1, 4));
         assert!(p.note(Unsupported::Stroke, "CGContextStrokePath").is_none());
-        let rects = p.note(Unsupported::FillRects, "CGContextFillRects").unwrap();
+        let rects = p
+            .note(Unsupported::FillRects, "CGContextFillRects")
+            .unwrap();
         assert_eq!(rects.rank, 2, "stroking outranks the rect-array fill");
         assert_eq!(p.ranked()[0].0, Unsupported::Stroke);
         assert_eq!(p.ranked()[1].1, 2);

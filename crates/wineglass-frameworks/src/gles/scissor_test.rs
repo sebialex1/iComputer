@@ -84,7 +84,12 @@ pub fn validate(x: i32, y: i32, width: i32, height: i32) -> Result<ScissorBox, u
     if width < 0 || height < 0 {
         return Err(GL_INVALID_VALUE);
     }
-    Ok(ScissorBox { x, y, width, height })
+    Ok(ScissorBox {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 impl ScissorBox {
@@ -225,12 +230,7 @@ impl ScissorState {
     /// The box as `glGetIntegerv(GL_SCISSOR_BOX, ...)` returns it: `x`, `y`, `width`,
     /// `height`, in that order, regardless of the enable bit.
     pub fn query_box(&self) -> [i32; 4] {
-        [
-            self.box_.x,
-            self.box_.y,
-            self.box_.width,
-            self.box_.height,
-        ]
+        [self.box_.x, self.box_.y, self.box_.width, self.box_.height]
     }
 
     /// The box itself, for geometry callers.
@@ -272,9 +272,7 @@ mod tests {
         for y in 0..h as i32 {
             for x in 0..w as i32 {
                 mask.push(match span {
-                    Some(s) => {
-                        x >= s.x0 && x < s.x1 && y >= s.y0 && y < s.y1
-                    }
+                    Some(s) => x >= s.x0 && x < s.x1 && y >= s.y0 && y < s.y1,
                     None => false,
                 });
             }
@@ -289,7 +287,15 @@ mod tests {
         assert_eq!(validate(0, 0, 10, -1), Err(GL_INVALID_VALUE));
         assert_eq!(validate(0, 0, -1, -1), Err(GL_INVALID_VALUE));
         // The caller's previous box must survive a rejected call unchanged.
-        assert_eq!(kept, ScissorBox { x: 3, y: 4, width: 10, height: 10 });
+        assert_eq!(
+            kept,
+            ScissorBox {
+                x: 3,
+                y: 4,
+                width: 10,
+                height: 10
+            }
+        );
     }
 
     #[test]
@@ -299,7 +305,10 @@ mod tests {
         assert!(b.contains(39, 59), "last pixel inside");
         assert!(!b.contains(40, 59), "x high edge is exclusive");
         assert!(!b.contains(39, 60), "y high edge is exclusive");
-        assert!(!b.contains(9, 20) && !b.contains(10, 19), "outside low edges");
+        assert!(
+            !b.contains(9, 20) && !b.contains(10, 19),
+            "outside low edges"
+        );
         // Lower-left origin: a box at y=0 hugs the bottom row, not the top.
         let bottom = validate(0, 0, 8, 4).unwrap();
         assert!(bottom.contains(0, 0) && bottom.contains(7, 3));
@@ -355,7 +364,15 @@ mod tests {
         let s = Scissor::Disabled;
         assert!(s.admits(0, 0));
         assert!(s.admits(1023, 767));
-        assert_eq!(s.span(8, 4), Some(PixelSpan { x0: 0, x1: 8, y0: 0, y1: 4 }));
+        assert_eq!(
+            s.span(8, 4),
+            Some(PixelSpan {
+                x0: 0,
+                x1: 8,
+                y0: 0,
+                y1: 4
+            })
+        );
         assert!(s.is_full(8, 4));
         // A full-framebuffer box takes the same fast path as disabled.
         let full = Scissor::Enabled(validate(0, 0, 8, 4).unwrap());
@@ -386,7 +403,13 @@ mod tests {
         assert!(span.is_empty() == false);
         let none = Scissor::Enabled(validate(8, 8, 4, 4).unwrap());
         assert_eq!(none.span(8, 8), None);
-        assert!(PixelSpan { x0: 4, x1: 4, y0: 0, y1: 5 }.is_empty());
+        assert!(PixelSpan {
+            x0: 4,
+            x1: 4,
+            y0: 0,
+            y1: 5
+        }
+        .is_empty());
     }
 
     #[test]
@@ -439,7 +462,11 @@ mod tests {
         // Setting a small box while disabled must not start clipping.
         st.scissor(10, 10, 4, 4).expect("valid box");
         assert!(!st.is_enabled());
-        assert_eq!(st.query_box(), [10, 10, 4, 4], "the box is stored regardless");
+        assert_eq!(
+            st.query_box(),
+            [10, 10, 4, 4],
+            "the box is stored regardless"
+        );
         assert!(
             st.geometry().is_full(100, 50),
             "a disabled scissor test admits every fragment even with a 4x4 box stored"

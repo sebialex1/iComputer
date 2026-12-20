@@ -156,7 +156,11 @@ impl ScreenMetrics {
     /// orientation of a full-screen display starts at the origin.
     pub fn bounds(&self, landscape: bool) -> [f64; 4] {
         let (short, long) = self.portrait_points;
-        let (width, height) = if landscape { (long, short) } else { (short, long) };
+        let (width, height) = if landscape {
+            (long, short)
+        } else {
+            (short, long)
+        };
         [0.0, 0.0, width, height]
     }
 
@@ -180,7 +184,13 @@ fn missing_log() -> &'static Mutex<MissingApiLog> {
 /// missing-API line the runtime uses everywhere else.
 fn note_missing(sel: &str, is_class_method: bool, a: &StubArgs) {
     let mut log = missing_log().lock().unwrap_or_else(|p| p.into_inner());
-    let first = log.record_selector(Some(CLASS), sel, is_class_method, a.on_main_thread, a.call_site);
+    let first = log.record_selector(
+        Some(CLASS),
+        sel,
+        is_class_method,
+        a.on_main_thread,
+        a.call_site,
+    );
     if first {
         let summary = log.summary(MISSING_SUMMARY_TOP).replace('\n', " | ");
         eprintln!("[wineglass:missing-api] {summary}");
@@ -384,18 +394,23 @@ mod tests {
     fn main_screen_is_one_stable_object() {
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
-        let first = match class_message(&mut g, CLASS, "mainScreen", &args(0x1000, true), &mut mem) {
+        let first = match class_message(&mut g, CLASS, "mainScreen", &args(0x1000, true), &mut mem)
+        {
             Some(StubOutcome::Return(handle)) => handle,
             other => panic!("expected a screen object, got {other:?}"),
         };
         assert_ne!(first, 0);
         assert_eq!(g.objc.object_class(first), Some(CLASS));
         for _ in 0..1000 {
-            let again = match class_message(&mut g, CLASS, "mainScreen", &args(0x1000, true), &mut mem) {
-                Some(StubOutcome::Return(handle)) => handle,
-                other => panic!("expected a screen object, got {other:?}"),
-            };
-            assert_eq!(again, first, "mainScreen must not mint a new object per call");
+            let again =
+                match class_message(&mut g, CLASS, "mainScreen", &args(0x1000, true), &mut mem) {
+                    Some(StubOutcome::Return(handle)) => handle,
+                    other => panic!("expected a screen object, got {other:?}"),
+                };
+            assert_eq!(
+                again, first,
+                "mainScreen must not mint a new object per call"
+            );
         }
     }
 
@@ -404,9 +419,18 @@ mod tests {
         let mut g = FrameworkState::new();
         let screen = g.objc.alloc_object(CLASS);
         let mut mem = GuestMemory::new();
-        let scale = float_of(instance_message(&mut g, screen, "scale", &args(0x2000, true), &mut mem));
+        let scale = float_of(instance_message(
+            &mut g,
+            screen,
+            "scale",
+            &args(0x2000, true),
+            &mut mem,
+        ));
         assert_eq!(scale, g.display_scale());
-        assert!(scale == 1.0 || scale == 2.0 || scale == 3.0, "unexpected scale {scale}");
+        assert!(
+            scale == 1.0 || scale == 2.0 || scale == 3.0,
+            "unexpected scale {scale}"
+        );
     }
 
     #[test]
@@ -414,7 +438,13 @@ mod tests {
         let mut g = FrameworkState::new();
         let screen = g.objc.alloc_object(CLASS);
         let mut mem = GuestMemory::new();
-        let scale = float_of(instance_message(&mut g, screen, "scale", &args(0x2000, true), &mut mem));
+        let scale = float_of(instance_message(
+            &mut g,
+            screen,
+            "scale",
+            &args(0x2000, true),
+            &mut mem,
+        ));
         let native_scale = float_of(instance_message(
             &mut g,
             screen,
@@ -423,12 +453,21 @@ mod tests {
             &mut mem,
         ));
         assert_eq!(native_scale, scale);
-        let native = rect_of(instance_message(&mut g, screen, "nativeBounds", &args(0x2008, true), &mut mem));
+        let native = rect_of(instance_message(
+            &mut g,
+            screen,
+            "nativeBounds",
+            &args(0x2008, true),
+            &mut mem,
+        ));
         assert_eq!(native[0], 0.0);
         assert_eq!(native[1], 0.0);
         let native_pixels = native[2] * native[3];
         let points = ScreenMetrics::new(
-            (f64::from(g.display_profile.dimensions(false).0), f64::from(g.display_profile.dimensions(false).1)),
+            (
+                f64::from(g.display_profile.dimensions(false).0),
+                f64::from(g.display_profile.dimensions(false).1),
+            ),
             native_scale,
         )
         .unwrap();
@@ -449,9 +488,21 @@ mod tests {
             &mut mem,
         ));
         g.landscape = false;
-        let portrait = rect_of(instance_message(&mut g, screen, "bounds", &args(0x200c, true), &mut mem));
+        let portrait = rect_of(instance_message(
+            &mut g,
+            screen,
+            "bounds",
+            &args(0x200c, true),
+            &mut mem,
+        ));
         g.landscape = true;
-        let landscape = rect_of(instance_message(&mut g, screen, "bounds", &args(0x2010, true), &mut mem));
+        let landscape = rect_of(instance_message(
+            &mut g,
+            screen,
+            "bounds",
+            &args(0x2010, true),
+            &mut mem,
+        ));
         assert_eq!(portrait[2], landscape[3], "bounds must swap on rotation");
         assert_eq!(portrait[3], landscape[2], "bounds must swap on rotation");
         let native_after = rect_of(instance_message(
@@ -477,7 +528,13 @@ mod tests {
         for landscape in [false, true] {
             g.landscape = landscape;
             let (width, height) = g.screen();
-            let rect = rect_of(instance_message(&mut g, screen, "bounds", &args(0x2018, true), &mut mem));
+            let rect = rect_of(instance_message(
+                &mut g,
+                screen,
+                "bounds",
+                &args(0x2018, true),
+                &mut mem,
+            ));
             assert_eq!(rect, [0.0, 0.0, f64::from(width), f64::from(height)]);
         }
     }
@@ -488,7 +545,14 @@ mod tests {
         let view = g.objc.alloc_object("UIView");
         let mut mem = GuestMemory::new();
         assert!(instance_message(&mut g, view, "bounds", &args(0x2020, true), &mut mem).is_none());
-        assert!(class_message(&mut g, "UIView", "mainScreen", &args(0x2024, true), &mut mem).is_none());
+        assert!(class_message(
+            &mut g,
+            "UIView",
+            "mainScreen",
+            &args(0x2024, true),
+            &mut mem
+        )
+        .is_none());
     }
 
     #[test]
@@ -496,13 +560,18 @@ mod tests {
         let mut g = FrameworkState::new();
         let screen = g.objc.alloc_object(CLASS);
         let mut mem = GuestMemory::new();
-        assert!(instance_message(&mut g, screen, "captured", &args(0x2028, true), &mut mem).is_none());
+        assert!(
+            instance_message(&mut g, screen, "captured", &args(0x2028, true), &mut mem).is_none()
+        );
         let summary = missing_log()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .summary(MISSING_SUMMARY_TOP);
         assert!(summary.contains("UIScreen captured"), "{summary}");
-        assert!(summary.contains("impact="), "ranked summary missing impact: {summary}");
+        assert!(
+            summary.contains("impact="),
+            "ranked summary missing impact: {summary}"
+        );
         // Generic object machinery must not fill the log with noise.
         let full = missing_log()
             .lock()

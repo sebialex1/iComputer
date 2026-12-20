@@ -239,6 +239,9 @@ mod tests {
     fn enforce_passes_through_a_usable_selection() {
         let selection = enforce(Some(b"http/1.1")).expect("http/1.1 is usable");
         assert_eq!(selection.kind(), Protocol::Http11);
-        assert_eq!(enforce(None).expect("silence is usable").kind(), Protocol::None);
+        assert_eq!(
+            enforce(None).expect("silence is usable").kind(),
+            Protocol::None
+        );
     }
 }

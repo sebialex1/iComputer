@@ -357,7 +357,11 @@ mod tests {
         assert_eq!(control.gain(), 0.0, "lands exactly on the target");
         // The last frame still gets the pre-step gain (one step above target),
         // and the frame after the fade would be exactly silent.
-        assert!((samples[99] - 0.01).abs() < 1e-6, "last frame {}", samples[99]);
+        assert!(
+            (samples[99] - 0.01).abs() < 1e-6,
+            "last frame {}",
+            samples[99]
+        );
         // Monotonic descent, no overshoot below the target.
         assert!(samples.windows(2).all(|w| w[0] >= w[1]));
     }

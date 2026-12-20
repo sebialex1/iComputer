@@ -13,11 +13,11 @@ mod readiness;
 pub use readiness::TcpReady;
 mod tcp;
 pub use tcp::{BoundedTcp, DarwinNetError, TcpAccess, TcpFamily, TcpStatus, TCP_IO_MAX};
-mod body_bound;
-mod chunked;
 mod addrinfo_flags;
 mod alpn;
 mod auth_basic;
+mod body_bound;
+mod chunked;
 mod conn_reuse;
 mod cookie_store;
 mod dns_cache;
@@ -27,12 +27,12 @@ mod http_methods;
 mod redirects;
 mod req_log;
 mod request_timeout;
+pub mod session;
 mod sni_check;
 mod socket_timeout;
-mod urlcache;
-pub mod session;
 #[cfg(target_os = "android")]
 mod tls_resume;
+mod urlcache;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -327,9 +327,8 @@ fn execute_http_with_budget(
         if current.hops >= redirects::MAX_REDIRECT_HOPS {
             return Err(NetworkError::TooManyRedirects);
         }
-        current = redirects::next_request(&current, resp.status_code, location).map_err(|error| {
-            NetworkError::InvalidUrl(format!("bad redirect Location: {error}"))
-        })?;
+        current = redirects::next_request(&current, resp.status_code, location)
+            .map_err(|error| NetworkError::InvalidUrl(format!("bad redirect Location: {error}")))?;
     }
 }
 

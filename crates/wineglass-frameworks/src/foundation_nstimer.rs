@@ -754,10 +754,22 @@ mod tests {
             &mem,
         );
         let loop_id = run_loop(&mut g, &mem);
-        let out = instance_message(&mut g, timer, "invalidate", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem);
+        let out = instance_message(
+            &mut g,
+            timer,
+            "invalidate",
+            &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+            &mem,
+        );
         assert_eq!(out, Some(StubOutcome::Return(0)));
         assert_eq!(
-            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            instance_message(
+                &mut g,
+                timer,
+                "isValid",
+                &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+                &mem
+            ),
             Some(StubOutcome::Return(0))
         );
         // No source left on the loop, so a pass exits immediately: the timer
@@ -778,7 +790,13 @@ mod tests {
             false,
             &mem,
         );
-        match instance_message(&mut g, timer, "fire", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem) {
+        match instance_message(
+            &mut g,
+            timer,
+            "fire",
+            &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+            &mem,
+        ) {
             Some(StubOutcome::CallGuestWithArgs(imp, regs)) => {
                 assert_eq!(imp, 0x2000);
                 assert_eq!(regs[0], target);
@@ -788,7 +806,13 @@ mod tests {
         }
         // "A nonrepeating timer is automatically invalidated after firing".
         assert_eq!(
-            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            instance_message(
+                &mut g,
+                timer,
+                "isValid",
+                &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+                &mem
+            ),
             Some(StubOutcome::Return(0))
         );
     }
@@ -807,14 +831,32 @@ mod tests {
             &mem,
         );
         assert!(matches!(
-            instance_message(&mut g, timer, "fire", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            instance_message(
+                &mut g,
+                timer,
+                "fire",
+                &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+                &mem
+            ),
             Some(StubOutcome::CallGuestWithArgs(_, _))
         ));
         assert_eq!(
-            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            instance_message(
+                &mut g,
+                timer,
+                "isValid",
+                &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+                &mem
+            ),
             Some(StubOutcome::Return(1))
         );
-        match instance_message(&mut g, timer, "timeInterval", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem) {
+        match instance_message(
+            &mut g,
+            timer,
+            "timeInterval",
+            &args([timer, 0, 0, 0, 0, 0, 0, 0]),
+            &mem,
+        ) {
             Some(StubOutcome::ReturnFloat(bits)) => assert_eq!(f64::from_bits(bits), 0.5),
             other => panic!("timeInterval failed: {other:?}"),
         }
@@ -845,7 +887,10 @@ mod tests {
             &mem,
         );
         assert!(
-            matches!(pass(&mut g, loop_id, &mem), Some(StubOutcome::CallGuestWithArgs(_, _))),
+            matches!(
+                pass(&mut g, loop_id, &mem),
+                Some(StubOutcome::CallGuestWithArgs(_, _))
+            ),
             "an attached timer must fire on the next pass"
         );
     }
@@ -889,11 +934,15 @@ fn note_missing(g: &mut FrameworkState, symbol: &str) {
 /// Without this the run loop has nothing to attach for a guest
 /// `addTimer:forMode:` and the timer could never fire.
 fn describe_to_run_loop(g: &mut FrameworkState, timer: u64) {
-    let Some((fire_at, target, selector, repeats, interval)) = g
-        .timers
-        .get(timer)
-        .map(|m| (m.next_fire, m.target, m.selector.clone(), m.repeats, m.interval))
-    else {
+    let Some((fire_at, target, selector, repeats, interval)) = g.timers.get(timer).map(|m| {
+        (
+            m.next_fire,
+            m.target,
+            m.selector.clone(),
+            m.repeats,
+            m.interval,
+        )
+    }) else {
         return;
     };
     // A non-repeating timer reports interval 0 to the run loop so that the
@@ -908,7 +957,12 @@ fn describe_to_run_loop(g: &mut FrameworkState, timer: u64) {
 /// run loop in the default mode. The guest never sends `addTimer:forMode:`
 /// for that form, so the bridge performs the documented add itself through
 /// the run loop's own `addTimer:forMode:` handler.
-fn add_to_current_run_loop(g: &mut FrameworkState, timer: u64, on_main_thread: bool, mem: &GuestMemory) {
+fn add_to_current_run_loop(
+    g: &mut FrameworkState,
+    timer: u64,
+    on_main_thread: bool,
+    mem: &GuestMemory,
+) {
     let current = synthetic_args([0; 8], on_main_thread);
     let loop_id = match super::foundation_nsrunloop::class_message(
         g,
@@ -925,7 +979,8 @@ fn add_to_current_run_loop(g: &mut FrameworkState, timer: u64, on_main_thread: b
     };
     let mode = g.ns_string(DEFAULT_MODE_NAME.to_string());
     let add = synthetic_args([loop_id, 0, timer, mode, 0, 0, 0, 0], on_main_thread);
-    let _ = super::foundation_nsrunloop::instance_message(g, loop_id, "addTimer:forMode:", &add, mem);
+    let _ =
+        super::foundation_nsrunloop::instance_message(g, loop_id, "addTimer:forMode:", &add, mem);
 }
 
 /// Deliver one fire of `timer` to its target by tail-calling the guest IMP of
@@ -985,7 +1040,8 @@ pub(super) fn class_message(
         // Block timers need a guest block-invoke thunk; the target/selector
         // form below is what is modelled, so the gap is recorded rather than
         // answered with a fake timer.
-        "scheduledTimerWithTimeInterval:repeats:block:" | "timerWithTimeInterval:repeats:block:" => {
+        "scheduledTimerWithTimeInterval:repeats:block:"
+        | "timerWithTimeInterval:repeats:block:" => {
             note_missing(g, name);
             return None;
         }
@@ -1096,12 +1152,15 @@ pub(super) fn instance_message(
             // "can ... fire a repeating timer without interrupting its
             // regular firing schedule"; a nonrepeating timer is invalidated
             // by the fire itself.
-            let callee = g.timers.get(receiver).map(|t| (t.target, t.selector.clone()));
+            let callee = g
+                .timers
+                .get(receiver)
+                .map(|t| (t.target, t.selector.clone()));
             if !g.timers.fire(receiver) {
                 return Some(StubOutcome::Return(0));
             }
-            let outcome = callee
-                .and_then(|(target, selector)| deliver_fire(g, target, &selector, receiver));
+            let outcome =
+                callee.and_then(|(target, selector)| deliver_fire(g, target, &selector, receiver));
             Some(outcome.unwrap_or(StubOutcome::Return(0)))
         }
         _ => None,

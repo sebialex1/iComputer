@@ -177,7 +177,11 @@ impl ProtocolRegistry {
     /// callbacks, because those arrive through the incorporated `UIScrollViewDelegate`; so
     /// a selector lookup has to follow the same incorporation edges conformance does.
     pub fn declares(&self, protocol: &str, selector: &str) -> bool {
-        if self.protocols.get(protocol).is_some_and(|i| i.declares(selector)) {
+        if self
+            .protocols
+            .get(protocol)
+            .is_some_and(|i| i.declares(selector))
+        {
             return true;
         }
         self.incorporation_paths(protocol)
@@ -282,11 +286,7 @@ impl ProtocolRegistry {
     /// One deliberate difference: Apple's recursion carries no visited set, so a cyclic
     /// incorporation graph would recurse without bound. Here the walk is breadth-first with a
     /// visited set, so a cycle terminates and answers consistently.
-    pub fn protocol_conforms_to_protocol(
-        &self,
-        proto: Option<&str>,
-        other: Option<&str>,
-    ) -> bool {
+    pub fn protocol_conforms_to_protocol(&self, proto: Option<&str>, other: Option<&str>) -> bool {
         let (Some(proto), Some(other)) = (proto, other) else {
             return false;
         };
@@ -367,12 +367,7 @@ pub struct GateCall {
 ///
 /// This is the part of `conformsToProtocol:` that the guest can observe: a wrong answer
 /// silently removes callbacks the app expects, or delivers callbacks it never guards for.
-pub fn gate(
-    registry: &ProtocolRegistry,
-    class: &str,
-    protocol: &str,
-    selector: &str,
-) -> GateCall {
+pub fn gate(registry: &ProtocolRegistry, class: &str, protocol: &str, selector: &str) -> GateCall {
     let conformance = registry.conforms(class, protocol);
     if !conformance.is_conformant() {
         return GateCall {
@@ -411,12 +406,20 @@ mod tests {
         assert!(r.declare_protocol("UIScrollViewDelegate", &[]));
         assert!(r.declare_protocol("UITableViewDelegate", &["UIScrollViewDelegate"]));
         assert!(r.declare_protocol("UITableViewDataSource", &[]));
-        r.declare_method("UITableViewDelegate", "tableView:didSelectRowAtIndexPath:", false)
-            .unwrap();
+        r.declare_method(
+            "UITableViewDelegate",
+            "tableView:didSelectRowAtIndexPath:",
+            false,
+        )
+        .unwrap();
         r.declare_method("UIScrollViewDelegate", "scrollViewDidScroll:", false)
             .unwrap();
-        r.declare_method("UITableViewDataSource", "tableView:numberOfRowsInSection:", true)
-            .unwrap();
+        r.declare_method(
+            "UITableViewDataSource",
+            "tableView:numberOfRowsInSection:",
+            true,
+        )
+        .unwrap();
         assert!(r.add_class("UIResponder", Some("NSObject"), &[]));
         assert!(r.add_class("UIView", Some("UIResponder"), &[]));
         assert!(r.add_class("UITableView", Some("UIView"), &["UIScrollViewDelegate"]));
@@ -475,7 +478,9 @@ mod tests {
                 chain: vec!["UIScrollViewDelegate".to_string()]
             }
         );
-        assert!(c.log_line("FeedController", "UIScrollViewDelegate").contains("incorporating"));
+        assert!(c
+            .log_line("FeedController", "UIScrollViewDelegate")
+            .contains("incorporating"));
     }
 
     #[test]
@@ -504,8 +509,14 @@ mod tests {
     #[test]
     fn unknown_class_or_protocol_answers_no() {
         let r = table_registry();
-        assert_eq!(r.conforms("NoSuchClass", "UITableViewDelegate"), Conformance::No);
-        assert_eq!(r.conforms("FeedController", "NoSuchProtocol"), Conformance::No);
+        assert_eq!(
+            r.conforms("NoSuchClass", "UITableViewDelegate"),
+            Conformance::No
+        );
+        assert_eq!(
+            r.conforms("FeedController", "NoSuchProtocol"),
+            Conformance::No
+        );
         assert_eq!(r.conforms("FeedController", "UIScrollViewDelegate"), {
             Conformance::Incorporated {
                 via: "UITableViewDelegate".to_string(),
@@ -520,12 +531,14 @@ mod tests {
         // list. A class that adopts a protocol and implements nothing still conforms.
         let mut r = ProtocolRegistry::new();
         assert!(r.declare_protocol("NSCoding", &[]));
-        r.declare_method("NSCoding", "encodeWithCoder:", true).unwrap();
+        r.declare_method("NSCoding", "encodeWithCoder:", true)
+            .unwrap();
         assert!(r.add_class("Empty", Some("NSObject"), &["NSCoding"]));
         assert!(r.conforms_bool("Empty", "NSCoding"));
         // Optional methods declared but unused do not subtract from conformance either.
         assert!(r.declare_protocol("Optional", &[]));
-        r.declare_method("Optional", "maybeDoSomething:", false).unwrap();
+        r.declare_method("Optional", "maybeDoSomething:", false)
+            .unwrap();
         assert!(r.add_class("Bare", Some("NSObject"), &["Optional"]));
         assert!(r.conforms_bool("Bare", "Optional"));
     }
@@ -565,9 +578,18 @@ mod tests {
     #[test]
     fn gate_reports_why_a_callback_was_withheld() {
         let r = table_registry();
-        let not_conforming = gate(&r, "NSObject", "UITableViewDataSource", "tableView:numberOfRowsInSection:");
+        let not_conforming = gate(
+            &r,
+            "NSObject",
+            "UITableViewDataSource",
+            "tableView:numberOfRowsInSection:",
+        );
         assert!(!not_conforming.sent);
-        assert!(not_conforming.reason.contains("-> NO"), "{}", not_conforming.reason);
+        assert!(
+            not_conforming.reason.contains("-> NO"),
+            "{}",
+            not_conforming.reason
+        );
 
         let declared = gate(
             &r,
@@ -580,9 +602,18 @@ mod tests {
 
         // Conforming but the selector belongs to a different protocol: withheld, and the
         // reason says so rather than pretending the class does not conform.
-        let undeclared = gate(&r, "FeedController", "UITableViewDataSource", "scrollViewDidScroll:");
+        let undeclared = gate(
+            &r,
+            "FeedController",
+            "UITableViewDataSource",
+            "scrollViewDidScroll:",
+        );
         assert!(!undeclared.sent);
-        assert!(undeclared.reason.contains("is not declared"), "{}", undeclared.reason);
+        assert!(
+            undeclared.reason.contains("is not declared"),
+            "{}",
+            undeclared.reason
+        );
     }
 
     #[test]
@@ -668,15 +699,9 @@ mod tests {
     #[test]
     fn protocol_equality_is_mutual_conformance() {
         let r = table_registry();
-        assert!(r.protocol_is_equal(
-            Some("UITableViewDelegate"),
-            Some("UITableViewDelegate")
-        ));
+        assert!(r.protocol_is_equal(Some("UITableViewDelegate"), Some("UITableViewDelegate")));
         // One-way incorporation is not equality.
-        assert!(!r.protocol_is_equal(
-            Some("UITableViewDelegate"),
-            Some("UIScrollViewDelegate")
-        ));
+        assert!(!r.protocol_is_equal(Some("UITableViewDelegate"), Some("UIScrollViewDelegate")));
         assert!(!r.protocol_is_equal(None, Some("UITableViewDelegate")));
     }
 
@@ -712,7 +737,11 @@ mod tests {
         assert!(r.add_class("PlainCell", Some("NSObject"), &[]));
         let selector = "tableView:didSelectRowAtIndexPath:";
         let before = gate(&r, "PlainCell", "UITableViewDelegate", selector);
-        assert!(!before.sent, "no conformance, so no callback: {}", before.reason);
+        assert!(
+            !before.sent,
+            "no conformance, so no callback: {}",
+            before.reason
+        );
         assert!(r.class_add_protocol("PlainCell", "UITableViewDelegate"));
         let after = gate(&r, "PlainCell", "UITableViewDelegate", selector);
         assert!(

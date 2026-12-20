@@ -322,7 +322,10 @@ mod tests {
         let rk = sm4_round_keys(block_from_bytes(&GB_KEY));
         let cipher = block_from_bytes(&GB_CIPHER);
         assert_eq!(block_to_bytes(sm4_decrypt_block(cipher, &rk)), GB_KEY);
-        assert_eq!(block_to_bytes(sm4_decrypt_block_via_sm4e(cipher, &rk)), GB_KEY);
+        assert_eq!(
+            block_to_bytes(sm4_decrypt_block_via_sm4e(cipher, &rk)),
+            GB_KEY
+        );
     }
 
     #[test]
@@ -342,7 +345,9 @@ mod tests {
         for n in 0..16u8 {
             let mut pt = [0u8; 16];
             for (i, b) in pt.iter_mut().enumerate() {
-                *b = n.wrapping_mul(0x11).wrapping_add((i as u8).wrapping_mul(0x1d));
+                *b = n
+                    .wrapping_mul(0x11)
+                    .wrapping_add((i as u8).wrapping_mul(0x1d));
             }
             let ct_loop = sm4_encrypt_block(block_from_bytes(&pt), &rk);
             let ct_sm4e = sm4_encrypt_block_via_sm4e(block_from_bytes(&pt), &rk);
@@ -381,7 +386,10 @@ mod tests {
             let n = sm4_round(x[0], x[1], x[2], x[3], *key);
             x = [x[1], x[2], x[3], n];
         }
-        let one = lanes(sm4e(from_lanes(block), from_lanes([rk[0], rk[1], rk[2], rk[3]])));
+        let one = lanes(sm4e(
+            from_lanes(block),
+            from_lanes([rk[0], rk[1], rk[2], rk[3]]),
+        ));
         assert_eq!(one, x, "SM4E result must be X4..X7 in lanes 0..3");
     }
 
@@ -437,8 +445,20 @@ mod tests {
         // Sanity check that L and tau are wired in the documented order: flipping a bit in
         // the round key changes the round output, and the transform is not accidentally
         // the identity or a pure rotation.
-        let a = sm4_round(0x0123_4567, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210, 0x0000_0000);
-        let b = sm4_round(0x0123_4567, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210, 0x0000_0001);
+        let a = sm4_round(
+            0x0123_4567,
+            0x89ab_cdef,
+            0xfedc_ba98,
+            0x7654_3210,
+            0x0000_0000,
+        );
+        let b = sm4_round(
+            0x0123_4567,
+            0x89ab_cdef,
+            0xfedc_ba98,
+            0x7654_3210,
+            0x0000_0001,
+        );
         assert_ne!(a, b);
         assert_ne!(sm4_l(0x1234_5678), 0x1234_5678);
         assert_ne!(sm4_l_prime(0x1234_5678), sm4_l(0x1234_5678));

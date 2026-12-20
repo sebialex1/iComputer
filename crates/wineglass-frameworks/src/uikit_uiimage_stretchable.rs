@@ -200,10 +200,7 @@ impl Stretchable {
 
     /// Counts one hit for a request that could not be honoured exactly.
     pub(super) fn note_unsupported(&mut self, kind: Unsupported) {
-        self.missing
-            .entry(kind.weight() as u8)
-            .or_default()
-            .calls += 1;
+        self.missing.entry(kind.weight() as u8).or_default().calls += 1;
     }
 
     /// Unsupported reasons ordered by impact (weight x calls), highest first.
@@ -252,9 +249,7 @@ impl Stretchable {
             .iter()
             .take(3)
             .enumerate()
-            .map(|(index, (kind, calls))| {
-                format!("#{} {} calls={calls}", index + 1, kind.label())
-            })
+            .map(|(index, (kind, calls))| format!("#{} {} calls={calls}", index + 1, kind.label()))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -385,14 +380,17 @@ mod host {
                 let top = i64::from(a.args[3] as u32 as i32);
                 let (caps, size_unknown) = legacy_caps(left, top, pixel_size(g, object));
                 let objc = &mut g.objc;
-                let derived = g.image_stretch.derive(object, caps, TILE_MODE, true, || {
-                    objc.alloc_object(CLASS)
-                });
+                let derived = g
+                    .image_stretch
+                    .derive(object, caps, TILE_MODE, true, || objc.alloc_object(CLASS));
                 if size_unknown {
                     g.image_stretch
                         .note_unsupported(Unsupported::LegacySizeUnknown);
                 }
-                log_missing(name, g.image_stretch.missing_note(Unsupported::LegacySizeUnknown));
+                log_missing(
+                    name,
+                    g.image_stretch.missing_note(Unsupported::LegacySizeUnknown),
+                );
                 let Some(derived) = derived else {
                     return Some(StubOutcome::Return(0));
                 };
@@ -411,12 +409,14 @@ mod host {
                 self::derive_with(g, object, caps, a.args[3] as i64, invalid, name)
             }
             "leftCapWidth" => Some(StubOutcome::Return(
-                g.image_stretch.left_cap_width(object) as u64,
+                g.image_stretch.left_cap_width(object) as u64
             )),
             "topCapHeight" => Some(StubOutcome::Return(
-                g.image_stretch.top_cap_height(object) as u64,
+                g.image_stretch.top_cap_height(object) as u64
             )),
-            "resizingMode" => Some(StubOutcome::Return(g.image_stretch.resizing_mode(object) as u64)),
+            "resizingMode" => Some(StubOutcome::Return(
+                g.image_stretch.resizing_mode(object) as u64
+            )),
             "capInsets" => Some(insets_outcome(g.image_stretch.caps(object))),
             _ => None,
         }
@@ -434,7 +434,10 @@ mod host {
         if invalid {
             g.image_stretch.note_unsupported(Unsupported::InvalidInsets);
         }
-        log_missing(selector, g.image_stretch.missing_note(Unsupported::InvalidInsets));
+        log_missing(
+            selector,
+            g.image_stretch.missing_note(Unsupported::InvalidInsets),
+        );
         let objc = &mut g.objc;
         let derived = g
             .image_stretch
@@ -515,7 +518,13 @@ mod tests {
         let mut images = Stretchable::default();
         let mut next = 0x3000;
         let derived = images
-            .derive(0x100, Caps::default(), TILE_MODE, true, alloc_from(&mut next))
+            .derive(
+                0x100,
+                Caps::default(),
+                TILE_MODE,
+                true,
+                alloc_from(&mut next),
+            )
             .unwrap();
         assert_eq!(images.left_cap_width(derived), 0);
         assert_eq!(images.top_cap_height(derived), 0);
@@ -526,12 +535,13 @@ mod tests {
     fn legacy_caps_without_a_known_pixel_size_are_recorded() {
         let (caps, size_unknown) = legacy_caps(5, 5, None);
         assert!(size_unknown, "the 1x1 mapping needs the pixel size");
-        assert_eq!((caps.left, caps.top, caps.right, caps.bottom), (5.0, 5.0, 0.0, 0.0));
+        assert_eq!(
+            (caps.left, caps.top, caps.right, caps.bottom),
+            (5.0, 5.0, 0.0, 0.0)
+        );
         let mut images = Stretchable::default();
         images.note_unsupported(Unsupported::LegacySizeUnknown);
-        let note = images
-            .missing_note(Unsupported::LegacySizeUnknown)
-            .unwrap();
+        let note = images.missing_note(Unsupported::LegacySizeUnknown).unwrap();
         assert_eq!(note.calls, 1);
         assert_eq!(note.reason, "legacy-cap-size-unknown");
         assert_eq!(note.rank, 1);
@@ -620,7 +630,10 @@ mod tests {
             "#1 cap-insets-invalid-discarded calls=3, #2 legacy-cap-size-unknown calls=1"
         );
         assert_eq!(
-            images.missing_note(Unsupported::InvalidInsets).unwrap().rank,
+            images
+                .missing_note(Unsupported::InvalidInsets)
+                .unwrap()
+                .rank,
             1
         );
     }

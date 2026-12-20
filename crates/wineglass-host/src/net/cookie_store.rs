@@ -76,8 +76,7 @@ impl StoredCookie {
         if self.secure && !https {
             return false;
         }
-        domain_matches(host, &self.domain, self.host_only)
-            && path_matches(request_path, &self.path)
+        domain_matches(host, &self.domain, self.host_only) && path_matches(request_path, &self.path)
     }
 
     fn persistence_flags(&self) -> String {
@@ -282,7 +281,12 @@ impl CookieStore {
     /// map keeps only one value per name, so a multi-`Set-Cookie` response loses
     /// all but one line here; prefer [`CookieStore::store_header_lines`] when
     /// the raw lines are still available.
-    pub fn store_response(&mut self, request_url: &str, response: &HttpResponse, now: u64) -> usize {
+    pub fn store_response(
+        &mut self,
+        request_url: &str,
+        response: &HttpResponse,
+        now: u64,
+    ) -> usize {
         let lines: Vec<(String, String)> = response
             .headers
             .iter()
@@ -346,7 +350,10 @@ impl CookieStore {
         let Some(parsed) = ParsedSetCookie::parse(header) else {
             return false;
         };
-        let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         let request_path = if request_path.is_empty() {
             "/"
         } else {
@@ -490,7 +497,11 @@ impl CookieStore {
                 continue;
             }
             self.cookies.insert(
-                (cookie.name.clone(), cookie.domain.clone(), cookie.path.clone()),
+                (
+                    cookie.name.clone(),
+                    cookie.domain.clone(),
+                    cookie.path.clone(),
+                ),
                 cookie,
             );
         }
@@ -673,8 +684,7 @@ fn path_matches(request_path: &str, cookie_path: &str) -> bool {
     if !request_path.starts_with(cookie_path) {
         return false;
     }
-    cookie_path.ends_with('/')
-        || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
 }
 
 fn is_ip_literal(host: &str) -> bool {
@@ -694,7 +704,8 @@ fn parse_http_date(value: &str) -> Option<u64> {
     for token in tokens {
         if token.contains(':') {
             time = Some(token);
-        } else if token.len() == 3 && month.is_none() && !token.chars().all(|c| c.is_ascii_digit()) {
+        } else if token.len() == 3 && month.is_none() && !token.chars().all(|c| c.is_ascii_digit())
+        {
             month = month_from(token);
         } else if token.chars().all(|c| c.is_ascii_digit()) {
             if token.len() >= 4 {
@@ -864,9 +875,15 @@ mod tests {
             "scoped=2; sess=3; root=1; s=4"
         );
         // Sibling path /ab is not under /a.
-        assert_eq!(store.cookie_header("https://app.example.com/ab", NOW), "root=1; s=4");
+        assert_eq!(
+            store.cookie_header("https://app.example.com/ab", NOW),
+            "root=1; s=4"
+        );
         // Secure cookies are not replayed over plaintext.
-        assert_eq!(store.cookie_header("http://app.example.com/a", NOW), "scoped=2; sess=3; root=1");
+        assert_eq!(
+            store.cookie_header("http://app.example.com/a", NOW),
+            "scoped=2; sess=3; root=1"
+        );
         // Host-only cookies stay on the exact host.
         assert_eq!(store.cookie_header("https://other.example.com/a", NOW), "");
     }
@@ -888,8 +905,14 @@ mod tests {
         assert_eq!(store.cookie_header("https://example.com/", NOW), "keep=1");
         assert_eq!(store.prune_expired(NOW), 0);
         store.store_set_cookie("https://example.com/", "short=4; Path=/; Max-Age=10", NOW);
-        assert_eq!(store.cookie_header("https://example.com/", NOW), "keep=1; short=4");
-        assert_eq!(store.cookie_header("https://example.com/", NOW + 11), "keep=1");
+        assert_eq!(
+            store.cookie_header("https://example.com/", NOW),
+            "keep=1; short=4"
+        );
+        assert_eq!(
+            store.cookie_header("https://example.com/", NOW + 11),
+            "keep=1"
+        );
         assert_eq!(store.prune_expired(NOW + 11), 1);
     }
 
@@ -979,7 +1002,10 @@ mod tests {
             store.store_header_lines("https://example.com/app/x", &headers, NOW),
             2
         );
-        assert_eq!(store.cookie_header("https://example.com/app/y", NOW), "b=2; a=1");
+        assert_eq!(
+            store.cookie_header("https://example.com/app/y", NOW),
+            "b=2; a=1"
+        );
         // The collapsed map path keeps only one line, which is why callers with
         // raw header lines should prefer store_header_lines.
         let response = HttpResponse {
@@ -990,7 +1016,10 @@ mod tests {
             )]),
             body: Vec::new(),
         };
-        assert_eq!(store.store_response("https://example.com/", &response, NOW), 1);
+        assert_eq!(
+            store.store_response("https://example.com/", &response, NOW),
+            1
+        );
     }
 
     #[test]
@@ -1043,13 +1072,21 @@ mod tests {
         let policy = NetworkPolicy {
             allow_local_network: true,
         };
-        let first = execute_with_cookies(&mut store, &HttpRequest::get(format!("{base}/login")), policy)
-            .unwrap();
+        let first = execute_with_cookies(
+            &mut store,
+            &HttpRequest::get(format!("{base}/login")),
+            policy,
+        )
+        .unwrap();
         assert_eq!(first.status_code, 200);
         assert_eq!(store.len(), 1);
 
-        let second = execute_with_cookies(&mut store, &HttpRequest::get(format!("{base}/home")), policy)
-            .unwrap();
+        let second = execute_with_cookies(
+            &mut store,
+            &HttpRequest::get(format!("{base}/home")),
+            policy,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8_lossy(&second.body), "replayed");
 
         let (_, request1, request2) = server.join().unwrap();
@@ -1083,7 +1120,13 @@ mod tests {
         };
         execute_with_cookies(&mut store, &request, policy).unwrap();
         let seen = server.join().unwrap();
-        assert!(seen.contains("Cookie: guest=own"), "guest header lost: {seen}");
-        assert!(!seen.contains("sid=jar"), "jar overrode guest header: {seen}");
+        assert!(
+            seen.contains("Cookie: guest=own"),
+            "guest header lost: {seen}"
+        );
+        assert!(
+            !seen.contains("sid=jar"),
+            "jar overrode guest header: {seen}"
+        );
     }
 }

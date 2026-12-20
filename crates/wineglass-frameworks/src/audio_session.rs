@@ -123,7 +123,11 @@ impl AudioSession {
 
     /// The guest-facing route this session reports, `(rate, channels, frames)`.
     pub(super) fn route(&self) -> (u32, u16, u32) {
-        (self.virtual_rate, self.virtual_channels, self.virtual_frames)
+        (
+            self.virtual_rate,
+            self.virtual_channels,
+            self.virtual_frames,
+        )
     }
 }
 
@@ -293,17 +297,19 @@ pub(super) fn instance_message(
             };
             return Some(StubOutcome::ReturnFloat(duration.to_bits()));
         }
-        "outputVolume" => {
-            return Some(crate::audio_audio_volume_control::session_output_volume(g))
-        }
+        "outputVolume" => return Some(crate::audio_audio_volume_control::session_output_volume(g)),
         "inputLatency" => {
-            return Some(crate::audio_audio_latency_reporting::session_input_latency(g))
+            return Some(crate::audio_audio_latency_reporting::session_input_latency(
+                g,
+            ))
         }
         "outputLatency" => {
             return Some(crate::audio_audio_latency_reporting::session_output_latency(g))
         }
         "isOutputMuted" => {
-            return Some(crate::audio_mute_switch_behaviour::session_is_output_muted(g))
+            return Some(crate::audio_mute_switch_behaviour::session_is_output_muted(
+                g,
+            ))
         }
         _ => {}
     }

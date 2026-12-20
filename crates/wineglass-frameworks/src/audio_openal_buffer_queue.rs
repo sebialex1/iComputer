@@ -840,7 +840,6 @@ impl MissingTally {
     }
 }
 
-
 // ---- Guest glue -----------------------------------------------------------
 // The OpenAL entry points are C functions the guest imports by name, so they are
 // registered as stub handlers rather than Objective-C selectors. Everything here
@@ -853,7 +852,7 @@ pub(crate) mod guest {
     use crate::{FrameworkState, GuestMemory, StubOutcome};
     use std::sync::{Arc, Mutex};
     use wineglass_host::time::monotonic_nanos;
-    use wineglass_runtime::stubs::{stub_handler, StubRegistry, StubArgs};
+    use wineglass_runtime::stubs::{stub_handler, StubArgs, StubRegistry};
 
     /// Bring queue progress up to the host clock. Every entry point that reads or
     /// changes source state does this first, so an app that only polls
@@ -1240,17 +1239,29 @@ mod tests {
             (1000, 1000, AL_FORMAT_MONO16),
         ]);
         let source = state.gen_sources(1)[0];
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_INITIAL));
-        assert_eq!(state.source_param(source, AL_SOURCE_TYPE), Some(AL_UNDETERMINED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_INITIAL)
+        );
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_TYPE),
+            Some(AL_UNDETERMINED)
+        );
         assert_eq!(state.source_param(source, AL_BUFFERS_QUEUED), Some(0));
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(0));
 
         assert_eq!(state.queue_buffers(source, &buffers), AL_NO_ERROR);
         assert_eq!(state.source_param(source, AL_BUFFERS_QUEUED), Some(2));
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(0));
-        assert_eq!(state.source_param(source, AL_SOURCE_TYPE), Some(AL_STREAMING));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_TYPE),
+            Some(AL_STREAMING)
+        );
         // Queuing does not start playback.
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_INITIAL));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_INITIAL)
+        );
         println!(
             "measured queue: queued=2 processed=0 type=AL_STREAMING state=AL_INITIAL latency_ms={:.1}",
             state.latency_ms(source).unwrap()
@@ -1277,11 +1288,17 @@ mod tests {
 
         state.advance(500_000_000);
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_PLAYING));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_PLAYING)
+        );
         assert_eq!(state.latency_ms(source), Some(2000.0));
 
         state.advance(2_000_000_000);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(3));
         assert_eq!(state.error(), AL_NO_ERROR);
         println!(
@@ -1303,7 +1320,10 @@ mod tests {
             state.advance(1_000_000);
         }
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
         println!(
             "measured carry: 100 x {} ms advances on 4410 frames @44100 Hz -> processed=1 (44 frames/call without carry would leave 10 frames)",
             ms(1_000_000)
@@ -1326,7 +1346,10 @@ mod tests {
         state.play(source);
         state.advance(700_000_000);
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
     }
 
     #[test]
@@ -1342,7 +1365,10 @@ mod tests {
         assert_eq!(state.latency_ms(source), Some(1000.0));
         state.advance(1_000_000_000);
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
     }
 
     #[test]
@@ -1358,7 +1384,10 @@ mod tests {
         state.advance(1_200_000_000);
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
         assert_eq!(state.stop(source), AL_NO_ERROR);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(3));
         // A stopped source has nothing left to wait for: every entry counts as
         // processed, so the queued-audio measure is 0 ms even though the queue
@@ -1373,8 +1402,14 @@ mod tests {
         assert_eq!(state.unqueue_buffers(source, 3), Ok(buffers.clone()));
         assert_eq!(state.source_param(source, AL_BUFFERS_QUEUED), Some(0));
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(0));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_INITIAL));
-        assert_eq!(state.source_param(source, AL_SOURCE_TYPE), Some(AL_UNDETERMINED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_INITIAL)
+        );
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_TYPE),
+            Some(AL_UNDETERMINED)
+        );
         // With the queue empty the buffers are deletable again.
         assert_eq!(state.delete_buffers(&buffers), AL_NO_ERROR);
         assert_eq!(state.buffer_count(), 0);
@@ -1436,7 +1471,10 @@ mod tests {
             state.queue_buffers(source, &[next]);
             queued += 1;
             replaced += 1;
-            assert_eq!(state.source_param(source, AL_BUFFERS_QUEUED), Some(queued as i32));
+            assert_eq!(
+                state.source_param(source, AL_BUFFERS_QUEUED),
+                Some(queued as i32)
+            );
         }
         assert_eq!(state.underruns(source), Some(0));
         // Each cycle unqueues the buffer it just consumed, so nothing is left
@@ -1453,13 +1491,22 @@ mod tests {
         // 1 ms before the end of the following 20 ms.
         assert_eq!(state.source_param(source, AL_BUFFERS_QUEUED), Some(2));
         state.advance(20_000_000);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_PLAYING));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_PLAYING)
+        );
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
         state.advance(19_000_000);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_PLAYING));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_PLAYING)
+        );
         assert_eq!(state.underruns(source), Some(0));
         state.advance(1_000_000);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
         assert_eq!(state.underruns(source), Some(1));
         // Advancing further must not count the same underrun twice.
         state.advance(1_000_000_000);
@@ -1486,7 +1533,10 @@ mod tests {
         assert_eq!(state.underruns(source), Some(0));
         state.advance_to(100_000_000);
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(1));
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_STOPPED));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_STOPPED)
+        );
         assert_eq!(state.clock_nanos(), 100_000_000);
         println!(
             "measured clock: 0 -> 50 ms -> 10 ms (backwards) -> 100 ms consumed a 100 ms buffer exactly once, xruns=1"
@@ -1503,7 +1553,10 @@ mod tests {
         state.play(source);
         // Five full loops of a 1000 ms buffer.
         state.advance(5_000_000_000);
-        assert_eq!(state.source_param(source, AL_SOURCE_STATE), Some(AL_PLAYING));
+        assert_eq!(
+            state.source_param(source, AL_SOURCE_STATE),
+            Some(AL_PLAYING)
+        );
         assert_eq!(state.source_param(source, AL_BUFFERS_PROCESSED), Some(0));
         assert_eq!(state.underruns(source), Some(0));
         assert_eq!(state.latency_ms(source), Some(1000.0));
@@ -1540,7 +1593,11 @@ mod tests {
             AL_INVALID_VALUE
         );
         assert_eq!(state.get_error(), AL_INVALID_VALUE);
-        assert_eq!(state.retained_bytes(), 44100 * 4 + 800, "sample data retained");
+        assert_eq!(
+            state.retained_bytes(),
+            44100 * 4 + 800,
+            "sample data retained"
+        );
         // The failed writes left the buffer untouched.
         assert_eq!(state.buffer(buffers[0]).unwrap().freq, 44100);
         println!(

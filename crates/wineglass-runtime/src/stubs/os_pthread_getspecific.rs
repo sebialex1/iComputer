@@ -305,7 +305,10 @@ mod tests {
             }
         }
         assert!(seen.len() >= 100, "only allocated {} keys", seen.len());
-        assert!(!seen.contains(&TSD_SLOT_ERRNO), "errno slot was allocatable");
+        assert!(
+            !seen.contains(&TSD_SLOT_ERRNO),
+            "errno slot was allocatable"
+        );
         assert!(
             !seen.contains(&TSD_SLOT_MACH_MSG_AUX),
             "mach msg aux slot was allocatable"
@@ -330,12 +333,18 @@ mod tests {
         let key = tsd.key_create(0).unwrap();
         tsd.setspecific(MAIN, key, 0xfeed).unwrap();
         // Apple's pthread_getspecific(key) is literally _pthread_getspecific_direct(key).
-        assert_eq!(tsd.getspecific(MAIN, key), tsd.getspecific_direct(MAIN, key));
+        assert_eq!(
+            tsd.getspecific(MAIN, key),
+            tsd.getspecific_direct(MAIN, key)
+        );
         assert_eq!(tsd.getspecific(MAIN, key), 0xfeed);
         // And a libsyscall slot is readable through the same call.
         tsd.setspecific_direct(MAIN, TSD_SLOT_ERRNO, 9);
         assert_eq!(tsd.getspecific(MAIN, TSD_SLOT_ERRNO), 9);
-        assert_ne!(tsd.getspecific(MAIN, key), tsd.getspecific(MAIN, TSD_SLOT_ERRNO));
+        assert_ne!(
+            tsd.getspecific(MAIN, key),
+            tsd.getspecific(MAIN, TSD_SLOT_ERRNO)
+        );
     }
 
     #[test]
@@ -365,7 +374,11 @@ mod tests {
         let status = pthread_setspecific(&mut tsd, MAIN, key, 0x55, &mut errno);
         assert_eq!(status, EINVAL);
         assert_eq!(errno, EINVAL);
-        assert_eq!(tsd.getspecific(MAIN, key), 0, "the failed write stored nothing");
+        assert_eq!(
+            tsd.getspecific(MAIN, key),
+            0,
+            "the failed write stored nothing"
+        );
         // Deleting twice is also EINVAL.
         assert_eq!(tsd.key_delete(key), Err(EINVAL));
     }
@@ -395,7 +408,11 @@ mod tests {
         });
         assert_eq!(called, vec![(with, 0xaa)]);
         let _ = seen_null;
-        assert_eq!(tsd.getspecific(MAIN, with), 0, "value cleared after destructor");
+        assert_eq!(
+            tsd.getspecific(MAIN, with),
+            0,
+            "value cleared after destructor"
+        );
         assert_eq!(
             tsd.getspecific(MAIN, without),
             0xbb,

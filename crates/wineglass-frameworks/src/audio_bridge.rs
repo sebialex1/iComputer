@@ -1,10 +1,10 @@
 //! Register the supported guest AudioToolbox operations and feed a real host
 //! output. The Machine invokes each returned render callback outside our lock.
-pub use super::audio_unit::GuestRenderCall;
-use super::audio_unit::{RemoteIo, CHANNEL_LAYOUT};
 use super::audio_audio_volume_control::OutputStage;
 use super::audio_audiounit_render_callback::{Pass, RenderTelemetry, Rendered};
 use super::audio_mute_switch_behaviour::MuteState;
+pub use super::audio_unit::GuestRenderCall;
+use super::audio_unit::{RemoteIo, CHANNEL_LAYOUT};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -438,7 +438,12 @@ impl AudioBridge {
 
     /// The render-callback measurements for the last run, one log line.
     pub fn render_telemetry(&self) -> Option<String> {
-        self.0.lock().unwrap().telemetry.as_ref().map(|t| t.report())
+        self.0
+            .lock()
+            .unwrap()
+            .telemetry
+            .as_ref()
+            .map(|t| t.report())
     }
 
     /// Prepare at most one callback, in small blocks limited by both the

@@ -136,7 +136,10 @@ impl fmt::Display for Error {
                 write!(f, "empty redirect location from {base}")
             }
             Self::MalformedLocation { base, location } => {
-                write!(f, "cannot resolve redirect location {location:?} against {base}")
+                write!(
+                    f,
+                    "cannot resolve redirect location {location:?} against {base}"
+                )
             }
             Self::UnsupportedScheme { scheme } => {
                 write!(f, "redirect to unsupported scheme {scheme:?}")
@@ -472,7 +475,9 @@ fn split_host_port(authority: &str, scheme: &str) -> Option<(String, u16)> {
     } else {
         80
     };
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, rest)| rest);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
     if let Some(stripped) = host_port.strip_prefix('[') {
         let (host, after) = stripped.split_once(']')?;
         let port = match after.strip_prefix(':') {
@@ -583,7 +588,10 @@ mod tests {
             let next = next_request(&current, status, "https://example.com/upload2").unwrap();
             assert_eq!(next.method, "POST", "{status} keeps POST");
             assert_eq!(next.body, b"payload");
-            assert_eq!(next.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(
+                next.header("content-type"),
+                Some("application/octet-stream")
+            );
         }
     }
 
@@ -631,10 +639,19 @@ mod tests {
         assert_eq!(resolve(base, "./c/"), "https://example.com/a/c/");
         assert_eq!(resolve(base, "c?k=v"), "https://example.com/a/c?k=v");
         assert_eq!(resolve(base, "?z=2"), "https://example.com/a/b?z=2");
-        assert_eq!(resolve(base, "//other.example/y"), "https://other.example/y");
-        assert_eq!(resolve(base, "http://plain.example/z"), "http://plain.example/z");
+        assert_eq!(
+            resolve(base, "//other.example/y"),
+            "https://other.example/y"
+        );
+        assert_eq!(
+            resolve(base, "http://plain.example/z"),
+            "http://plain.example/z"
+        );
         assert_eq!(resolve(base, "/a/./b/../c"), "https://example.com/a/c");
-        assert_eq!(resolve(base, "#only-fragment"), "https://example.com/a/b?q=1");
+        assert_eq!(
+            resolve(base, "#only-fragment"),
+            "https://example.com/a/b?q=1"
+        );
         assert_eq!(resolve("https://example.com", "x"), "https://example.com/x");
         assert_eq!(
             resolve("http://example.com:8080/a/b", "c"),
@@ -644,7 +661,11 @@ mod tests {
 
     #[test]
     fn refuses_locations_that_are_not_http_or_https() {
-        for reference in ["ftp://example.com/x", "file:///etc/passwd", "data:text/plain,x"] {
+        for reference in [
+            "ftp://example.com/x",
+            "file:///etc/passwd",
+            "data:text/plain,x",
+        ] {
             let error = resolve_reference("https://example.com/a", reference).unwrap_err();
             assert!(
                 matches!(error, Error::UnsupportedScheme { .. }),
@@ -669,11 +690,12 @@ mod tests {
     #[test]
     fn stops_after_the_hop_limit_instead_of_looping() {
         let mut sends = 0usize;
-        let outcome: Result<Outcome, Failure<()>> = execute(Request::get("https://loop.example/0"), |request| {
-            sends += 1;
-            assert_eq!(request.hops, sends - 1);
-            Ok(Response::new(302).with_header("Location", "/next"))
-        });
+        let outcome: Result<Outcome, Failure<()>> =
+            execute(Request::get("https://loop.example/0"), |request| {
+                sends += 1;
+                assert_eq!(request.hops, sends - 1);
+                Ok(Response::new(302).with_header("Location", "/next"))
+            });
         assert_eq!(
             outcome.unwrap_err(),
             Failure::Policy(Error::TooManyHops {
@@ -698,8 +720,13 @@ mod tests {
     #[test]
     fn reports_a_transport_error_without_swallowing_it() {
         let outcome: Result<Outcome, Failure<&str>> =
-            execute(Request::get("https://example.com/a"), |_| Err("tls handshake failed"));
-        assert_eq!(outcome.unwrap_err(), Failure::Transport("tls handshake failed"));
+            execute(Request::get("https://example.com/a"), |_| {
+                Err("tls handshake failed")
+            });
+        assert_eq!(
+            outcome.unwrap_err(),
+            Failure::Transport("tls handshake failed")
+        );
     }
 
     #[test]
@@ -730,7 +757,11 @@ mod tests {
             ("../../", "http://a/"),
             ("../../g", "http://a/g"),
         ] {
-            assert_eq!(resolve(base, reference), expected, "reference {reference:?}");
+            assert_eq!(
+                resolve(base, reference),
+                expected,
+                "reference {reference:?}"
+            );
         }
         // RFC 3986 section 5.4.2 abnormal examples.
         for (reference, expected) in [
@@ -751,7 +782,11 @@ mod tests {
             ("g?y/./x", "http://a/b/c/g?y/./x"),
             ("g?y/../x", "http://a/b/c/g?y/../x"),
         ] {
-            assert_eq!(resolve(base, reference), expected, "reference {reference:?}");
+            assert_eq!(
+                resolve(base, reference),
+                expected,
+                "reference {reference:?}"
+            );
         }
     }
 
@@ -767,9 +802,18 @@ mod tests {
 
     #[test]
     fn compares_origins_including_the_default_port() {
-        assert!(origins_match("https://example.com/a", "https://example.com:443/b"));
-        assert!(!origins_match("https://example.com/a", "http://example.com/a"));
-        assert!(!origins_match("https://example.com/a", "https://cdn.example.net/a"));
+        assert!(origins_match(
+            "https://example.com/a",
+            "https://example.com:443/b"
+        ));
+        assert!(!origins_match(
+            "https://example.com/a",
+            "http://example.com/a"
+        ));
+        assert!(!origins_match(
+            "https://example.com/a",
+            "https://cdn.example.net/a"
+        ));
     }
 
     /// Minimal HTTP/1.1 client used by the socket tests below. It is test-only
@@ -790,7 +834,9 @@ mod tests {
         };
         let mut stream =
             std::net::TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
         let mut wire = format!(
             "{} {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",
             request.method
@@ -826,11 +872,10 @@ mod tests {
             }
         }
         response.body = raw[split + 4..].to_vec();
-        response
-            .body = String::from_utf8_lossy(&response.body)
-                .trim_end()
-                .as_bytes()
-                .to_vec();
+        response.body = String::from_utf8_lossy(&response.body)
+            .trim_end()
+            .as_bytes()
+            .to_vec();
         Ok(response)
     }
 
@@ -857,14 +902,15 @@ mod tests {
                     let seen = text
                         .lines()
                         .find(|line| line.to_ascii_lowercase().starts_with("x-wineglass-test:"))
-                        .map(|line| line.split_once(':').map_or("", |(_, v)| v.trim()).to_string())
+                        .map(|line| {
+                            line.split_once(':')
+                                .map_or("", |(_, v)| v.trim())
+                                .to_string()
+                        })
                         .unwrap_or_else(|| "missing".to_string());
                     tx.send(seen.clone()).ok();
                     let body = seen.into_bytes();
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        body.len()
-                    );
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                     let _ = socket.write_all(head.as_bytes());
                     let _ = socket.write_all(&body);
                 }
@@ -876,13 +922,19 @@ mod tests {
         let outcome = execute(request, socket_get).expect("redirect chain completes");
         assert_eq!(outcome.response.status, 200);
         assert_eq!(outcome.redirects, 1);
-        assert_eq!(outcome.request.url, format!("http://127.0.0.1:{port}/final"));
+        assert_eq!(
+            outcome.request.url,
+            format!("http://127.0.0.1:{port}/final")
+        );
         assert_eq!(
             String::from_utf8_lossy(&outcome.response.body),
             "header-kept",
             "the custom header reached the redirect target"
         );
-        assert_eq!(rx.recv().expect("server recorded the second hop"), "header-kept");
+        assert_eq!(
+            rx.recv().expect("server recorded the second hop"),
+            "header-kept"
+        );
         server.join().expect("server thread");
     }
 

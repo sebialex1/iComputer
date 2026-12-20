@@ -417,14 +417,8 @@ impl ScrollView {
         self.dragging = false;
         let target = adjust_target(target);
         let mut out = Vec::new();
-        self.push(
-            &mut out,
-            DelegateCall::WillEndDragging { velocity, target },
-        );
-        self.push(
-            &mut out,
-            DelegateCall::DidEndDragging { will_decelerate },
-        );
+        self.push(&mut out, DelegateCall::WillEndDragging { velocity, target });
+        self.push(&mut out, DelegateCall::DidEndDragging { will_decelerate });
         if will_decelerate {
             self.decelerating = true;
             self.push(&mut out, DelegateCall::WillBeginDecelerating);
@@ -636,14 +630,8 @@ mod tests {
     fn drag_ordering_with_deceleration_matches_documentation() {
         let mut view = scroll_view();
         assert_eq!(trace(&view.begin_drag()), ["WillBeginDragging"]);
-        assert_eq!(
-            trace(&view.drag_to(Point::new(0.0, 40.0))),
-            ["DidScroll"]
-        );
-        assert_eq!(
-            trace(&view.drag_to(Point::new(0.0, 90.0))),
-            ["DidScroll"]
-        );
+        assert_eq!(trace(&view.drag_to(Point::new(0.0, 40.0))), ["DidScroll"]);
+        assert_eq!(trace(&view.drag_to(Point::new(0.0, 90.0))), ["DidScroll"]);
         let calls = view.end_drag(
             Point::new(0.0, 1.5),
             Point::new(0.0, 300.0),
@@ -862,9 +850,7 @@ mod tests {
     #[test]
     fn adjusted_inset_callback_only_fires_on_change() {
         let mut view = scroll_view();
-        assert!(view
-            .set_adjusted_inset(EdgeInsets::default())
-            .is_empty());
+        assert!(view.set_adjusted_inset(EdgeInsets::default()).is_empty());
         assert_eq!(
             trace(&view.set_adjusted_inset(EdgeInsets::new(44.0, 0.0, 34.0, 0.0))),
             ["DidChangeAdjustedContentInset"]
@@ -903,7 +889,10 @@ mod tests {
         assert!(view.zoom_to(2.0).is_empty());
         assert_eq!(
             view.end_zoom(),
-            vec![DelegateCall::DidEndZooming { view: 7, scale: 1.0 }]
+            vec![DelegateCall::DidEndZooming {
+                view: 7,
+                scale: 1.0
+            }]
         );
     }
 

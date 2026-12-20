@@ -125,12 +125,7 @@ pub fn reference(upper: bool, size: u32, vn: u128, vm: u128) -> Option<u128> {
 
 /// Encode a `SADDL`/`SADDL2` word: `0 Q 0 01110 size 1 Rm 00000 0 Rn Rd`.
 pub fn encode(upper: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
-    0x0e20_0000
-        | (u32::from(upper) << 30)
-        | (size << 22)
-        | (rm << 16)
-        | (rn << 5)
-        | rd
+    0x0e20_0000 | (u32::from(upper) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
 }
 
 /// A hand-computed case: the encoded word, both source registers, and the exact
@@ -229,7 +224,9 @@ pub fn cases() -> Vec<Case> {
             vm: u128::from(u64::from_le_bytes([
                 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f,
             ])),
-            expected: pack16([0xff00, 0xffff, 0xff00, 0xffff, 0xffff, 0x00fe, 0xffff, 0x00fe]),
+            expected: pack16([
+                0xff00, 0xffff, 0xff00, 0xffff, 0xffff, 0x00fe, 0xffff, 0x00fe,
+            ]),
         },
     ]
 }

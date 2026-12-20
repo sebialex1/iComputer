@@ -599,7 +599,12 @@ mod tests {
         (g, scroll)
     }
 
-    fn send(g: &mut FrameworkState, receiver: u64, selector: &str, a: &StubArgs<'_>) -> StubOutcome {
+    fn send(
+        g: &mut FrameworkState,
+        receiver: u64,
+        selector: &str,
+        a: &StubArgs<'_>,
+    ) -> StubOutcome {
         let mem = GuestMemory::new();
         instance_message(g, receiver, selector, a, &mem)
             .unwrap_or_else(|| panic!("{selector} was not answered for a UIScrollView"))
@@ -660,7 +665,12 @@ mod tests {
         let (mut g, scroll) = fixture();
         send(&mut g, scroll, "setMaximumZoomScale:", &scale(scroll, 4.0));
         assert_eq!(
-            send(&mut g, scroll, "setZoomScale:animated:", &scale(scroll, 3.0)),
+            send(
+                &mut g,
+                scroll,
+                "setZoomScale:animated:",
+                &scale(scroll, 3.0)
+            ),
             StubOutcome::Return(0)
         );
         let a = message(scroll, [0; 8]);

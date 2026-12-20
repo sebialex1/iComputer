@@ -182,10 +182,7 @@ impl Styles {
 
     /// `-overrideUserInterfaceStyle`: the documented default is `unspecified`.
     pub(super) fn override_style(&self, object: u64) -> i64 {
-        self.overrides
-            .get(&object)
-            .copied()
-            .unwrap_or(UNSPECIFIED)
+        self.overrides.get(&object).copied().unwrap_or(UNSPECIFIED)
     }
 
     /// The style an object actually presents: its own override, else the nearest
@@ -287,9 +284,7 @@ impl Styles {
             .iter()
             .take(3)
             .enumerate()
-            .map(|(index, (kind, calls))| {
-                format!("#{} {} calls={calls}", index + 1, kind.label())
-            })
+            .map(|(index, (kind, calls))| format!("#{} {} calls={calls}", index + 1, kind.label()))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -330,8 +325,13 @@ mod host {
 
     fn alloc_trait(g: &mut FrameworkState, style: i64) -> Option<u64> {
         let objc = &mut g.objc;
-        let created = g.ui_style.new_trait_collection(style, || objc.alloc_object(TRAIT_CLASS));
-        log_missing(TRAIT_CLASS, g.ui_style.missing_note(Unsupported::InvalidStyle));
+        let created = g
+            .ui_style
+            .new_trait_collection(style, || objc.alloc_object(TRAIT_CLASS));
+        log_missing(
+            TRAIT_CLASS,
+            g.ui_style.missing_note(Unsupported::InvalidStyle),
+        );
         created
     }
 
@@ -347,7 +347,9 @@ mod host {
         let class = g.objc.object_class(object)?;
         if class == TRAIT_CLASS {
             return match name {
-                "userInterfaceStyle" => Some(StubOutcome::Return(g.ui_style.trait_style(object) as u64)),
+                "userInterfaceStyle" => {
+                    Some(StubOutcome::Return(g.ui_style.trait_style(object) as u64))
+                }
                 _ => None,
             };
         }
@@ -411,7 +413,10 @@ mod host {
                 // runtime has none, so nil is returned rather than a guess.
                 g.ui_style
                     .note_unsupported(Unsupported::CurrentTraitCollection);
-                log_missing(name, g.ui_style.missing_note(Unsupported::CurrentTraitCollection));
+                log_missing(
+                    name,
+                    g.ui_style.missing_note(Unsupported::CurrentTraitCollection),
+                );
                 Some(StubOutcome::Return(0))
             }
             _ => None,
@@ -486,7 +491,9 @@ mod tests {
         styles.set_system_style(UNSPECIFIED);
         assert_eq!(styles.system_style(), LIGHT);
         assert_eq!(
-            styles.missing_note(Unsupported::InvalidStyle).map(|n| n.calls),
+            styles
+                .missing_note(Unsupported::InvalidStyle)
+                .map(|n| n.calls),
             Some(1)
         );
     }
@@ -498,7 +505,9 @@ mod tests {
         assert!(!styles.set_override(0x100, -1));
         assert_eq!(styles.override_style(0x100), UNSPECIFIED);
         assert_eq!(
-            styles.missing_note(Unsupported::InvalidStyle).map(|n| n.calls),
+            styles
+                .missing_note(Unsupported::InvalidStyle)
+                .map(|n| n.calls),
             Some(2)
         );
         assert!(is_valid_style(UNSPECIFIED) && is_valid_style(LIGHT));
@@ -561,6 +570,9 @@ mod tests {
             "#1 invalid-style-discarded calls=3, #2 view-controller-style-inheritance calls=1, \
              #3 current-trait-collection calls=1"
         );
-        assert_eq!(styles.missing_note(Unsupported::InvalidStyle).unwrap().rank, 1);
+        assert_eq!(
+            styles.missing_note(Unsupported::InvalidStyle).unwrap().rank,
+            1
+        );
     }
 }

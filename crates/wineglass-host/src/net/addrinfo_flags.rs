@@ -188,12 +188,7 @@ pub fn numeric_socket(host: &NumericHost, port: u16) -> Option<SocketAddr> {
 /// Returns `Err(EAI_NONAME)` exactly when `AI_NUMERICHOST` is set and the node
 /// is not numeric; no resolver is contacted in that case or in any numeric
 /// case, which is the whole point of the flag.
-pub fn plan(
-    node: Option<&str>,
-    port: u16,
-    family: Family,
-    flags: u32,
-) -> Result<Plan, i32> {
+pub fn plan(node: Option<&str>, port: u16, family: Family, flags: u32) -> Result<Plan, i32> {
     let numeric_only = flags & AI_NUMERICHOST != 0;
     let passive = flags & AI_PASSIVE != 0;
     match node {
@@ -454,13 +449,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert_ne!(port, 0);
 
-        let Plan::Numeric(peer) = plan(
-            Some("127.0.0.1"),
-            port,
-            Family::V4,
-            AI_NUMERICHOST,
-        )
-        .unwrap() else {
+        let Plan::Numeric(peer) =
+            plan(Some("127.0.0.1"), port, Family::V4, AI_NUMERICHOST).unwrap()
+        else {
             panic!("expected numeric plan");
         };
         let target = SocketAddr::new(peer.addr, port);

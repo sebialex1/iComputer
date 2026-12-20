@@ -366,7 +366,13 @@ mod tests {
             MsyncError::Invalid
         );
         // One byte short of two pages: rounded up to two, still valid.
-        let op = plan(2 * PAGE_SIZE, 2 * PAGE_SIZE - 1, MS_SYNC, only(2 * PAGE_SIZE, 2)).unwrap();
+        let op = plan(
+            2 * PAGE_SIZE,
+            2 * PAGE_SIZE - 1,
+            MS_SYNC,
+            only(2 * PAGE_SIZE, 2),
+        )
+        .unwrap();
         assert_eq!(op.len, 2 * PAGE_SIZE);
     }
 
@@ -411,8 +417,8 @@ mod tests {
     fn host_status_maps_to_darwin_errnos() {
         assert_eq!(from_host_status(0), Ok(()));
         assert_eq!(from_host_status(1).unwrap_err().errno(), ENOMEM); // KERN_INVALID_ADDRESS
-        // KERN_NO_SPACE has no case in the kernel's switch, so it lands on the default arm
-        // and the guest sees EINVAL, not ENOMEM.
+                                                                      // KERN_NO_SPACE has no case in the kernel's switch, so it lands on the default arm
+                                                                      // and the guest sees EINVAL, not ENOMEM.
         assert_eq!(from_host_status(3).unwrap_err().errno(), EINVAL);
         assert_eq!(from_host_status(5).unwrap_err().errno(), EIO); // KERN_FAILURE
         assert_eq!(from_host_status(2).unwrap_err().errno(), EINVAL); // anything else
@@ -420,12 +426,20 @@ mod tests {
 
     #[test]
     fn log_lines_are_stable() {
-        let op = plan(PAGE_SIZE, 2 * PAGE_SIZE, MS_SYNC | MS_INVALIDATE, only(PAGE_SIZE, 2)).unwrap();
+        let op = plan(
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            MS_SYNC | MS_INVALIDATE,
+            only(PAGE_SIZE, 2),
+        )
+        .unwrap();
         assert_eq!(
             op.log_line(0x4000, 2 * PAGE_SIZE as u64),
             "[os:msync] addr=0x4000 len=32768 mode=sync invalidate=true pages=2 -> 0"
         );
         let op = plan(PAGE_SIZE, PAGE_SIZE, MS_ASYNC, only(PAGE_SIZE, 1)).unwrap();
-        assert!(op.log_line(0x4000, PAGE_SIZE as u64).contains("mode=async invalidate=false"));
+        assert!(op
+            .log_line(0x4000, PAGE_SIZE as u64)
+            .contains("mode=async invalidate=false"));
     }
 }

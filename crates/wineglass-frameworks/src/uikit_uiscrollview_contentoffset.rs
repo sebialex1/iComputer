@@ -621,7 +621,13 @@ mod tests {
         view.set_content_offset(Point::new(5.0, 5.0));
         let animation = view.animate_to(Point::new(60.0, 70.0), 0.0);
         assert_eq!(animation.offset_at(0.0), Point::new(60.0, 70.0));
-        assert_eq!(animation.axes(), Axes { horizontal: true, vertical: true });
+        assert_eq!(
+            animation.axes(),
+            Axes {
+                horizontal: true,
+                vertical: true
+            }
+        );
     }
 
     #[test]
@@ -632,7 +638,13 @@ mod tests {
         // A later direct assignment must not move the animation's start point.
         view.set_content_offset(Point::new(99.0, 99.0));
         assert_eq!(animation.offset_at(0.0), Point::new(10.0, 20.0));
-        assert_eq!(animation.axes(), Axes { horizontal: false, vertical: true });
+        assert_eq!(
+            animation.axes(),
+            Axes {
+                horizontal: false,
+                vertical: true
+            }
+        );
     }
 
     #[test]
@@ -642,7 +654,13 @@ mod tests {
             to: Point::new(0.0, 300.0),
             duration: 0.3,
         };
-        assert_eq!(animation.axes(), Axes { horizontal: false, vertical: true });
+        assert_eq!(
+            animation.axes(),
+            Axes {
+                horizontal: false,
+                vertical: true
+            }
+        );
         assert_eq!(animation.offset_at(0.15), Point::new(0.0, 150.0));
     }
 
@@ -711,7 +729,10 @@ mod tests {
         let (mut state, scroll, _) = fixture();
         assert!(!state.views.contains_key(&scroll));
         let a = pair(scroll, 0.0, 0.0);
-        assert_eq!(send(&mut state, scroll, "init", &a), StubOutcome::Return(scroll));
+        assert_eq!(
+            send(&mut state, scroll, "init", &a),
+            StubOutcome::Return(scroll)
+        );
         // The view is now on the render/layout path, not a bare object.
         assert!(state.views.contains_key(&scroll));
     }

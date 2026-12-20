@@ -1073,16 +1073,23 @@ mod tests {
 
     fn parser(g: &mut FrameworkState, document: &str, mem: &GuestMemory) -> u64 {
         let data = g.objc.alloc_object("NSData");
-        g.data_blobs
-            .insert(data, document.as_bytes().to_vec());
+        g.data_blobs.insert(data, document.as_bytes().to_vec());
         let parser = g.objc.alloc_object("NSXMLParser");
-        let out = instance_message(g, parser, "initWithData:", &args([parser, 0, data, 0, 0, 0, 0, 0]), mem);
+        let out = instance_message(
+            g,
+            parser,
+            "initWithData:",
+            &args([parser, 0, data, 0, 0, 0, 0, 0]),
+            mem,
+        );
         assert!(matches!(out, Some(StubOutcome::Return(_))), "{out:?}");
         parser
     }
 
     fn delegate(g: &mut FrameworkState, methods: &[(&str, u64)]) -> u64 {
-        let class = g.objc.register_class("ParserDelegate", Some("NSObject"), vec![]);
+        let class = g
+            .objc
+            .register_class("ParserDelegate", Some("NSObject"), vec![]);
         for (selector, imp) in methods {
             let selector = g.objc.intern_selector(selector);
             g.objc.add_method(class, selector, *imp);
@@ -1120,7 +1127,11 @@ mod tests {
         assert_eq!(g.get_string(start.args[3]), Some("a"));
         assert_eq!(start.args[4], 0, "namespaceURI is nil without namespaces");
         assert_eq!(start.args[5], 0, "qualifiedName is nil without namespaces");
-        let attributes = g.dictionaries.get(&start.args[6]).cloned().expect("attributes dictionary");
+        let attributes = g
+            .dictionaries
+            .get(&start.args[6])
+            .cloned()
+            .expect("attributes dictionary");
         assert_eq!(attributes.len(), 1);
         assert_eq!(g.get_string(attributes[0].0), Some("x"));
         assert_eq!(g.get_string(attributes[0].1), Some("1"));
@@ -1141,7 +1152,13 @@ mod tests {
                 0x2000,
             )],
         );
-        let _ = instance_message(&mut g, p, "setDelegate:", &args([p, 0, d, 0, 0, 0, 0, 0]), &mem);
+        let _ = instance_message(
+            &mut g,
+            p,
+            "setDelegate:",
+            &args([p, 0, d, 0, 0, 0, 0, 0]),
+            &mem,
+        );
         let out = instance_message(&mut g, p, "parse", &args([p, 0, 0, 0, 0, 0, 0, 0]), &mem);
         assert!(
             matches!(out, Some(StubOutcome::GuestCallback(_))),
@@ -1154,7 +1171,13 @@ mod tests {
         let (mut g, mem) = setup();
         let p = parser(&mut g, "<a/>", &mem);
         let d = delegate(&mut g, &[]);
-        let _ = instance_message(&mut g, p, "setDelegate:", &args([p, 0, d, 0, 0, 0, 0, 0]), &mem);
+        let _ = instance_message(
+            &mut g,
+            p,
+            "setDelegate:",
+            &args([p, 0, d, 0, 0, 0, 0, 0]),
+            &mem,
+        );
         assert_eq!(
             instance_message(&mut g, p, "parse", &args([p, 0, 0, 0, 0, 0, 0, 0]), &mem),
             Some(StubOutcome::Return(1))
@@ -1368,9 +1391,11 @@ impl Deliver {
             None => GuestCallbackResult::Return(self.result),
             Some(call) => {
                 let me = Arc::clone(self);
-                GuestCallbackResult::Call(GuestCallback::new(call.imp, call.args, move |_ret, _mem| {
-                    me.drive()
-                }))
+                GuestCallbackResult::Call(GuestCallback::new(
+                    call.imp,
+                    call.args,
+                    move |_ret, _mem| me.drive(),
+                ))
             }
         }
     }

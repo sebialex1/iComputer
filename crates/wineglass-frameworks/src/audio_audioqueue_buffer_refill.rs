@@ -115,7 +115,9 @@ impl Monitor {
 
     /// Current queued depth in frames for one queue.
     pub(super) fn depth_frames(&self, queue: u64) -> u32 {
-        self.queues.get(&queue).map_or(0, |trace| trace.depth_frames)
+        self.queues
+            .get(&queue)
+            .map_or(0, |trace| trace.depth_frames)
     }
 
     /// True while the queue has been dry since the given moment.

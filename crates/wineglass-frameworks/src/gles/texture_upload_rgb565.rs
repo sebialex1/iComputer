@@ -143,7 +143,13 @@ mod tests {
 
     /// Runs the shipping decoder for a `width` x `height` RGB565 upload through its real entry
     /// point, with `data` standing in for guest memory.
-    fn shipping_decode(data: &[u8], width: u32, height: u32, align: u32, ptr: u64) -> Option<Vec<u8>> {
+    fn shipping_decode(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        align: u32,
+        ptr: u64,
+    ) -> Option<Vec<u8>> {
         Encoding::Rgb565.read(width, height, align, ptr, |address, len| {
             if ptr == 0 || address < ptr {
                 return None;
@@ -199,8 +205,16 @@ mod tests {
         assert_eq!(decode_word(0x0000), [0, 0, 0, 255], "black, fully opaque");
         assert_eq!(decode_word(0xffff), [255, 255, 255, 255], "white");
         assert_eq!(decode_word(0xf800), [255, 0, 0, 255], "red field saturated");
-        assert_eq!(decode_word(0x07e0), [0, 255, 0, 255], "green field saturated");
-        assert_eq!(decode_word(0x001f), [0, 0, 255, 255], "blue field saturated");
+        assert_eq!(
+            decode_word(0x07e0),
+            [0, 255, 0, 255],
+            "green field saturated"
+        );
+        assert_eq!(
+            decode_word(0x001f),
+            [0, 0, 255, 255],
+            "blue field saturated"
+        );
         // 1/31 of full scale rounds to 8, 1/63 rounds to 4.
         assert_eq!(decode_word(0x0800), [8, 0, 0, 255]);
         assert_eq!(decode_word(0x0020), [0, 4, 0, 255]);
@@ -218,7 +232,10 @@ mod tests {
     fn words_are_little_endian() {
         // 0xf800 written as guest bytes is 0x00, 0xf8; a big-endian read would produce blue.
         let data = [0x00u8, 0xf8];
-        assert_eq!(shipping_decode(&data, 1, 1, 4, 0x1000).unwrap(), [255, 0, 0, 255]);
+        assert_eq!(
+            shipping_decode(&data, 1, 1, 4, 0x1000).unwrap(),
+            [255, 0, 0, 255]
+        );
     }
 
     #[test]
@@ -310,7 +327,10 @@ mod tests {
         assert!(expand(&[], 1, 1, 4).is_none());
         assert!(expand(&[0u8; 8], 0, 1, 4).is_none());
         assert!(expand(&[0u8; 8], 1, 0, 4).is_none());
-        assert!(expand(&[0u8; 8], 1, 1, 3).is_none(), "alignment 3 is not a legal value");
+        assert!(
+            expand(&[0u8; 8], 1, 1, 3).is_none(),
+            "alignment 3 is not a legal value"
+        );
     }
 
     #[test]
@@ -318,11 +338,7 @@ mod tests {
         // `n * 255 / max` is never exactly k + 1/2, so round-to-nearest is single valued.
         for max in [31u32, 63] {
             for n in 0..=max {
-                assert_ne!(
-                    (2 * n * 255) % (2 * max),
-                    max,
-                    "tie at n={n} max={max}"
-                );
+                assert_ne!((2 * n * 255) % (2 * max), max, "tie at n={n} max={max}");
             }
         }
     }
@@ -357,8 +373,12 @@ mod tests {
     #[test]
     fn format_and_type_pairing_matches_the_specification() {
         // GL_RGB with GL_UNSIGNED_SHORT_5_6_5 is the accepted pairing, two bytes per texel.
-        let encoding = Encoding::from_gl(GL_RGB, GL_UNSIGNED_SHORT_5_6_5).expect("documented pairing");
-        assert!(encoding == Encoding::Rgb565, "GL_RGB + 5_6_5 must decode as RGB565");
+        let encoding =
+            Encoding::from_gl(GL_RGB, GL_UNSIGNED_SHORT_5_6_5).expect("documented pairing");
+        assert!(
+            encoding == Encoding::Rgb565,
+            "GL_RGB + 5_6_5 must decode as RGB565"
+        );
         assert_eq!(encoding.bytes(), BYTES_PER_TEXEL);
         // Every other base format with this type is invalid: the reference page raises
         // GL_INVALID_OPERATION for packed types used with a format other than GL_RGB.

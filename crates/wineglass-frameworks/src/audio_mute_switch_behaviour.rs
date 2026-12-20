@@ -341,7 +341,11 @@ mod tests {
             "AVAudioSessionCategoryRecord",
             "AVAudioSessionCategoryAudioProcessing",
         ] {
-            assert_eq!(policy_for_category(name), Some(OutputPolicy::NoOutput), "{name}");
+            assert_eq!(
+                policy_for_category(name),
+                Some(OutputPolicy::NoOutput),
+                "{name}"
+            );
         }
         // An unknown symbol must not silently become a default.
         assert_eq!(policy_for_category("AVAudioSessionCategoryNope"), None);
@@ -438,7 +442,11 @@ mod tests {
         assert_eq!(measured.samples, 1024);
         assert_eq!(measured.nonzero_before, 1024);
         assert_eq!(measured.nonzero_after, 0);
-        assert!((measured.rms_before - 0.5).abs() < 1e-6, "{}", measured.rms_before);
+        assert!(
+            (measured.rms_before - 0.5).abs() < 1e-6,
+            "{}",
+            measured.rms_before
+        );
         assert_eq!(measured.rms_after, 0.0);
         // Length is untouched, so the callback buffer depth is unchanged.
         assert_eq!(samples.len(), 1024);
@@ -505,8 +513,7 @@ mod tests {
 
     #[test]
     fn unknown_category_keeps_the_documented_default() {
-        let (mut parsed, problem) =
-            MuteState::with_category("AVAudioSessionCategoryNotAThing");
+        let (mut parsed, problem) = MuteState::with_category("AVAudioSessionCategoryNotAThing");
         assert_eq!(problem, Some("unknown audio-session category"));
         // Falls back to SoloAmbient, which obeys the switch.
         assert_eq!(parsed.policy(), OutputPolicy::SilencedBySilentSwitch);
