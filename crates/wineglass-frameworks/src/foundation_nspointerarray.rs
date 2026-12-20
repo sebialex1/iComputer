@@ -1202,3 +1202,157 @@ mod tests {
         assert!(lines[2].contains("#2"), "{summary}");
     }
 }
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_objc::ObjcRuntime;
+use wineglass_runtime::stubs::StubArgs;
+
+struct GlueHost<'a> {
+    objc: &'a mut ObjcRuntime,
+    arrays: &'a mut HashMap<u64, Vec<u64>>,
+    log: &'a mut Vec<String>,
+}
+
+impl PointerArrayHost for GlueHost<'_> {
+    fn log(&mut self, message: &str) {
+        eprintln!("[wineglass:nspointerarray] {message}");
+        self.log.push(message.to_string());
+    }
+    fn alloc_array(&mut self, elements: Vec<u64>) -> u64 {
+        let id = self.objc.alloc_object("NSArray");
+        self.arrays.insert(id, elements);
+        id
+    }
+}
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if class != CLASS {
+        return None;
+    }
+    let FrameworkState {
+        objc,
+        arrays,
+        log,
+        pointer_arrays,
+        pointer_handles,
+        ..
+    } = g;
+    let mut host = GlueHost { objc, arrays, log };
+    let internal = match name {
+        "pointerArrayWithOptions:" => {
+            pointer_arrays.new_with_options(&mut host, a.args[2] as usize)
+        }
+        "strongObjectsPointerArray" => pointer_arrays.strong_objects(&mut host),
+        "weakObjectsPointerArray" => pointer_arrays.weak_objects(&mut host),
+        "pointerArrayWithPointerFunctions:" => {
+            pointer_arrays.new_with_pointer_functions(&mut host, 0)
+        }
+        _ => return None,
+    };
+    let id = host.objc.alloc_object(CLASS);
+    pointer_handles.insert(id, internal);
+    Some(StubOutcome::Return(id))
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    object: u64,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(object) != Some(CLASS) {
+        return None;
+    }
+    if name.starts_with("init") {
+        if !g.pointer_handles.contains_key(&object) {
+            let options = if name == "initWithOptions:" {
+                a.args[2] as usize
+            } else {
+                0
+            };
+            let FrameworkState {
+                objc,
+                arrays,
+                log,
+                pointer_arrays,
+                pointer_handles,
+                ..
+            } = g;
+            let mut host = GlueHost { objc, arrays, log };
+            let internal = if name == "initWithPointerFunctions:" {
+                pointer_arrays.new_with_pointer_functions(&mut host, options)
+            } else {
+                pointer_arrays.new_with_options(&mut host, options)
+            };
+            pointer_handles.insert(object, internal);
+        }
+        return Some(StubOutcome::Return(object));
+    }
+    let internal = *g.pointer_handles.get(&object)?;
+    let FrameworkState {
+        objc,
+        arrays,
+        log,
+        pointer_arrays,
+        ..
+    } = g;
+    let mut host = GlueHost { objc, arrays, log };
+    match name {
+        "count" => Some(StubOutcome::Return(
+            pointer_arrays.count(internal).unwrap_or(0) as u64,
+        )),
+        "setCount:" => {
+            let _ = pointer_arrays.set_count(&mut host, internal, a.args[2] as usize);
+            Some(StubOutcome::Return(0))
+        }
+        "objectAtIndex:" | "pointerAtIndex:" => Some(StubOutcome::Return(
+            pointer_arrays
+                .pointer_at(internal, a.args[2] as usize)
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+        )),
+        "addPointer:" => {
+            let ptr = (a.args[2] != 0).then_some(a.args[2]);
+            let _ = pointer_arrays.add_pointer(&mut host, internal, ptr);
+            Some(StubOutcome::Return(0))
+        }
+        "insertPointer:atIndex:" => {
+            let ptr = (a.args[2] != 0).then_some(a.args[2]);
+            let _ = pointer_arrays.insert_pointer(&mut host, internal, ptr, a.args[3] as usize);
+            Some(StubOutcome::Return(0))
+        }
+        "removePointerAtIndex:" => {
+            let _ = pointer_arrays.remove_pointer_at(&mut host, internal, a.args[2] as usize);
+            Some(StubOutcome::Return(0))
+        }
+        "replacePointerAtIndex:withPointer:" => {
+            let ptr = (a.args[3] != 0).then_some(a.args[3]);
+            let _ = pointer_arrays.replace_pointer_at(&mut host, internal, a.args[2] as usize, ptr);
+            Some(StubOutcome::Return(0))
+        }
+        "compact" => {
+            let _ = pointer_arrays.compact(internal);
+            Some(StubOutcome::Return(0))
+        }
+        "allObjects" => Some(StubOutcome::Return(
+            pointer_arrays
+                .all_objects_array(&mut host, internal)
+                .unwrap_or(0),
+        )),
+        "pointerFunctions" => Some(StubOutcome::Return(
+            pointer_arrays.pointer_functions(&mut host, internal),
+        )),
+        "description" | "debugDescription" => Some(StubOutcome::Return(
+            pointer_arrays.description(&mut host, internal, name),
+        )),
+        _ => None,
+    }
+}

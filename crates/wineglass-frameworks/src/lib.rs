@@ -51,6 +51,7 @@ mod foundation_nsnull;
 mod foundation_nsoperationqueue;
 mod foundation_nsoutputstream;
 mod foundation_nspipe;
+mod foundation_nspointerarray;
 mod foundation_nsport;
 mod foundation_nspredicate;
 mod foundation_nspropertylistserialization;
@@ -375,6 +376,8 @@ pub struct FrameworkState {
     hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
     stream_pairs: foundation_nsstream_pair::Pairs,
     ordered_sets: foundation_nsmutableorderedset::OrderedSets,
+    pointer_arrays: foundation_nspointerarray::PointerArrays,
+    pointer_handles: HashMap<u64, u64>,
     block_operations: foundation_nsblockoperation::Registry,
     block_op_missing: foundation_nsblockoperation::MissingLog,
     timers: foundation_nstimer::Timers,
@@ -2128,6 +2131,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nspointerarray::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     if let Some(result) = foundation_nsstream_pair::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -2677,6 +2685,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return result;
                 }
                 if let Some(result) = foundation_nshashtable::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nspointerarray::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
