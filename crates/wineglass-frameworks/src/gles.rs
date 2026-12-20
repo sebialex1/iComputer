@@ -8,6 +8,9 @@ mod mesh_shader;
 mod offscreen;
 mod pipeline;
 mod present_log;
+mod texels;
+#[cfg(test)]
+mod texture_upload_tests;
 mod vertex_arrays;
 mod vertex_attributes;
 #[allow(dead_code)]
@@ -267,44 +270,24 @@ impl Context {
             self.fail(0x501);
             return None;
         }
-        if level != 0 || w == 0 || h == 0 || w > 4096 || h > 4096 || ty != 0x1401 {
+        if level != 0 || w == 0 || h == 0 || w > 4096 || h > 4096 {
             self.fail(0x501);
             return None;
         }
-        let n = match format {
-            0x1908 | 0x80e1 => 4,
-            0x1907 => 3,
-            0x1906 => 1,
-            _ => {
-                self.fail(0x500);
+        let encoding = match texels::Encoding::from_gl(format, ty) {
+            Ok(encoding) => encoding,
+            Err(error) => {
+                self.fail(error);
                 return None;
             }
         };
+        let n = encoding.bytes();
         let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
         let align = if self.unpack == 0 { 4 } else { self.unpack };
-        let stride = (w * n).div_ceil(align) * align;
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            let row = if ptr == 0 {
-                vec![0; (w * n) as usize]
-            } else {
-                let Ok(bytes) =
-                    mem.read_bytes(ptr.wrapping_add((stride * y) as u64), (w * n) as usize)
-                else {
-                    self.fail(0x502);
-                    return None;
-                };
-                bytes
-            };
-            for p in row.chunks_exact(n as usize) {
-                match format {
-                    0x1908 => rgba.extend_from_slice(p),
-                    0x80e1 => rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]),
-                    0x1907 => rgba.extend_from_slice(&[p[0], p[1], p[2], 255]),
-                    _ => rgba.extend_from_slice(&[255, 255, 255, p[0]]),
-                }
-            }
-        }
+        let Some(rgba) = encoding.read(w, h, align, ptr, |addr, len| mem.read_bytes(addr, len).ok()) else {
+            self.fail(0x502);
+            return None;
+        };
         let image = Arc::new(Texture {
             size: [w as usize, h as usize],
             rgba,
