@@ -313,3 +313,87 @@ mod tests {
         assert!(!control.is_hidden());
     }
 }
+
+// ---- crate-side dispatch (called from the lib.rs message chain) ----
+
+use super::*;
+use std::sync::{Mutex, OnceLock};
+
+/// The class this module answers. Subclasses are included, so a guest's own
+/// `UIPageControl` subclass reaches the same state.
+const DISPATCH_CLASS: &str = "UIPageControl";
+
+/// Selectors this module implements. Anything else falls through to the shared
+/// dispatch untouched, and no state is created for it.
+const SELECTORS: &[&str] = &[
+    "numberOfPages",
+    "setNumberOfPages:",
+    "currentPage",
+    "setCurrentPage:",
+    "hidesForSinglePage",
+    "setHidesForSinglePage:",
+    "defersCurrentPageDisplay",
+    "setDefersCurrentPageDisplay:",
+    "updateCurrentPageDisplay",
+];
+
+fn registry() -> &'static Mutex<std::collections::HashMap<u64, PageControl>> {
+    static STATE: OnceLock<Mutex<std::collections::HashMap<u64, PageControl>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drops every control, so a fresh guest run cannot read the previous run's
+/// page count.
+pub(super) fn reset() {
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    guard.clear();
+}
+
+/// Answers `UIPageControl` instance selectors and returns `None` for every other
+/// receiver or selector.
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+) -> Option<StubOutcome> {
+    if !g
+        .objc
+        .is_subclass_of(g.objc.object_class(receiver)?, DISPATCH_CLASS)
+    {
+        return None;
+    }
+    if !SELECTORS.contains(&sel) {
+        return None;
+    }
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let control = guard.entry(receiver).or_insert_with(PageControl::new);
+    Some(match sel {
+        "numberOfPages" => StubOutcome::Return(control.number_of_pages() as u64),
+        "setNumberOfPages:" => {
+            control.set_number_of_pages(a.args[2] as i64);
+            StubOutcome::Return(0)
+        }
+        "currentPage" => StubOutcome::Return(control.current_page() as u64),
+        "setCurrentPage:" => {
+            control.set_current_page(a.args[2] as i64);
+            StubOutcome::Return(0)
+        }
+        "hidesForSinglePage" => StubOutcome::Return(u64::from(control.hides_for_single_page())),
+        "setHidesForSinglePage:" => {
+            control.set_hides_for_single_page(a.args[2] != 0);
+            StubOutcome::Return(0)
+        }
+        "defersCurrentPageDisplay" => {
+            StubOutcome::Return(u64::from(control.defers_current_page_display()))
+        }
+        "setDefersCurrentPageDisplay:" => {
+            control.set_defers_current_page_display(a.args[2] != 0);
+            StubOutcome::Return(0)
+        }
+        "updateCurrentPageDisplay" => {
+            StubOutcome::Return(u64::from(control.update_current_page_display()))
+        }
+        _ => return None,
+    })
+}

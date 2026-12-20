@@ -474,7 +474,14 @@ impl NumberFormatter {
     }
 
     pub fn set_minimum_fraction_digits(&mut self, digits: i64) {
-        self.minimum_fraction_digits = digits.clamp(0, 20);
+        let digits = digits.clamp(0, 20);
+        self.minimum_fraction_digits = digits;
+        // ICU's digit-limit invariant, which `NSNumberFormatter` inherits:
+        // `minimumFractionDigits` must be <= `maximumFractionDigits`, so
+        // raising the minimum above the maximum raises the maximum too.
+        if self.maximum_fraction_digits < digits {
+            self.maximum_fraction_digits = digits;
+        }
     }
 
     pub fn maximum_fraction_digits(&self) -> i64 {
@@ -482,7 +489,13 @@ impl NumberFormatter {
     }
 
     pub fn set_maximum_fraction_digits(&mut self, digits: i64) {
-        self.maximum_fraction_digits = digits.clamp(0, 20);
+        let digits = digits.clamp(0, 20);
+        self.maximum_fraction_digits = digits;
+        // The other half of the same invariant: lowering the maximum below
+        // the minimum lowers the minimum to match.
+        if self.minimum_fraction_digits > digits {
+            self.minimum_fraction_digits = digits;
+        }
     }
 
     pub fn uses_grouping_separator(&self) -> bool {
@@ -1078,15 +1091,19 @@ mod tests {
 
     /// Currency style: symbol prefix, two fraction digits, negative values use
     /// the locale minus sign, and a custom negative prefix wins.
+    ///
+    /// `-12.345` is the tie case at two fraction digits: half-even (the
+    /// default rounding mode) keeps the even kept digit, so 12.34|5 -> 12.34,
+    /// not 12.35.
     #[test]
     fn currency_and_sign_affixes() {
         let formatter = styled(Style::Currency);
         assert_eq!(format(&formatter, Number::Float(1234.5)), "$1,234.50");
-        assert_eq!(format(&formatter, Number::Float(-12.345)), "-$12.35");
+        assert_eq!(format(&formatter, Number::Float(-12.345)), "-$12.34");
         let mut formatter = styled(Style::Currency);
         formatter.set_negative_prefix("(");
         formatter.set_negative_suffix(")");
-        assert_eq!(format(&formatter, Number::Float(-12.345)), "($12.35)");
+        assert_eq!(format(&formatter, Number::Float(-12.345)), "($12.34)");
         let mut locale = LocaleSymbols::default();
         locale.currency_symbol = "€".into();
         locale.decimal_separator = ",".into();

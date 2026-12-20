@@ -37,11 +37,20 @@
 //! callers that need them (drag handling, restoring a saved offset), and the
 //! decision to use them stays with the caller.
 //!
-//! This is the state and geometry model. It is not a wired `UIScrollView`: the
-//! runtime has no scroll-view object yet (no `UIScrollView` class is registered
-//! and no dispatch arm creates one), so there is nothing for a guest message to
-//! reach. The zoom surface (`uikit_uiscrollview_zoom`) states the same
-//! limitation and defers the offset to this module, so one authority owns it.
+//! This module also carries the `UIScrollView` runtime wiring for this state: a
+//! guest `alloc`/`init` becomes a real view state, `contentOffset`,
+//! `contentSize` and `contentInset` round-trip through [`ScrollOffset`], and an
+//! offset change delivers exactly one `scrollViewDidScroll:` to a delegate that
+//! implements it (delivery lives in the sibling
+//! `uikit_uiscrollview_delegate_callbacks` module, which owns what the delegate
+//! observes). The zoom surface (`uikit_uiscrollview_zoom`) owns `zoomScale` and
+//! records its own state the same way.
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use wineglass_objc::ObjcRuntime;
+use wineglass_runtime::stubs::StubArgs;
 
 /// A point in points.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -280,6 +289,208 @@ impl ScrollOffset {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime wiring
+// ---------------------------------------------------------------------------
+
+const CLASS: &str = "UIScrollView";
+
+/// The selectors this module answers for a `UIScrollView`.
+///
+/// Only the offset surface is listed here: `contentSize` and `contentInset` are
+/// the geometry the offset is expressed against, and `delegate` is how a guest
+/// attaches the object that receives `scrollViewDidScroll:`. Anything else a
+/// scroll view answers (`zoomScale`, `scrollRectToVisible:`, indicator styling,
+/// the paging flags) belongs to another module or is not covered yet, and falls
+/// through to the default answer rather than being swallowed here.
+const SELECTORS: &[&str] = &[
+    "init",
+    "initWithFrame:",
+    "setContentOffset:",
+    "setContentOffset:animated:",
+    "contentOffset",
+    "setContentSize:",
+    "contentSize",
+    "setContentInset:",
+    "contentInset",
+    "delegate",
+    "setDelegate:",
+];
+
+pub(crate) fn register_class(objc: &mut ObjcRuntime) {
+    // The zoom surface is answered by `uikit_uiscrollview_zoom` on the same
+    // class, so the declared method list carries both sets: a selector the
+    // runtime honours should also be one the class advertises.
+    let mut methods: Vec<String> = SELECTORS.iter().map(|name| (*name).to_owned()).collect();
+    methods.extend(
+        super::uikit_uiscrollview_zoom::SELECTORS
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    objc.register_class(CLASS, Some("UIView"), methods);
+}
+
+/// One live scroll view's runtime state: the geometry model plus the delegate
+/// object that owes a callback when the offset moves.
+#[derive(Debug, Clone, Copy, Default)]
+struct RuntimeScroll {
+    offset: ScrollOffset,
+    delegate: u64,
+}
+
+thread_local! {
+    /// Guest object address -> state. The interpreter runs guest code on one
+    /// thread, and a per-thread registry also keeps unit tests from observing
+    /// each other's scroll views.
+    static SCROLL_VIEWS: RefCell<HashMap<u64, RuntimeScroll>> =
+        RefCell::new(HashMap::new());
+}
+
+fn with_scroll<R>(receiver: u64, f: impl FnOnce(&mut RuntimeScroll) -> R) -> R {
+    SCROLL_VIEWS.with(|cells| {
+        let mut cells = cells.borrow_mut();
+        f(cells.entry(receiver).or_default())
+    })
+}
+
+/// Drop every scroll view's state. Called at session start so a recycled guest
+/// object address never inherits the previous session's offset.
+pub(crate) fn reset() {
+    SCROLL_VIEWS.with(|cells| cells.borrow_mut().clear());
+}
+
+/// The content size a scroll view reports, as a plain pair so the zoom surface
+/// can use it without sharing this module's `Size` type.
+pub(crate) fn content_size(receiver: u64) -> (f64, f64) {
+    with_scroll(receiver, |view| {
+        let size = view.offset.content_size();
+        (size.width, size.height)
+    })
+}
+
+/// The scroll view's laid-out size, so the model's bounds match what the guest
+/// actually laid out rather than a stale default.
+fn laid_out_bounds(g: &FrameworkState, receiver: u64) -> Option<Size> {
+    g.views
+        .get(&receiver)
+        .map(|state| Size::new(f64::from(state.frame.width), f64::from(state.frame.height)))
+}
+
+/// Mirror the laid-out bounds into the model, when the view has one.
+fn sync_bounds(view: &mut RuntimeScroll, bounds: Option<Size>) {
+    if let Some(bounds) = bounds {
+        view.offset.set_bounds_size(bounds);
+    }
+}
+
+pub(crate) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    selector: &str,
+    a: &StubArgs<'_>,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if !SELECTORS.contains(&selector) {
+        return None;
+    }
+    // A guest subclass of UIScrollView is still a scroll view; the class test
+    // uses the hierarchy rather than an exact name for that reason.
+    let class = g.objc.object_class(receiver)?.to_owned();
+    if !g.objc.is_subclass_of(&class, CLASS) {
+        return None;
+    }
+    match selector {
+        // `alloc` leaves a bare object; `init` is what makes it a view. Creating
+        // the view state here is what puts the scroll view on the render path.
+        "init" => {
+            let _ = g.ensure_view(receiver);
+            Some(StubOutcome::Return(receiver))
+        }
+        "initWithFrame:" => {
+            g.set_view_frame_from_fp(receiver, a.fp);
+            Some(StubOutcome::Return(receiver))
+        }
+        "setContentSize:" => {
+            let size = Size::new(f64::from_bits(a.fp[0]), f64::from_bits(a.fp[1]));
+            with_scroll(receiver, |view| view.offset.set_content_size(size));
+            Some(StubOutcome::Return(0))
+        }
+        "contentSize" => {
+            let size = with_scroll(receiver, |view| view.offset.content_size());
+            Some(StubOutcome::ReturnRect([
+                size.width.to_bits(),
+                size.height.to_bits(),
+                0,
+                0,
+            ]))
+        }
+        "setContentInset:" => {
+            let inset = EdgeInsets::new(
+                f64::from_bits(a.fp[0]),
+                f64::from_bits(a.fp[1]),
+                f64::from_bits(a.fp[2]),
+                f64::from_bits(a.fp[3]),
+            );
+            with_scroll(receiver, |view| view.offset.set_content_inset(inset));
+            Some(StubOutcome::Return(0))
+        }
+        "contentInset" => {
+            let inset = with_scroll(receiver, |view| view.offset.content_inset());
+            Some(StubOutcome::ReturnRect([
+                inset.top.to_bits(),
+                inset.left.to_bits(),
+                inset.bottom.to_bits(),
+                inset.right.to_bits(),
+            ]))
+        }
+        "delegate" => Some(StubOutcome::Return(with_scroll(receiver, |view| {
+            view.delegate
+        }))),
+        "setDelegate:" => {
+            let delegate = a.args[2];
+            with_scroll(receiver, |view| view.delegate = delegate);
+            Some(StubOutcome::Return(0))
+        }
+        // Both setters land on the same code path: the runtime has no animation
+        // clock, so an animated scroll reaches its endpoint immediately. A
+        // single direct change is one `scrollViewDidScroll:`, which is the
+        // documented callback for both forms; the animation's intermediate
+        // frames and its `scrollViewDidEndScrollingAnimation:` are owed only
+        // when an animation actually runs, and none does here.
+        "setContentOffset:" | "setContentOffset:animated:" => {
+            let target = Point::new(f64::from_bits(a.fp[0]), f64::from_bits(a.fp[1]));
+            let bounds = laid_out_bounds(g, receiver);
+            let (change, delegate) = with_scroll(receiver, |view| {
+                sync_bounds(view, bounds);
+                let change = view.offset.set_content_offset(target);
+                (change, view.delegate)
+            });
+            if change.changed {
+                if let Some(call) =
+                    super::uikit_uiscrollview_delegate_callbacks::did_scroll(g, receiver, delegate)
+                {
+                    return Some(call);
+                }
+            }
+            Some(StubOutcome::Return(0))
+        }
+        "contentOffset" => {
+            let bounds = laid_out_bounds(g, receiver);
+            let offset = with_scroll(receiver, |view| {
+                sync_bounds(view, bounds);
+                view.offset.content_offset()
+            });
+            Some(StubOutcome::ReturnRect([
+                offset.x.to_bits(),
+                offset.y.to_bits(),
+                0,
+                0,
+            ]))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +644,191 @@ mod tests {
         };
         assert_eq!(animation.axes(), Axes { horizontal: false, vertical: true });
         assert_eq!(animation.offset_at(0.15), Point::new(0.0, 150.0));
+    }
+
+    // -- runtime wiring ----------------------------------------------------
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use wineglass_runtime::stubs::StubArgs;
+
+    const DELEGATE_IMP: u64 = 0x6000;
+
+    /// `objc_msgSend` arguments for one message: the register arguments in
+    /// `regs` (x0 = receiver, x2.. = the scalar arguments) and the FP arguments a
+    /// `CGPoint` / `CGSize` / `CGFloat` arrives in.
+    fn message(regs: [u64; 8], fp: [u64; 8]) -> StubArgs<'static> {
+        StubArgs {
+            name: "objc_msgSend",
+            args: regs,
+            fp,
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: Arc::new(HashMap::new()),
+        }
+    }
+
+    /// A point/size argument pair, with `receiver` in x0.
+    fn pair(receiver: u64, x: f64, y: f64) -> StubArgs<'static> {
+        message(
+            [receiver, 0, 0, 0, 0, 0, 0, 0],
+            [x.to_bits(), y.to_bits(), 0, 0, 0, 0, 0, 0],
+        )
+    }
+
+    /// A live scroll view plus a guest delegate class whose
+    /// `scrollViewDidScroll:` is a real IMP.
+    fn fixture() -> (FrameworkState, u64, u64) {
+        let mut state = FrameworkState::new();
+        register_class(&mut state.objc);
+        let scroll = state.objc.alloc_object("UIScrollView");
+        let handle =
+            state
+                .objc
+                .register_class("FixtureScrollDelegate", Some("NSObject"), Vec::new());
+        let selector = state.objc.intern_selector("scrollViewDidScroll:");
+        assert!(state.objc.add_method(handle, selector, DELEGATE_IMP));
+        let delegate = state.objc.alloc_object("FixtureScrollDelegate");
+        (state, scroll, delegate)
+    }
+
+    fn send(
+        state: &mut FrameworkState,
+        receiver: u64,
+        selector: &str,
+        a: &StubArgs<'_>,
+    ) -> StubOutcome {
+        let mem = GuestMemory::new();
+        instance_message(state, receiver, selector, a, &mem)
+            .unwrap_or_else(|| panic!("{selector} was not answered for a UIScrollView"))
+    }
+
+    #[test]
+    fn init_creates_a_real_view_state_for_a_scroll_view() {
+        let (mut state, scroll, _) = fixture();
+        assert!(!state.views.contains_key(&scroll));
+        let a = pair(scroll, 0.0, 0.0);
+        assert_eq!(send(&mut state, scroll, "init", &a), StubOutcome::Return(scroll));
+        // The view is now on the render/layout path, not a bare object.
+        assert!(state.views.contains_key(&scroll));
+    }
+
+    #[test]
+    fn content_size_and_offset_round_trip_through_stored_state() {
+        let (mut state, scroll, _) = fixture();
+        let a = pair(scroll, 320.0, 2000.0);
+        assert_eq!(
+            send(&mut state, scroll, "setContentSize:", &a),
+            StubOutcome::Return(0)
+        );
+        let a = pair(scroll, 0.0, 480.0);
+        assert_eq!(
+            send(&mut state, scroll, "setContentOffset:", &a),
+            StubOutcome::Return(0)
+        );
+        // The getters answer the values the setters stored.
+        let a = pair(scroll, 0.0, 0.0);
+        let size = send(&mut state, scroll, "contentSize", &a);
+        let StubOutcome::ReturnRect([w, h, _, _]) = size else {
+            panic!("contentSize did not return a CGSize: {size:?}");
+        };
+        assert_eq!((f64::from_bits(w), f64::from_bits(h)), (320.0, 2000.0));
+        let offset = send(&mut state, scroll, "contentOffset", &a);
+        let StubOutcome::ReturnRect([x, y, _, _]) = offset else {
+            panic!("contentOffset did not return a CGPoint: {offset:?}");
+        };
+        assert_eq!((f64::from_bits(x), f64::from_bits(y)), (0.0, 480.0));
+    }
+
+    #[test]
+    fn an_offset_change_delivers_one_scroll_view_did_scroll_call() {
+        let (mut state, scroll, delegate) = fixture();
+        let selector = state.objc.intern_selector("scrollViewDidScroll:");
+        let a = message([scroll, 0, delegate, 0, 0, 0, 0, 0], [0u64; 8]);
+        assert_eq!(
+            send(&mut state, scroll, "setDelegate:", &a),
+            StubOutcome::Return(0)
+        );
+        let a = pair(scroll, 0.0, 240.0);
+        // One offset assignment is one delegate call, with the scroll view as
+        // the sender — this is the documented single `scrollViewDidScroll:`.
+        assert_eq!(
+            send(&mut state, scroll, "setContentOffset:", &a),
+            StubOutcome::CallGuestWithArgs(
+                DELEGATE_IMP,
+                [delegate, selector, scroll, 0, 0, 0, 0, 0]
+            )
+        );
+        // Assigning the same offset again moved nothing, so nothing is sent.
+        assert_eq!(
+            send(&mut state, scroll, "contentOffset", &a),
+            StubOutcome::ReturnRect([0.0_f64.to_bits(), 240.0_f64.to_bits(), 0, 0])
+        );
+        assert_eq!(
+            send(&mut state, scroll, "setContentOffset:", &a),
+            StubOutcome::Return(0)
+        );
+    }
+
+    #[test]
+    fn a_delegate_without_the_method_is_not_called() {
+        // A delegate that does not implement the optional method must not
+        // receive a call, which is what UIKit documents.
+        let (mut state, scroll, _) = fixture();
+        let handle =
+            state
+                .objc
+                .register_class("FixtureSilentDelegate", Some("NSObject"), Vec::new());
+        assert!(handle != 0);
+        let silent = state.objc.alloc_object("FixtureSilentDelegate");
+        let a = message([scroll, 0, silent, 0, 0, 0, 0, 0], [0u64; 8]);
+        assert_eq!(
+            send(&mut state, scroll, "setDelegate:", &a),
+            StubOutcome::Return(0)
+        );
+        let a = pair(scroll, 0.0, 90.0);
+        assert_eq!(
+            send(&mut state, scroll, "setContentOffset:", &a),
+            StubOutcome::Return(0)
+        );
+        // The offset still moved, even though nobody was told.
+        let stored = with_scroll(scroll, |view| view.offset.content_offset());
+        assert_eq!(stored, Point::new(0.0, 90.0));
+    }
+
+    #[test]
+    fn a_plain_view_is_not_intercepted() {
+        // The wiring is scoped to the scroll view hierarchy; a UIView message
+        // must keep falling through to the existing arms.
+        let (mut state, _, _) = fixture();
+        let view = state.objc.alloc_object("UIView");
+        let a = pair(view, 10.0, 10.0);
+        let mem = GuestMemory::new();
+        assert!(instance_message(&mut state, view, "setContentSize:", &a, &mem).is_none());
+        assert!(instance_message(&mut state, view, "setContentOffset:", &a, &mem).is_none());
+    }
+
+    #[test]
+    fn a_scroll_view_subclass_is_a_scroll_view() {
+        // Real apps subclass UIScrollView, so the wiring follows the hierarchy
+        // rather than matching the exact class name.
+        let (mut state, _, _) = fixture();
+        let handle = state.objc.register_class(
+            "FixtureSubclassedScrollView",
+            Some("UIScrollView"),
+            Vec::new(),
+        );
+        assert!(handle != 0);
+        let subclass = state.objc.alloc_object("FixtureSubclassedScrollView");
+        let a = pair(subclass, 0.0, 500.0);
+        assert_eq!(
+            send(&mut state, subclass, "setContentOffset:", &a),
+            StubOutcome::Return(0)
+        );
+        let stored = with_scroll(subclass, |view| view.offset.content_offset());
+        assert_eq!(stored, Point::new(0.0, 500.0));
     }
 }

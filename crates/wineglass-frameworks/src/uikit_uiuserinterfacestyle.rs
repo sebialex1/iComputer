@@ -130,7 +130,7 @@ pub(super) struct MissingNote {
 
 /// Per-session interface-style model. `Default` gives a light host appearance,
 /// which is what an unconfigured Android host presents.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Styles {
     /// Objects (views, view controllers, windows) with a non-zero override.
     overrides: HashMap<u64, i64>,

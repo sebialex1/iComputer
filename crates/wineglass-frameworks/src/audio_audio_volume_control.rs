@@ -24,6 +24,7 @@
 //! by itself prove the Android AAudio sink is wired to it; that is the host
 //! integration described in the task log.
 
+#![allow(unexpected_cfgs)] // `wg_standalone_core` is a rustc --cfg, not a Cargo feature
 pub const MIN_VOLUME: f32 = 0.0;
 pub const MAX_VOLUME: f32 = 1.0;
 
@@ -456,4 +457,78 @@ mod tests {
         assert!(!control.is_fading());
         assert_eq!(control.gain(), 0.75);
     }
+}
+
+// ---- Bridge-facing integration -------------------------------------------
+//
+// Compiled only inside the crate; a standalone `rustc --test` build with
+// `--cfg wg_standalone_core` sees just the core above. The output stage is the
+// state the PCM sink owns, so the render path and the session property path
+// read one copy: the per-player gain the sink multiplies into every frame, the
+// read-only system volume `outputVolume` reports, and the ranked log for a
+// guest write to that read-only property.
+
+#[cfg(not(wg_standalone_core))]
+use crate::FrameworkState;
+#[cfg(not(wg_standalone_core))]
+use wineglass_runtime::stubs::StubOutcome;
+
+/// Output-stage state shared by the sink callback and the session query.
+#[cfg(not(wg_standalone_core))]
+#[derive(Debug, Default)]
+pub(crate) struct OutputStage {
+    gain: VolumeControl,
+    system: SystemVolume,
+    missing: MissingLog,
+}
+
+#[cfg(not(wg_standalone_core))]
+impl OutputStage {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Apply the current gain in place to one callback's interleaved PCM. The
+    /// output path calls this for every buffer it hands the sink.
+    pub(crate) fn apply(&mut self, samples: &mut [f32], channels: u16) -> f32 {
+        self.gain.apply(samples, channels)
+    }
+
+    /// `-[AVAudioSession outputVolume]`: what the user set on the device, never
+    /// a value guest code wrote.
+    pub(crate) fn output_volume(&self) -> f32 {
+        self.system.output_volume()
+    }
+
+    /// A guest write to the read-only system volume. Always refused, counted in
+    /// the ranked log, and the refusal reason is what is reported back.
+    pub(crate) fn refuse_guest_volume(&mut self) -> Result<(), VolumeFailure> {
+        let refused = self.system.guest_set_volume();
+        if refused.is_err() {
+            if let Some(line) = self.missing.note("AVAudioSession outputVolume") {
+                eprintln!("{line}");
+            }
+        }
+        refused
+    }
+}
+
+/// `-[AVAudioSession outputVolume]`, answered from the live output stage.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_output_volume(g: &mut FrameworkState) -> StubOutcome {
+    let volume = g
+        .audio_bridge
+        .as_ref()
+        .map_or(MAX_VOLUME, |bridge| bridge.output_volume());
+    StubOutcome::ReturnFloat(f64::from(volume).to_bits())
+}
+
+/// A guest writing the documented read-only system volume: refused and logged,
+/// reported as a plain no-op so a fire-and-forget setter does not trap.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_set_output_volume(g: &mut FrameworkState) -> StubOutcome {
+    if let Some(bridge) = &g.audio_bridge {
+        let _ = bridge.refuse_guest_volume();
+    }
+    StubOutcome::Return(0)
 }

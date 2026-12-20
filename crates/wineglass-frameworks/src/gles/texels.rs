@@ -1,4 +1,7 @@
 //! Level-zero GLES 2 pixel unpacking. Input words follow the little-endian guest ABI.
+#[path = "texture_upload_rgb565.rs"]
+mod texture_upload_rgb565;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
     Rgba8,
@@ -98,12 +101,7 @@ impl Encoding {
                     let v = u16::from_le_bytes([p[0], p[1]]);
                     let unorm = |n: u16, max: u16| ((n * 255 + max / 2) / max) as u8;
                     match self {
-                        Rgb565 => [
-                            unorm(v >> 11, 31),
-                            unorm(v >> 5 & 63, 63),
-                            unorm(v & 31, 31),
-                            255,
-                        ],
+                        Rgb565 => texture_upload_rgb565::decode_word(v),
                         Rgba4444 => {
                             [v >> 12, v >> 8 & 15, v >> 4 & 15, v & 15].map(|x| (x * 17) as u8)
                         }

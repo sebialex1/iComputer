@@ -526,3 +526,145 @@ mod tests {
         assert_eq!(State::Failed.raw(), 5);
     }
 }
+
+// ---- crate-side dispatch (called from the lib.rs message chain) ----
+
+use super::*;
+use std::sync::{Mutex, OnceLock};
+
+/// The class this module answers, subclasses included.
+const DISPATCH_CLASS: &str = "UILongPressGestureRecognizer";
+
+const SELECTORS: &[&str] = &[
+    "minimumPressDuration",
+    "setMinimumPressDuration:",
+    "allowableMovement",
+    "setAllowableMovement:",
+    "numberOfTouchesRequired",
+    "setNumberOfTouchesRequired:",
+    "numberOfTapsRequired",
+    "setNumberOfTapsRequired:",
+    "state",
+    "numberOfTouches",
+    "reset",
+    "addTarget:action:",
+    "removeTarget:action:",
+];
+
+/// One recogniser as the runtime knows it: its gesture model plus the
+/// target/action pair a recognition event would be delivered to.
+#[derive(Clone, Debug)]
+struct Recognizer {
+    press: LongPress,
+    target: u64,
+    action: u64,
+}
+
+impl Recognizer {
+    fn new() -> Self {
+        Self {
+            press: LongPress::new(Config::default()),
+            target: 0,
+            action: 0,
+        }
+    }
+
+    fn reconfigure(&mut self, edit: impl FnOnce(&mut Config)) {
+        let mut config = self.press.config();
+        edit(&mut config);
+        // UIKit resets a recogniser when its configuration changes.
+        self.press.set_config(config);
+    }
+}
+
+fn registry() -> &'static Mutex<std::collections::HashMap<u64, Recognizer>> {
+    static STATE: OnceLock<Mutex<std::collections::HashMap<u64, Recognizer>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drops every recogniser, so a fresh guest run cannot inherit a press state.
+pub(super) fn reset() {
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    guard.clear();
+}
+
+/// The target/action a recogniser would deliver to, for an input path that can
+/// synthesise presses. `None` when this object is not a registered recogniser.
+pub(super) fn target_action(receiver: u64) -> Option<(u64, u64)> {
+    let guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let recognizer = guard.get(&receiver)?;
+    (recognizer.target != 0 && recognizer.action != 0)
+        .then_some((recognizer.target, recognizer.action))
+}
+
+/// Answers `UILongPressGestureRecognizer` instance selectors and returns `None`
+/// for every other receiver or selector.
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+) -> Option<StubOutcome> {
+    if !g
+        .objc
+        .is_subclass_of(g.objc.object_class(receiver)?, DISPATCH_CLASS)
+    {
+        return None;
+    }
+    if !SELECTORS.contains(&sel) {
+        return None;
+    }
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let recognizer = guard.entry(receiver).or_insert_with(Recognizer::new);
+    Some(match sel {
+        "minimumPressDuration" => {
+            StubOutcome::ReturnFloat(recognizer.press.config().minimum_press_duration.to_bits())
+        }
+        "setMinimumPressDuration:" => {
+            let seconds = f64::from_bits(a.fp[0]);
+            recognizer.reconfigure(|config| config.minimum_press_duration = seconds);
+            StubOutcome::Return(0)
+        }
+        "allowableMovement" => {
+            StubOutcome::ReturnFloat(recognizer.press.config().allowable_movement.to_bits())
+        }
+        "setAllowableMovement:" => {
+            let points = f64::from_bits(a.fp[0]);
+            recognizer.reconfigure(|config| config.allowable_movement = points);
+            StubOutcome::Return(0)
+        }
+        "numberOfTouchesRequired" => {
+            StubOutcome::Return(recognizer.press.config().number_of_touches_required as u64)
+        }
+        "setNumberOfTouchesRequired:" => {
+            let touches = a.args[2] as usize;
+            recognizer.reconfigure(|config| config.number_of_touches_required = touches);
+            StubOutcome::Return(0)
+        }
+        "numberOfTapsRequired" => {
+            StubOutcome::Return(recognizer.press.config().number_of_taps_required as u64)
+        }
+        "setNumberOfTapsRequired:" => {
+            let taps = a.args[2] as usize;
+            recognizer.reconfigure(|config| config.number_of_taps_required = taps);
+            StubOutcome::Return(0)
+        }
+        "state" => StubOutcome::Return(recognizer.press.state().raw()),
+        "numberOfTouches" => StubOutcome::Return(recognizer.press.number_of_touches() as u64),
+        "reset" => {
+            recognizer.press.reset();
+            StubOutcome::Return(0)
+        }
+        "addTarget:action:" => {
+            recognizer.target = a.args[2];
+            recognizer.action = a.args[3];
+            StubOutcome::Return(0)
+        }
+        "removeTarget:action:" => {
+            recognizer.target = 0;
+            recognizer.action = 0;
+            StubOutcome::Return(0)
+        }
+        _ => return None,
+    })
+}

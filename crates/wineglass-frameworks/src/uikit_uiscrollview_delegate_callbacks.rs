@@ -60,11 +60,15 @@
 //! the content is already shown"; the explicit "nothing happens" rule is
 //! implemented and the ambiguity is recorded here rather than guessed away.
 //!
-//! This is the callback model, not a wired `UIScrollView`: no `UIScrollView`
-//! class is registered in the runtime and no dispatch arm creates one, so there
-//! is nothing for a guest message to reach yet. The sibling scroll modules
-//! (`uikit_uiscrollview_contentoffset`, `uikit_uiscrollview_zoom`) own the
-//! geometry; this one owns only what the delegate observes.
+//! This module also carries the delivery of `scrollViewDidScroll:` to a real
+//! guest delegate: the scroll-view offset surface
+//! (`uikit_uiscrollview_contentoffset`) calls [`did_scroll`] when the offset it
+//! stores actually moved, and this module resolves the delegate's guest IMP and
+//! builds the synchronous call. The ordering model above stays the description of
+//! what the delegate observes; delivery is the one method the runtime can run
+//! today, because it needs no animation clock or gesture recogniser.
+
+use super::{FrameworkState, StubOutcome};
 
 /// A point in points.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -582,6 +586,35 @@ impl ScrollView {
     }
 }
 
+/// The selector UIKit sends when the content offset changes.
+const DID_SCROLL: &str = "scrollViewDidScroll:";
+
+/// The synchronous `scrollViewDidScroll:` call owed to `delegate` after a scroll
+/// view's offset moved.
+///
+/// `None` means there is nothing to call: there is no delegate, or the delegate
+/// does not implement the optional method, which UIKit never sends. A `Some`
+/// result is the guest call itself with UIKit's arguments — the delegate as the
+/// receiver, the selector, and the scroll view as the sender — ready to be
+/// returned from the dispatch arm that changed the offset, so the guest delegate
+/// runs before that `setContentOffset:` returns.
+pub(crate) fn did_scroll(
+    g: &mut FrameworkState,
+    scroll_view: u64,
+    delegate: u64,
+) -> Option<StubOutcome> {
+    if delegate == 0 {
+        return None;
+    }
+    let class = g.objc.object_class(delegate)?.to_owned();
+    let imp = g.objc.lookup_guest_imp(&class, DID_SCROLL)?;
+    let selector = g.objc.intern_selector(DID_SCROLL);
+    Some(StubOutcome::CallGuestWithArgs(
+        imp,
+        [delegate, selector, scroll_view, 0, 0, 0, 0, 0],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,12 +787,19 @@ mod tests {
         view.set_delegate(delegate);
         assert!(view.status_bar_tapped().is_empty());
 
-        // An unimplemented scrollViewShouldScrollToTop: defaults to true.
+        // An unimplemented scrollViewShouldScrollToTop: defaults to true, so the
+        // scroll to the top still happens; a delegate that implements nothing
+        // observes nothing, because optional methods are only sent to a
+        // delegate that responds to them.
         view.set_delegate(Delegate::new(Responds::none()));
+        assert!(
+            view.status_bar_tapped().is_empty(),
+            "a delegate implementing no optional method is owed no callback"
+        );
         assert_eq!(
-            trace(&view.status_bar_tapped()),
-            ["DidScroll", "DidScrollToTop"],
-            "with no delegate methods implemented, only the defaults apply"
+            view.content_offset(),
+            view.top_offset(),
+            "the unimplemented shouldScrollToTop: default still scrolls to the top"
         );
     }
 
@@ -813,7 +853,10 @@ mod tests {
         assert_eq!(view.zoom_scale(), 3.0, "above maximumZoomScale");
         assert_eq!(trace(&view.zoom_to(0.1)), ["DidZoom"]);
         assert_eq!(view.zoom_scale(), 1.0, "below minimumZoomScale");
-        assert!(view.zoom_to(5.0).is_empty(), "clamped to the current 3.0? no: 5 clamps to 3.0");
+        // 5 clamps to the maximum, 3, which is a change from the current 1.0 and
+        // therefore a `scrollViewDidZoom:` worth of movement.
+        assert_eq!(trace(&view.zoom_to(5.0)), ["DidZoom"]);
+        assert_eq!(view.zoom_scale(), 3.0, "clamped to maximumZoomScale");
     }
 
     #[test]
@@ -907,7 +950,10 @@ mod tests {
                 "DidEndZooming",
             ]
         );
-        assert_eq!(view.content_offset(), Point::new(0.0, 0.0));
+        // Scroll-to-top lands on the top of the content, which keeps the
+        // horizontal offset the pan left behind.
+        assert_eq!(view.content_offset(), view.top_offset());
+        assert_eq!(view.content_offset(), Point::new(-260.0, 0.0));
         assert_eq!(view.zoom_scale(), 2.5);
     }
 
@@ -939,5 +985,31 @@ mod tests {
         ] {
             assert!(all.responds(method), "missing {method:?} in Responds::all");
         }
+    }
+
+    #[test]
+    fn did_scroll_calls_the_delegates_real_imp_with_the_scroll_view_as_sender() {
+        // The wired path: a delegate class that implements the optional method
+        // resolves to a guest IMP, so the delivery is a real guest call.
+        const IMP: u64 = 0x7000;
+        let mut g = FrameworkState::new();
+        let handle = g
+            .objc
+            .register_class("FixtureScrollDelegate", Some("NSObject"), Vec::new());
+        let selector = g.objc.intern_selector("scrollViewDidScroll:");
+        assert!(g.objc.add_method(handle, selector, IMP));
+        let delegate = g.objc.alloc_object("FixtureScrollDelegate");
+        assert_eq!(
+            did_scroll(&mut g, 0x2000, delegate),
+            Some(StubOutcome::CallGuestWithArgs(
+                IMP,
+                [delegate, selector, 0x2000, 0, 0, 0, 0, 0]
+            ))
+        );
+        // A nil delegate, and a delegate that does not implement the optional
+        // method, are both owed nothing — UIKit never sends it to them.
+        assert!(did_scroll(&mut g, 0x2000, 0).is_none());
+        let plain = g.objc.alloc_object("NSString");
+        assert!(did_scroll(&mut g, 0x2000, plain).is_none());
     }
 }

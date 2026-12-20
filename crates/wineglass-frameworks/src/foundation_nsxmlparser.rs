@@ -1050,10 +1050,138 @@ mod tests {
         assert!(line.contains("tagNameMismatchError"));
         assert!(line.contains("line=1"));
     }
+
+    // --- dispatch glue: the delegate receives real callbacks ---
+
+    fn args(a: [u64; 8]) -> StubArgs<'static> {
+        StubArgs {
+            name: "objc_msgSend",
+            args: a,
+            fp: [0; 8],
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: std::sync::Arc::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn setup() -> (FrameworkState, GuestMemory) {
+        (FrameworkState::new(), GuestMemory::new())
+    }
+
+    fn parser(g: &mut FrameworkState, document: &str, mem: &GuestMemory) -> u64 {
+        let data = g.objc.alloc_object("NSData");
+        g.data_blobs
+            .insert(data, document.as_bytes().to_vec());
+        let parser = g.objc.alloc_object("NSXMLParser");
+        let out = instance_message(g, parser, "initWithData:", &args([parser, 0, data, 0, 0, 0, 0, 0]), mem);
+        assert!(matches!(out, Some(StubOutcome::Return(_))), "{out:?}");
+        parser
+    }
+
+    fn delegate(g: &mut FrameworkState, methods: &[(&str, u64)]) -> u64 {
+        let class = g.objc.register_class("ParserDelegate", Some("NSObject"), vec![]);
+        for (selector, imp) in methods {
+            let selector = g.objc.intern_selector(selector);
+            g.objc.add_method(class, selector, *imp);
+        }
+        g.objc.alloc_object("ParserDelegate")
+    }
+
+    #[test]
+    fn delegate_calls_follow_document_order_with_real_argument_objects() {
+        let (mut g, mem) = setup();
+        let p = parser(&mut g, r#"<a x="1">t</a>"#, &mem);
+        let d = delegate(
+            &mut g,
+            &[
+                ("parserDidStartDocument:", 0x1000),
+                (
+                    "parser:didStartElement:namespaceURI:qualifiedName:attributes:",
+                    0x1001,
+                ),
+                ("parser:foundCharacters:", 0x1002),
+                ("parser:didEndElement:namespaceURI:qualifiedName:", 0x1003),
+                ("parserDidEndDocument:", 0x1004),
+            ],
+        );
+        let outcome = parse(br#"<a x="1">t</a>"#, Options::default());
+        let calls = plan_calls(&mut g, d, p, &outcome.events);
+        assert_eq!(
+            calls.iter().map(|c| c.imp).collect::<Vec<_>>(),
+            vec![0x1000, 0x1001, 0x1002, 0x1003, 0x1004],
+            "callbacks must arrive in document order"
+        );
+        let start = &calls[1];
+        assert_eq!(start.args[0], d, "x0 is the delegate");
+        assert_eq!(start.args[2], p, "the parser is the first argument");
+        assert_eq!(g.get_string(start.args[3]), Some("a"));
+        assert_eq!(start.args[4], 0, "namespaceURI is nil without namespaces");
+        assert_eq!(start.args[5], 0, "qualifiedName is nil without namespaces");
+        let attributes = g.dictionaries.get(&start.args[6]).cloned().expect("attributes dictionary");
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(g.get_string(attributes[0].0), Some("x"));
+        assert_eq!(g.get_string(attributes[0].1), Some("1"));
+        let characters = &calls[2];
+        assert_eq!(g.get_string(characters.args[3]), Some("t"));
+        let end = &calls[3];
+        assert_eq!(g.get_string(end.args[3]), Some("a"));
+    }
+
+    #[test]
+    fn parse_drives_the_guest_delegate_instead_of_deferring_it() {
+        let (mut g, mem) = setup();
+        let p = parser(&mut g, "<a/>", &mem);
+        let d = delegate(
+            &mut g,
+            &[(
+                "parser:didStartElement:namespaceURI:qualifiedName:attributes:",
+                0x2000,
+            )],
+        );
+        let _ = instance_message(&mut g, p, "setDelegate:", &args([p, 0, d, 0, 0, 0, 0, 0]), &mem);
+        let out = instance_message(&mut g, p, "parse", &args([p, 0, 0, 0, 0, 0, 0, 0]), &mem);
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "parse must start a real guest callback, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_delegate_without_parser_methods_leaves_parse_as_a_plain_result() {
+        let (mut g, mem) = setup();
+        let p = parser(&mut g, "<a/>", &mem);
+        let d = delegate(&mut g, &[]);
+        let _ = instance_message(&mut g, p, "setDelegate:", &args([p, 0, d, 0, 0, 0, 0, 0]), &mem);
+        assert_eq!(
+            instance_message(&mut g, p, "parse", &args([p, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            Some(StubOutcome::Return(1))
+        );
+    }
+
+    #[test]
+    fn parse_error_reaches_the_delegate_with_the_domain_code() {
+        let (mut g, mem) = setup();
+        let p = parser(&mut g, "<a></b>", &mem);
+        let d = delegate(&mut g, &[("parser:parseErrorOccurred:", 0x3000)]);
+        let outcome = parse(b"<a></b>", Options::default());
+        let calls = plan_calls(&mut g, d, p, &outcome.events);
+        assert_eq!(calls.len(), 1, "only the error callback is implemented");
+        assert_eq!(calls[0].imp, 0x3000);
+        let error = calls[0].args[3];
+        assert_eq!(g.objc.object_class(error), Some("NSError"));
+        let (code, kind) = g.errors.get(&error).cloned().expect("error object state");
+        assert_eq!(code, ErrorKind::MismatchedTag.code() as i64);
+        assert_eq!(kind, "tagNameMismatchError");
+    }
 }
 
 use super::{FrameworkState, GuestMemory, StubOutcome};
-use wineglass_runtime::stubs::StubArgs;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult, StubArgs};
 
 /// Per-parser guest state kept by the glue below.
 #[derive(Clone, Debug, Default)]
@@ -1063,6 +1191,189 @@ pub struct ParserState {
     pub process_namespaces: bool,
     pub report_prefixes: bool,
     pub last_error: Option<ParseError>,
+}
+
+/// One planned delegate message: the guest IMP to call and its `x0..x7`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateCall {
+    pub imp: u64,
+    pub args: [u64; 8],
+}
+
+fn nsstring(g: &mut FrameworkState, text: &str) -> u64 {
+    g.ns_string(text.to_string())
+}
+
+fn optional_nsstring(g: &mut FrameworkState, text: &Option<String>) -> u64 {
+    match text {
+        Some(text) => nsstring(g, text),
+        None => 0,
+    }
+}
+
+fn nsdata(g: &mut FrameworkState, bytes: Vec<u8>) -> u64 {
+    let id = g.objc.alloc_object("NSData");
+    g.data_blobs.insert(id, bytes);
+    id
+}
+
+/// The `attributes` argument: an `NSDictionary` of `NSString` name/value
+/// pairs in document order, as the parser delivers them.
+fn nsdictionary(g: &mut FrameworkState, attributes: &[(String, String)]) -> u64 {
+    let id = g.objc.alloc_object("NSDictionary");
+    let mut pairs = Vec::with_capacity(attributes.len());
+    for (name, value) in attributes {
+        let name = nsstring(g, name);
+        let value = nsstring(g, value);
+        pairs.push((name, value));
+    }
+    g.dictionaries.insert(id, pairs);
+    id
+}
+
+fn nserror(g: &mut FrameworkState, error: &ParseError) -> u64 {
+    let id = g.objc.alloc_object("NSError");
+    g.errors
+        .insert(id, (error.code as i64, error.kind.name().to_string()));
+    id
+}
+
+/// The delegate call one parsed event delivers, or `None` when the delegate
+/// does not implement that optional method (UIKit only sends a callback a
+/// delegate responds to). Argument objects are allocated here because they
+/// are `NSString`/`NSData`/`NSDictionary`/`NSError` values whose lifetime is
+/// the callback.
+fn call_for(
+    g: &mut FrameworkState,
+    delegate: u64,
+    parser: u64,
+    event: &Event,
+) -> Option<DelegateCall> {
+    let (selector, objects): (&'static str, Vec<u64>) = match event {
+        Event::DidStartDocument => ("parserDidStartDocument:", Vec::new()),
+        Event::DidEndDocument => ("parserDidEndDocument:", Vec::new()),
+        Event::StartElement {
+            name,
+            namespace_uri,
+            qualified_name,
+            attributes,
+        } => {
+            let name = nsstring(g, name);
+            let uri = optional_nsstring(g, namespace_uri);
+            let qualified = optional_nsstring(g, qualified_name);
+            let attributes = nsdictionary(g, attributes);
+            (
+                "parser:didStartElement:namespaceURI:qualifiedName:attributes:",
+                vec![name, uri, qualified, attributes],
+            )
+        }
+        Event::EndElement {
+            name,
+            namespace_uri,
+            qualified_name,
+        } => {
+            let name = nsstring(g, name);
+            let uri = optional_nsstring(g, namespace_uri);
+            let qualified = optional_nsstring(g, qualified_name);
+            (
+                "parser:didEndElement:namespaceURI:qualifiedName:",
+                vec![name, uri, qualified],
+            )
+        }
+        Event::Characters(text) => {
+            let text = nsstring(g, text);
+            ("parser:foundCharacters:", vec![text])
+        }
+        Event::IgnorableWhitespace(text) => {
+            let text = nsstring(g, text);
+            ("parser:foundIgnorableWhitespace:", vec![text])
+        }
+        Event::Cdata(bytes) => {
+            let data = nsdata(g, bytes.clone());
+            ("parser:foundCDATA:", vec![data])
+        }
+        Event::Comment(text) => {
+            let text = nsstring(g, text);
+            ("parser:foundComment:", vec![text])
+        }
+        Event::ProcessingInstruction { target, data } => {
+            let target = nsstring(g, target);
+            let data = nsstring(g, data);
+            (
+                "parser:foundProcessingInstructionWithTarget:data:",
+                vec![target, data],
+            )
+        }
+        Event::StartMappingPrefix { prefix, uri } => {
+            let prefix = nsstring(g, prefix);
+            let uri = nsstring(g, uri);
+            ("parser:didStartMappingPrefix:toURI:", vec![prefix, uri])
+        }
+        Event::EndMappingPrefix(prefix) => {
+            let prefix = nsstring(g, prefix);
+            ("parser:didEndMappingPrefix:", vec![prefix])
+        }
+        Event::ParseError(error) => {
+            let error = nserror(g, error);
+            ("parser:parseErrorOccurred:", vec![error])
+        }
+    };
+    let class = g.objc.object_class(delegate).map(str::to_owned)?;
+    let imp = g.objc.lookup_guest_imp(&class, selector)?;
+    let selector_id = g.objc.intern_selector(selector);
+    let mut args = [0u64; 8];
+    args[0] = delegate;
+    args[1] = selector_id;
+    args[2] = parser;
+    let slots = 5.min(objects.len());
+    args[3..3 + slots].copy_from_slice(&objects[..slots]);
+    Some(DelegateCall { imp, args })
+}
+
+/// Plan every delegate message for one parse, in document order. A delegate
+/// that implements none of the events' optional methods yields no calls,
+/// which is a normal outcome, not an error.
+fn plan_calls(
+    g: &mut FrameworkState,
+    delegate: u64,
+    parser: u64,
+    events: &[Event],
+) -> Vec<DelegateCall> {
+    let mut calls = Vec::with_capacity(events.len());
+    for event in events {
+        if let Some(call) = call_for(g, delegate, parser, event) {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+/// Drives one delegate message after another, one guest call at a time, so a
+/// guest sees exactly the documented callback order without the host needing
+/// a re-entrant interpreter. All argument objects are built up front, so the
+/// resume closures need no framework state.
+struct Deliver {
+    calls: Mutex<VecDeque<DelegateCall>>,
+    /// `-[NSXMLParser parse]` result, returned once every callback is done.
+    result: u64,
+}
+
+impl Deliver {
+    fn drive(self: &Arc<Self>) -> GuestCallbackResult {
+        let next = {
+            let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            calls.pop_front()
+        };
+        match next {
+            None => GuestCallbackResult::Return(self.result),
+            Some(call) => {
+                let me = Arc::clone(self);
+                GuestCallbackResult::Call(GuestCallback::new(call.imp, call.args, move |_ret, _mem| {
+                    me.drive()
+                }))
+            }
+        }
+    }
 }
 
 pub(super) fn instance_message(
@@ -1099,23 +1410,40 @@ pub(super) fn instance_message(
             Some(StubOutcome::Return(u64::from(state.report_prefixes)))
         }
         "parse" => {
-            let outcome = parse(
-                &state.data.clone(),
-                Options {
-                    process_namespaces: state.process_namespaces,
-                    report_prefixes: state.report_prefixes,
-                },
-            );
-            let succeeded = outcome.succeeded();
+            let data = state.data.clone();
+            let options = Options {
+                process_namespaces: state.process_namespaces,
+                report_prefixes: state.report_prefixes,
+            };
             let delegate = state.delegate;
-            let events = outcome.events.len();
-            state.last_error = outcome.error;
-            if delegate != 0 && events > 0 {
-                eprintln!(
-                    "[wineglass:nsxmlparser] delegate delivery deferred: {events} events for parser {receiver:#x}"
-                );
+            let outcome = parse(&data, options);
+            let succeeded = outcome.succeeded();
+            let error = outcome.error.clone();
+            // The table borrow ends with the uses above; delivering callbacks
+            // needs the whole framework state (string/data/dictionary objects,
+            // the Objective-C registry).
+            if let Some(entry) = g.xml_parsers.get_mut(&receiver) {
+                entry.last_error = error;
             }
-            Some(StubOutcome::Return(u64::from(succeeded)))
+            let result = u64::from(succeeded);
+            if delegate == 0 {
+                return Some(StubOutcome::Return(result));
+            }
+            let calls = plan_calls(g, delegate, receiver, &outcome.events);
+            if calls.is_empty() {
+                // The delegate implements none of the events' optional
+                // methods, so `parse` simply reports its result.
+                return Some(StubOutcome::Return(result));
+            }
+            let deliver = Arc::new(Deliver {
+                calls: Mutex::new(calls.into()),
+                result,
+            });
+            match deliver.drive() {
+                GuestCallbackResult::Call(callback) => Some(StubOutcome::GuestCallback(callback)),
+                GuestCallbackResult::Return(value) => Some(StubOutcome::Return(value)),
+                GuestCallbackResult::Fail(_) => Some(StubOutcome::Return(result)),
+            }
         }
         "parserError" => match &state.last_error {
             Some(error) => {

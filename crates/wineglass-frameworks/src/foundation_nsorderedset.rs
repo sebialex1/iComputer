@@ -71,6 +71,20 @@
 //! `addObject:` and `containsObject:` O(n). Construction from an array is
 //! O(n²) in the same way. Positional access and replacement are O(1) and
 //! O(n) respectively, bounded by [`MAX_ENTRIES`].
+//!
+//! Integration status (2026-12-21): NOT wired, and not intended to be. This
+//! module has no guest entry point (`class_message`/`instance_message` and a
+//! host trait) and no tests, and its selector set duplicates the already wired
+//! `foundation_nsmutableorderedset.rs` (`insertObject:atIndex:`,
+//! `setObject:atIndexedSubscript:`, `setObject:atIndex:`,
+//! `replaceObjectAtIndex:withObject:`, `addObjectsFromArray:`,
+//! `removeObjectsInArray:`, `objectAtIndex:`, `containsObject:`,
+//! `indexOfObject:`, `count`, `firstObject`, `lastObject`) for the same two
+//! classes. Wiring it would give one guest class two storages. The few
+//! selectors it documents that the wired module does not answer
+//! (`orderedSetWithObject:`, `initWithObject:`, `indexOfObjectIdenticalTo:`,
+//! `isEqualToOrderedSet:`, `hash`, `isEmpty`) belong in that module, not in a
+//! second registry. Kept as documentation of the semantics only.
 
 use std::fmt;
 

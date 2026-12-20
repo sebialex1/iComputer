@@ -145,7 +145,12 @@ const UNITS: &[UnitDef] = &[
     // NSUnitTemperature, base unit kelvin.
     unit("NSUnitTemperature", "kelvin", 1.0, 0.0),
     unit("NSUnitTemperature", "celsius", 1.0, 273.15),
-    unit("NSUnitTemperature", "fahrenheit", 0.55555555555556, 255.37222222222427),
+    unit(
+        "NSUnitTemperature",
+        "fahrenheit",
+        0.55555555555556,
+        255.37222222222427,
+    ),
     // NSUnitAngle, base unit degrees.
     unit("NSUnitAngle", "degrees", 1.0, 0.0),
     unit("NSUnitAngle", "arcMinutes", 0.016667, 0.0),
@@ -614,12 +619,15 @@ fn converter_message(
             store_converter(receiver, value, value2);
             Some(Reply::Object(receiver))
         }
-        "coefficient" => Some(Reply::Double(
-            with_state(|state| state.converters.get(&receiver).map_or(1.0, |c| c.coefficient)),
-        )),
-        "constant" => Some(Reply::Double(
-            with_state(|state| state.converters.get(&receiver).map_or(0.0, |c| c.constant)),
-        )),
+        "coefficient" => Some(Reply::Double(with_state(|state| {
+            state
+                .converters
+                .get(&receiver)
+                .map_or(1.0, |c| c.coefficient)
+        }))),
+        "constant" => Some(Reply::Double(with_state(|state| {
+            state.converters.get(&receiver).map_or(0.0, |c| c.constant)
+        }))),
         // y = m·x + b
         "baseUnitValueFromValue:" => {
             let converter = with_state(|state| state.converters.get(&receiver).copied());
@@ -664,9 +672,13 @@ fn store_converter(receiver: u64, coefficient: f64, constant: f64) {
         if state.converters.len() >= MAX_OBJECTS {
             return;
         }
-        state
-            .converters
-            .insert(receiver, Converter { coefficient, constant });
+        state.converters.insert(
+            receiver,
+            Converter {
+                coefficient,
+                constant,
+            },
+        );
     });
 }
 
@@ -787,7 +799,15 @@ mod tests {
     fn measurement(host: &mut FakeHost, value: f64, unit: u64) -> u64 {
         // The objc layer allocates the receiver before init, as ObjC does.
         let handle = host.allocate_object(CLASS_MEASUREMENT);
-        let reply = instance_message(host, handle, "initWithDoubleValue:unit:", value, 0.0, unit, 0);
+        let reply = instance_message(
+            host,
+            handle,
+            "initWithDoubleValue:unit:",
+            value,
+            0.0,
+            unit,
+            0,
+        );
         assert_eq!(reply, Some(Reply::Object(handle)));
         handle
     }
@@ -858,7 +878,18 @@ mod tests {
             Some(Reply::Object(handle)) => handle,
             other => panic!("conversion answered {other:?}"),
         };
-        assert!(close(double(instance_message(&mut host, as_meters, "doubleValue", 0.0, 0.0, 0, 0)), 1500.0));
+        assert!(close(
+            double(instance_message(
+                &mut host,
+                as_meters,
+                "doubleValue",
+                0.0,
+                0.0,
+                0,
+                0
+            )),
+            1500.0
+        ));
 
         // 1 mile = 1609.34 m by Apple's table, 1 foot = 0.3048 m.
         let mile = measurement(&mut host, 1.0, miles);
@@ -875,7 +906,15 @@ mod tests {
             other => panic!("conversion answered {other:?}"),
         };
         assert!(close(
-            double(instance_message(&mut host, mile_feet, "doubleValue", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host,
+                mile_feet,
+                "doubleValue",
+                0.0,
+                0.0,
+                0,
+                0
+            )),
             1609.34 / 0.3048
         ));
     }
@@ -900,7 +939,15 @@ mod tests {
             other => panic!("conversion answered {other:?}"),
         };
         assert!(close(
-            double(instance_message(&mut host, kg, "doubleValue", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host,
+                kg,
+                "doubleValue",
+                0.0,
+                0.0,
+                0,
+                0
+            )),
             0.453592
         ));
 
@@ -920,7 +967,15 @@ mod tests {
             Some(Reply::Object(handle)) => handle,
             other => panic!("conversion answered {other:?}"),
         };
-        let value = double(instance_message(&mut host, as_f, "doubleValue", 0.0, 0.0, 0, 0));
+        let value = double(instance_message(
+            &mut host,
+            as_f,
+            "doubleValue",
+            0.0,
+            0.0,
+            0,
+            0,
+        ));
         assert!(
             (value - 212.0).abs() < 1e-9,
             "100 C converts to 212 F, got {value}"
@@ -938,7 +993,15 @@ mod tests {
             Some(Reply::Object(handle)) => handle,
             other => panic!("conversion answered {other:?}"),
         };
-        let celsius_again = double(instance_message(&mut host, back, "doubleValue", 0.0, 0.0, 0, 0));
+        let celsius_again = double(instance_message(
+            &mut host,
+            back,
+            "doubleValue",
+            0.0,
+            0.0,
+            0,
+            0,
+        ));
         assert!(
             (celsius_again - 100.0).abs() < 1e-9,
             "round trip returns 100 C, got {celsius_again}"
@@ -963,7 +1026,15 @@ mod tests {
                 Some(Reply::Object(handle)) => handle,
                 other => panic!("conversion answered {other:?}"),
             };
-            double(instance_message(host, converted, "doubleValue", 0.0, 0.0, 0, 0))
+            double(instance_message(
+                host,
+                converted,
+                "doubleValue",
+                0.0,
+                0.0,
+                0,
+                0,
+            ))
         };
 
         let hours = unit_handle(&mut host, "NSUnitDuration", "hours");
@@ -987,7 +1058,15 @@ mod tests {
         let kilograms = unit_handle(&mut host, "NSUnitMass", "kilograms");
         let measurement = measurement(&mut host, 3.0, meters);
         assert_eq!(
-            instance_message(&mut host, measurement, "canBeConvertedToUnit:", 0.0, 0.0, kilograms, 0),
+            instance_message(
+                &mut host,
+                measurement,
+                "canBeConvertedToUnit:",
+                0.0,
+                0.0,
+                kilograms,
+                0
+            ),
             Some(Reply::Bool(false))
         );
         assert_eq!(
@@ -1019,7 +1098,15 @@ mod tests {
         let feet = unit_handle(&mut host, "NSUnitLength", "feet");
         let measurement = measurement(&mut host, 1.0, meters);
         assert_eq!(
-            instance_message(&mut host, measurement, "canBeConvertedToUnit:", 0.0, 0.0, feet, 0),
+            instance_message(
+                &mut host,
+                measurement,
+                "canBeConvertedToUnit:",
+                0.0,
+                0.0,
+                feet,
+                0
+            ),
             Some(Reply::Bool(true))
         );
     }
@@ -1045,12 +1132,28 @@ mod tests {
         let mut host = FakeHost::new();
         reset();
         let bogus = host.allocate_object("NSObject");
-        let reply = instance_message(&mut host, bogus, "initWithDoubleValue:unit:", 1.0, 0.0, bogus, 7);
+        let reply = instance_message(
+            &mut host,
+            bogus,
+            "initWithDoubleValue:unit:",
+            1.0,
+            0.0,
+            bogus,
+            7,
+        );
         // bogus is not an NSMeasurement, so this module does not answer at all.
         assert_eq!(reply, None);
 
         let measurement = host.allocate_object(CLASS_MEASUREMENT);
-        let reply = instance_message(&mut host, measurement, "initWithDoubleValue:unit:", 1.0, 0.0, bogus, 7);
+        let reply = instance_message(
+            &mut host,
+            measurement,
+            "initWithDoubleValue:unit:",
+            1.0,
+            0.0,
+            bogus,
+            7,
+        );
         assert_eq!(reply, Some(Reply::Nil));
         assert!(host.logs.iter().any(|line| line.contains("unknown unit")));
     }
@@ -1130,7 +1233,10 @@ mod tests {
             0,
             0,
         ));
-        assert!((kelvin - 273.15).abs() < 1e-9, "32 F is 273.15 K, got {kelvin}");
+        assert!(
+            (kelvin - 273.15).abs() < 1e-9,
+            "32 F is 273.15 K, got {kelvin}"
+        );
         let fahrenheit = double(instance_message(
             &mut host,
             converter,
@@ -1140,13 +1246,26 @@ mod tests {
             0,
             0,
         ));
-        assert!((fahrenheit - 212.0).abs() < 1e-9, "373.15 K is 212 F, got {fahrenheit}");
+        assert!(
+            (fahrenheit - 212.0).abs() < 1e-9,
+            "373.15 K is 212 F, got {fahrenheit}"
+        );
         assert!(close(
-            double(instance_message(&mut host, converter, "coefficient", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host,
+                converter,
+                "coefficient",
+                0.0,
+                0.0,
+                0,
+                0
+            )),
             0.55555555555556
         ));
         assert!(close(
-            double(instance_message(&mut host, converter, "constant", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host, converter, "constant", 0.0, 0.0, 0, 0
+            )),
             255.37222222222427
         ));
     }
@@ -1160,13 +1279,26 @@ mod tests {
             Some(Reply::Object(handle)) => handle,
             other => panic!("converter answered {other:?}"),
         };
-        assert_eq!(host.class_of(converter).as_deref(), Some(CLASS_CONVERTER_LINEAR));
+        assert_eq!(
+            host.class_of(converter).as_deref(),
+            Some(CLASS_CONVERTER_LINEAR)
+        );
         assert!(close(
-            double(instance_message(&mut host, converter, "coefficient", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host,
+                converter,
+                "coefficient",
+                0.0,
+                0.0,
+                0,
+                0
+            )),
             1000.0
         ));
         assert_eq!(
-            double(instance_message(&mut host, converter, "constant", 0.0, 0.0, 0, 0)),
+            double(instance_message(
+                &mut host, converter, "constant", 0.0, 0.0, 0, 0
+            )),
             0.0
         );
     }
@@ -1187,7 +1319,9 @@ mod tests {
             0xabc,
         );
         match reply {
-            Some(Reply::Double(value)) => assert!(value.is_nan(), "no value is defined, got {value}"),
+            Some(Reply::Double(value)) => {
+                assert!(value.is_nan(), "no value is defined, got {value}")
+            }
             other => panic!("expected a NaN double, got {other:?}"),
         }
         assert!(host
@@ -1204,14 +1338,33 @@ mod tests {
         let measurement = measurement(&mut host, 1.0, meters);
         // Two different unknown selectors, one hit twice.
         for _ in 0..2 {
-            instance_message(&mut host, measurement, "measurementByAddingMeasurement:", 0.0, 0.0, 0, 0x40);
+            instance_message(
+                &mut host,
+                measurement,
+                "measurementByAddingMeasurement:",
+                0.0,
+                0.0,
+                0,
+                0x40,
+            );
         }
-        instance_message(&mut host, measurement, "descriptionWithLocale:", 0.0, 0.0, 0, 0x44);
+        instance_message(
+            &mut host,
+            measurement,
+            "descriptionWithLocale:",
+            0.0,
+            0.0,
+            0,
+            0x44,
+        );
         let lines = missing_lines();
         assert_eq!(lines.len(), 2, "one line per distinct selector: {lines:?}");
-        assert!(lines.iter().any(|line| line.contains("measurementByAddingMeasurement")
-            && line.contains("calls=1")));
-        assert!(lines.iter().all(|line| line.starts_with("[wineglass:nsmeasurement] missing API #")));
+        assert!(lines.iter().any(
+            |line| line.contains("measurementByAddingMeasurement") && line.contains("calls=1")
+        ));
+        assert!(lines
+            .iter()
+            .all(|line| line.starts_with("[wineglass:nsmeasurement] missing API #")));
         assert_eq!(host.logs.len(), 2, "each new gap is emitted exactly once");
     }
 
@@ -1224,7 +1377,10 @@ mod tests {
             instance_message(&mut host, object, "doubleValue", 0.0, 0.0, 0, 0),
             None
         );
-        assert_eq!(class_message(&mut host, "NSString", "string", 0.0, 0.0, 0), None);
+        assert_eq!(
+            class_message(&mut host, "NSString", "string", 0.0, 0.0, 0),
+            None
+        );
     }
 
     #[test]

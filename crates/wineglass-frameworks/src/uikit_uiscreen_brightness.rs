@@ -129,10 +129,7 @@ impl BrightnessState {
                 is_fallback: false,
             },
             None => {
-                if let Some(line) =
-                    self.missing
-                        .record("brightness (system value)", true, 0)
-                {
+                if let Some(line) = self.missing.record("brightness (system value)", true, 0) {
                     eprintln!("[wineglass:uiscreen] {line}");
                 }
                 Reading {
@@ -279,84 +276,6 @@ impl MissingTally {
     }
 }
 
-#[cfg(not(wg_standalone_core))]
-mod guest {
-    use super::BrightnessState;
-    use crate::{FrameworkState, GuestMemory, StubOutcome};
-    use wineglass_runtime::stubs::StubArgs;
-
-    const CLASS: &str = "UIScreen";
-
-    pub(super) fn instance_message(
-        g: &mut FrameworkState,
-        receiver: u64,
-        sel: &str,
-        a: &StubArgs,
-        _mem: &mut GuestMemory,
-    ) -> Option<StubOutcome> {
-        if g.objc.object_class(receiver)? != CLASS {
-            return None;
-        }
-        match super::action_for_selector(sel) {
-            super::Action::ReadBrightness => {
-                let reading = g.screen_brightness.brightness();
-                if reading.is_fallback {
-                    eprintln!(
-                        "[wineglass:uiscreen] brightness read fallback value={:.3} reason=system-value-unreadable",
-                        reading.value
-                    );
-                }
-                Some(StubOutcome::ReturnFloat(reading.value.to_bits()))
-            }
-            super::Action::WriteBrightness => {
-                let requested = f64::from_bits(a.fp[0]);
-                let write = g.screen_brightness.set_brightness(requested);
-                match write.stored {
-                    Some(stored) => {
-                        eprintln!(
-                            "[wineglass:uiscreen] brightness set requested={requested:.3} stored={stored:.3} clamped={} applied=no reason=no-display-backlight-hook",
-                            write.clamped
-                        );
-                    }
-                    None => {
-                        eprintln!(
-                            "[wineglass:uiscreen] brightness refused requested={requested} reason=not-finite"
-                        );
-                        if let Some(line) =
-                            g.screen_brightness
-                                .note_unsupported("setBrightness: (non-finite)", a.on_main_thread, a.call_site)
-                        {
-                            eprintln!("{line}");
-                        }
-                    }
-                }
-                Some(StubOutcome::Return(0))
-            }
-            super::Action::ReadSoftwareDimming => Some(StubOutcome::Return(u64::from(
-                g.screen_brightness.wants_software_dimming(),
-            ))),
-            super::Action::WriteSoftwareDimming => {
-                let wants = a.args[2] != 0;
-                if g.screen_brightness.set_wants_software_dimming(wants) && wants {
-                    // Below-hardware-minimum dimming needs a software dimming
-                    // layer this runtime does not have; the request is stored
-                    // and reported, not silently dropped.
-                    eprintln!(
-                        "[wineglass:uiscreen] software-dimming requested applied=no reason=no-software-dimming-layer"
-                    );
-                }
-                Some(StubOutcome::Return(0))
-            }
-            super::Action::Unmodelled => None,
-        }
-    }
-
-    /// Direct access for tests in other modules.
-    pub(super) fn state(g: &FrameworkState) -> &BrightnessState {
-        &g.screen_brightness
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,7 +383,10 @@ mod tests {
             .note_unsupported("setOverscanCompensation:", true, 0x6001)
             .expect("first hit logs");
         assert!(first.contains("missing-API rank #1/1"), "{first}");
-        assert!(first.contains("UIScreen setOverscanCompensation:"), "{first}");
+        assert!(
+            first.contains("UIScreen setOverscanCompensation:"),
+            "{first}"
+        );
         assert!(first.contains("main=1"), "{first}");
         assert!(state
             .note_unsupported("setOverscanCompensation:", false, 0x6002)
@@ -483,7 +405,10 @@ mod routing_tests {
     #[test]
     fn selector_routing_is_one_table() {
         assert_eq!(action_for_selector("brightness"), Action::ReadBrightness);
-        assert_eq!(action_for_selector("setBrightness:"), Action::WriteBrightness);
+        assert_eq!(
+            action_for_selector("setBrightness:"),
+            Action::WriteBrightness
+        );
         assert_eq!(
             action_for_selector("wantsSoftwareDimming"),
             Action::ReadSoftwareDimming
@@ -501,7 +426,11 @@ mod routing_tests {
             "nativeBrightness",
             "brightnessDidChangeNotification",
         ] {
-            assert_eq!(action_for_selector(unmodelled), Action::Unmodelled, "{unmodelled}");
+            assert_eq!(
+                action_for_selector(unmodelled),
+                Action::Unmodelled,
+                "{unmodelled}"
+            );
         }
     }
 
@@ -532,4 +461,69 @@ mod routing_tests {
         // mean the model is doing far more work than it should.
         assert!(per_pair < 1000.0, "unexpectedly slow: {per_pair} ns/pair");
     }
+}
+
+// ---- crate-side dispatch (called from the lib.rs message chain) ----
+
+use super::*;
+use std::sync::{Mutex, OnceLock};
+
+/// The only screen instance this runtime answers brightness for.
+const DISPATCH_CLASS: &str = "UIScreen";
+
+fn state() -> &'static Mutex<BrightnessState> {
+    static STATE: OnceLock<Mutex<BrightnessState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(BrightnessState::new()))
+}
+
+/// Drops the stored brightness, so a fresh guest run reads the fallback again.
+pub(super) fn reset() {
+    let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+    *guard = BrightnessState::new();
+}
+
+/// Answers `UIScreen` brightness selectors and returns `None` for everything
+/// else, so the shared `UIScreen` handling keeps answering `bounds`/`scale`.
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(receiver) != Some(DISPATCH_CLASS) {
+        return None;
+    }
+    let action = action_for_selector(sel);
+    let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+    Some(match action {
+        Action::ReadBrightness => StubOutcome::ReturnFloat(guard.brightness().value.to_bits()),
+        Action::WriteBrightness => {
+            let requested = f64::from_bits(a.fp[0]);
+            let write = guard.set_brightness(requested);
+            if write.refused {
+                eprintln!(
+                    "[wineglass:uiscreen] brightness request {requested} is not a finite value; refused, stored value unchanged"
+                );
+            } else if write.clamped {
+                eprintln!(
+                    "[wineglass:uiscreen] brightness request {requested} clamped to {}",
+                    write.stored.unwrap_or(MAX_BRIGHTNESS)
+                );
+            }
+            StubOutcome::Return(0)
+        }
+        Action::ReadSoftwareDimming => {
+            StubOutcome::Return(u64::from(guard.wants_software_dimming()))
+        }
+        Action::WriteSoftwareDimming => {
+            let wants = a.args[2] != 0;
+            if guard.set_wants_software_dimming(wants) {
+                eprintln!(
+                    "[wineglass:uiscreen] wantsSoftwareDimming={wants} recorded; the host has no software dimming path"
+                );
+            }
+            StubOutcome::Return(0)
+        }
+        Action::Unmodelled => return None,
+    })
 }

@@ -315,6 +315,13 @@ fn state() -> &'static Mutex<Registry> {
     STATE.get_or_init(|| Mutex::new(Registry::default()))
 }
 
+/// Drops every layer's geometry, so a recycled object id cannot inherit the
+/// previous session's frame.
+pub(super) fn reset() {
+    let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+    guard.clear();
+}
+
 fn rect_from_fp(a: &StubArgs, first: usize) -> Rect {
     Rect {
         x: f64::from_bits(a.fp[first]),

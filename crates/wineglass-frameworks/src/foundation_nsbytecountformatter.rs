@@ -252,7 +252,20 @@ pub(crate) fn format_byte_count(count: i64, settings: &Settings) -> String {
             significant_digits(value.abs())
         };
     }
-    let keep_zeros = settings.zero_pads_fraction_digits && settings.adaptive;
+    // `zeroPadsFractionDigits` only pads within the adaptive algorithm's fixed
+    // digit count. Without `adaptive` the rule is "at least three significant
+    // digits", so the computed digits are always shown in full: 1.5 KB is
+    // `1.50 KB`, not `1.5 KB` ([`isAdaptive`] doc above).
+    let keep_zeros =
+        (settings.zero_pads_fraction_digits && settings.adaptive) || !settings.adaptive;
+    // `bytes` is the one unit Apple spells singular for a count of one: the
+    // reference implementation renders 1 and -1 through a distinct `.byte`
+    // unit (<https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/ByteCountFormatter.swift>).
+    let unit_name = if unit == 0 && count.unsigned_abs() == 1 {
+        "byte"
+    } else {
+        UNITS[unit].0
+    };
     let mut out = String::new();
     if settings.includes_count {
         out.push_str(&render_value(value, digits, keep_zeros));
@@ -261,7 +274,7 @@ pub(crate) fn format_byte_count(count: i64, settings: &Settings) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(UNITS[unit].0);
+        out.push_str(unit_name);
     }
     if settings.includes_actual_byte_count && settings.includes_count && settings.includes_unit {
         let exact = group_thousands(count.unsigned_abs());
@@ -448,10 +461,12 @@ mod tests {
     fn documented_count_styles_render_the_published_ratios() {
         assert_eq!(format_byte_count(1000, &settings(STYLE_DECIMAL)), "1 KB");
         assert_eq!(format_byte_count(1024, &settings(STYLE_BINARY)), "1 KB");
-        // 1000 bytes is below one binary kilobyte, so it stays in bytes.
+        // 1000 bytes is below one binary kilobyte, so it stays in bytes, and the
+        // count is grouped like every other number this formatter emits - Apple's
+        // own example spells 722842 out as `722,842` ([`Settings`] doc above).
         assert_eq!(
             format_byte_count(1000, &settings(STYLE_BINARY)),
-            "1000 bytes"
+            "1,000 bytes"
         );
         assert_eq!(
             format_byte_count(999, &settings(STYLE_DECIMAL)),
@@ -468,9 +483,10 @@ mod tests {
         // File and memory alias decimal and binary (only documented mapping).
         assert_eq!(format_byte_count(1000, &settings(STYLE_FILE)), "1 KB");
         assert_eq!(format_byte_count(1024, &settings(STYLE_MEMORY)), "1 KB");
+        // 1000 bytes stays below a binary KB here too, grouped like every count.
         assert_eq!(
             format_byte_count(1000, &settings(STYLE_MEMORY)),
-            "1000 bytes"
+            "1,000 bytes"
         );
     }
 
@@ -586,7 +602,10 @@ mod tests {
             ..settings(STYLE_DECIMAL)
         };
         assert_eq!(format_byte_count(5_500_000, &mb_only), "5.5 MB");
-        // 1500 bytes cannot reach MB, so the forced unit carries a fraction.
-        assert_eq!(format_byte_count(1500, &mb_only), "0.0015 MB");
+        // 1500 bytes cannot reach MB, so the forced unit carries the value - and
+        // the adaptive rule's single MB fraction digit rounds it away, which is
+        // the same `0 MB` real formatters report for a forced larger unit
+        // (<https://github.com/barnardn/NSByteCountFormatterPlayground>).
+        assert_eq!(format_byte_count(1500, &mb_only), "0 MB");
     }
 }

@@ -72,6 +72,7 @@ const SELF_SELECTORS: &[&str] = &[
 /// frameworks and are safe to register as `NSObject` subclasses so
 /// `NSClassFromString`/`objc_getClass` return non-nil and selectors fall back
 /// to the defaults above instead of crashing.
+#[allow(dead_code)] // Reference catalogue; consumed only once a caller registers it.
 pub(crate) const COMMON_GAME_CLASSES: &[&str] = &[
     "NSUserDefaults", "NSNotificationCenter", "NSThread", "NSTimer", "NSAutoreleasePool",
     "NSOperationQueue", "NSLock", "NSRecursiveLock", "NSCondition", "NSProcessInfo",
@@ -120,6 +121,7 @@ pub(crate) fn resolve(selector: &str, receiver: u64) -> Option<u64> {
 /// C functions with a documented void/no-op contract on a headless GLES/CF
 /// host. Registering them with `Return(0)` is safe. Names the runtime already
 /// registers must NOT be re-registered (see `has_handler`).
+#[allow(dead_code)] // Reference catalogue; consumed only once a caller registers it.
 pub(crate) const NOOP_C_SYMBOLS: &[&str] = &[
     // OpenGLES state calls with no observable result
     "glFlush", "glFinish", "glHint", "glColorMask", "glStencilMask", "glStencilFunc",

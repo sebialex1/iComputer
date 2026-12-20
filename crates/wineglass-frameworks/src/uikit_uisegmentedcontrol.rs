@@ -212,7 +212,9 @@ impl SegmentedControl {
     }
 
     pub fn title_for_segment(&self, index: usize) -> Option<&str> {
-        self.segments.get(index).map(|segment| segment.title.as_str())
+        self.segments
+            .get(index)
+            .map(|segment| segment.title.as_str())
     }
 
     /// `insertSegmentWithTitle:atIndex:animated:`. An index past the end appends,
@@ -425,13 +427,19 @@ mod tests {
         let mut control = control();
         assert_eq!(control.width_for_segment(0), Some(SegmentWidth::Auto));
         assert!(control.set_width_for_segment(72.0, 0));
-        assert_eq!(control.width_for_segment(0), Some(SegmentWidth::Fixed(72.0)));
+        assert_eq!(
+            control.width_for_segment(0),
+            Some(SegmentWidth::Fixed(72.0))
+        );
         // Documented pin: values exceeding the upper range go to the last segment.
-        assert_eq!(control.width_for_segment(99), Some(SegmentWidth::Fixed(72.0)) == Some(SegmentWidth::Auto).filter(|_| false).or(Some(SegmentWidth::Auto)));
+        assert_eq!(control.width_for_segment(99), Some(SegmentWidth::Auto));
         // The last segment was still auto, and the write above hit it.
         assert_eq!(control.width_for_segment(2), Some(SegmentWidth::Auto));
         assert!(control.set_width_for_segment(10.0, 99));
-        assert_eq!(control.width_for_segment(2), Some(SegmentWidth::Fixed(10.0)));
+        assert_eq!(
+            control.width_for_segment(2),
+            Some(SegmentWidth::Fixed(10.0))
+        );
         // A negative index has no documented meaning; nothing is pinned.
         assert_eq!(control.width_for_segment(-1), None);
         assert!(!control.set_width_for_segment(5.0, -1));
@@ -496,7 +504,10 @@ mod tests {
         control.remove_all_segments();
         assert_eq!(control.number_of_segments(), 0);
         assert_eq!(control.selected_segment_index(), NO_SEGMENT);
-        assert_eq!(control.set_selected_segment_index(0), Selection::IgnoredOutOfRange);
+        assert_eq!(
+            control.set_selected_segment_index(0),
+            Selection::IgnoredOutOfRange
+        );
     }
 
     #[test]
@@ -509,4 +520,102 @@ mod tests {
         // stays Auto, since the number needs font metrics this model lacks.
         assert_eq!(control.width_for_segment(0), Some(SegmentWidth::Auto));
     }
+}
+
+// ---- crate-side dispatch (called from the lib.rs message chain) ----
+
+use super::*;
+use std::sync::{Mutex, OnceLock};
+
+/// The class this module answers, subclasses included.
+const DISPATCH_CLASS: &str = "UISegmentedControl";
+
+const SELECTORS: &[&str] = &[
+    "initWithItems:",
+    "numberOfSegments",
+    "selectedSegmentIndex",
+    "setSelectedSegmentIndex:",
+    "isMomentary",
+    "setMomentary:",
+    "apportionsSegmentWidthsByContent",
+    "setApportionsSegmentWidthsByContent:",
+];
+
+fn registry() -> &'static Mutex<std::collections::HashMap<u64, SegmentedControl>> {
+    static STATE: OnceLock<Mutex<std::collections::HashMap<u64, SegmentedControl>>> =
+        OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drops every control, so a fresh guest run starts with no segments.
+pub(super) fn reset() {
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    guard.clear();
+}
+
+/// Segment titles from the `NSArray` of `NSString`s a guest passes to
+/// `-initWithItems:`. Unresolvable elements become empty titles, which is what
+/// UIKit shows for a nil/invalid item.
+fn titles_from_array(g: &FrameworkState, array: u64) -> Vec<String> {
+    let Some(items) = g.arrays.get(&array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|id| g.strings.get(id).cloned().unwrap_or_default())
+        .collect()
+}
+
+/// Answers `UISegmentedControl` instance selectors and returns `None` for every
+/// other receiver or selector.
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+) -> Option<StubOutcome> {
+    if !g
+        .objc
+        .is_subclass_of(g.objc.object_class(receiver)?, DISPATCH_CLASS)
+    {
+        return None;
+    }
+    if !SELECTORS.contains(&sel) {
+        return None;
+    }
+    if sel == "initWithItems:" {
+        // Build the model from the guest's array before touching the registry.
+        let titles = titles_from_array(g, a.args[2]);
+        let control = SegmentedControl::new(titles);
+        let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(receiver, control);
+        return Some(StubOutcome::Return(receiver));
+    }
+    let mut guard = registry().lock().unwrap_or_else(|p| p.into_inner());
+    // A control that was never initialised still answers: it has no segments,
+    // which is what `-init` leaves a control with.
+    let control = guard
+        .entry(receiver)
+        .or_insert_with(|| SegmentedControl::new(Vec::<String>::new()));
+    Some(match sel {
+        "numberOfSegments" => StubOutcome::Return(control.number_of_segments() as u64),
+        "selectedSegmentIndex" => StubOutcome::Return(control.selected_segment_index() as u64),
+        "setSelectedSegmentIndex:" => {
+            control.set_selected_segment_index(a.args[2] as i64);
+            StubOutcome::Return(0)
+        }
+        "isMomentary" => StubOutcome::Return(u64::from(control.is_momentary())),
+        "setMomentary:" => {
+            control.set_momentary(a.args[2] != 0);
+            StubOutcome::Return(0)
+        }
+        "apportionsSegmentWidthsByContent" => {
+            StubOutcome::Return(u64::from(control.apportions_segment_widths_by_content()))
+        }
+        "setApportionsSegmentWidthsByContent:" => {
+            control.set_apportions_segment_widths_by_content(a.args[2] != 0);
+            StubOutcome::Return(0)
+        }
+        _ => return None,
+    })
 }

@@ -83,6 +83,13 @@ impl Timer {
         self.run_loop.is_some()
     }
 
+    /// Whether this timer came from `+scheduledTimerWithTimeInterval:...`.
+    /// That form starts on the current run loop without the guest sending
+    /// `addTimer:forMode:`, so the bridge has to place it there itself.
+    pub fn scheduled_form(&self) -> bool {
+        self.run_loop == Some(0)
+    }
+
     /// Documented `timeInterval`: 0 for a nonrepeating timer.
     pub fn reported_interval(&self) -> f64 {
         if self.repeats {
@@ -632,6 +639,216 @@ mod tests {
         assert_eq!(timers.dropped_full(), 1);
         assert!(!timers.is_valid(0x9999));
     }
+
+    // --- dispatch glue: the timer reaches the run loop and the guest ---
+
+    fn args(a: [u64; 8]) -> StubArgs<'static> {
+        StubArgs {
+            name: "objc_msgSend",
+            args: a,
+            fp: [0; 8],
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: std::sync::Arc::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn setup() -> (FrameworkState, GuestMemory) {
+        (FrameworkState::new(), GuestMemory::new())
+    }
+
+    fn create(
+        g: &mut FrameworkState,
+        name: &str,
+        target: u64,
+        selector: u64,
+        interval: f64,
+        repeats: bool,
+        mem: &GuestMemory,
+    ) -> u64 {
+        let mut a = args([0; 8]);
+        a.args[2] = target;
+        a.args[3] = selector;
+        a.args[5] = u64::from(repeats);
+        a.fp[0] = interval.to_bits();
+        match class_message(g, "NSTimer", name, &a, mem) {
+            Some(StubOutcome::Return(id)) if id != 0 => id,
+            other => panic!("timer creation failed: {other:?}"),
+        }
+    }
+
+    /// A guest class with a real IMP for `tick:`, so a delivery can name it.
+    fn ticker(g: &mut FrameworkState) -> (u64, u64) {
+        let class = g.objc.register_class("Ticker", Some("NSObject"), vec![]);
+        let selector = g.objc.intern_selector("tick:");
+        g.objc.add_method(class, selector, 0x2000);
+        (g.objc.alloc_object("Ticker"), selector)
+    }
+
+    fn run_loop(g: &mut FrameworkState, mem: &GuestMemory) -> u64 {
+        match crate::foundation_nsrunloop::class_message(
+            g,
+            "NSRunLoop",
+            "currentRunLoop",
+            &args([0; 8]),
+            mem,
+        ) {
+            Some(StubOutcome::Return(id)) if id != 0 => id,
+            other => panic!("currentRunLoop failed: {other:?}"),
+        }
+    }
+
+    /// One `runMode:beforeDate:` pass with a deadline of now.
+    fn pass(g: &mut FrameworkState, loop_id: u64, mem: &GuestMemory) -> Option<StubOutcome> {
+        let date = g.objc.alloc_object("NSDate");
+        g.dates.insert(date, wineglass_host::unix_time_f64());
+        let mode = g.ns_string(DEFAULT_MODE_NAME.to_string());
+        crate::foundation_nsrunloop::instance_message(
+            g,
+            loop_id,
+            "runMode:beforeDate:",
+            &args([loop_id, 0, mode, date, 0, 0, 0, 0]),
+            mem,
+        )
+    }
+
+    #[test]
+    fn scheduled_timer_fires_its_target_selector_when_the_run_loop_advances() {
+        let (mut g, mem) = setup();
+        let (target, selector) = ticker(&mut g);
+        let timer = create(
+            &mut g,
+            "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+            target,
+            selector,
+            0.0,
+            false,
+            &mem,
+        );
+        let loop_id = run_loop(&mut g, &mem);
+        match pass(&mut g, loop_id, &mem) {
+            Some(StubOutcome::CallGuestWithArgs(imp, regs)) => {
+                assert_eq!(imp, 0x2000, "must call the guest IMP of tick:");
+                assert_eq!(regs[0], target, "receiver is the timer target");
+                assert_eq!(regs[1], selector);
+                assert_eq!(regs[2], timer, "argument is the NSTimer itself");
+            }
+            other => panic!("timer did not fire through the run loop: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalidating_a_scheduled_timer_removes_it_from_the_run_loop() {
+        let (mut g, mem) = setup();
+        let (target, selector) = ticker(&mut g);
+        let timer = create(
+            &mut g,
+            "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+            target,
+            selector,
+            0.0,
+            false,
+            &mem,
+        );
+        let loop_id = run_loop(&mut g, &mem);
+        let out = instance_message(&mut g, timer, "invalidate", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem);
+        assert_eq!(out, Some(StubOutcome::Return(0)));
+        assert_eq!(
+            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            Some(StubOutcome::Return(0))
+        );
+        // No source left on the loop, so a pass exits immediately: the timer
+        // can never be delivered again.
+        assert_eq!(pass(&mut g, loop_id, &mem), Some(StubOutcome::Return(0)));
+    }
+
+    #[test]
+    fn manual_fire_calls_the_guest_and_invalidates_a_nonrepeating_timer() {
+        let (mut g, mem) = setup();
+        let (target, selector) = ticker(&mut g);
+        let timer = create(
+            &mut g,
+            "timerWithTimeInterval:target:selector:userInfo:repeats:",
+            target,
+            selector,
+            1.0,
+            false,
+            &mem,
+        );
+        match instance_message(&mut g, timer, "fire", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem) {
+            Some(StubOutcome::CallGuestWithArgs(imp, regs)) => {
+                assert_eq!(imp, 0x2000);
+                assert_eq!(regs[0], target);
+                assert_eq!(regs[2], timer);
+            }
+            other => panic!("fire did not call the guest: {other:?}"),
+        }
+        // "A nonrepeating timer is automatically invalidated after firing".
+        assert_eq!(
+            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            Some(StubOutcome::Return(0))
+        );
+    }
+
+    #[test]
+    fn manual_fire_of_a_repeating_timer_keeps_it_valid_and_reports_its_interval() {
+        let (mut g, mem) = setup();
+        let (target, selector) = ticker(&mut g);
+        let timer = create(
+            &mut g,
+            "timerWithTimeInterval:target:selector:userInfo:repeats:",
+            target,
+            selector,
+            0.5,
+            true,
+            &mem,
+        );
+        assert!(matches!(
+            instance_message(&mut g, timer, "fire", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            Some(StubOutcome::CallGuestWithArgs(_, _))
+        ));
+        assert_eq!(
+            instance_message(&mut g, timer, "isValid", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem),
+            Some(StubOutcome::Return(1))
+        );
+        match instance_message(&mut g, timer, "timeInterval", &args([timer, 0, 0, 0, 0, 0, 0, 0]), &mem) {
+            Some(StubOutcome::ReturnFloat(bits)) => assert_eq!(f64::from_bits(bits), 0.5),
+            other => panic!("timeInterval failed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unscheduled_timer_fires_only_after_add_timer_for_mode() {
+        let (mut g, mem) = setup();
+        let (target, selector) = ticker(&mut g);
+        let timer = create(
+            &mut g,
+            "timerWithTimeInterval:target:selector:userInfo:repeats:",
+            target,
+            selector,
+            0.0,
+            false,
+            &mem,
+        );
+        let loop_id = run_loop(&mut g, &mem);
+        // Created but never added to a run loop: nothing can fire.
+        assert_eq!(pass(&mut g, loop_id, &mem), Some(StubOutcome::Return(0)));
+        let mode = g.ns_string(DEFAULT_MODE_NAME.to_string());
+        let _ = crate::foundation_nsrunloop::instance_message(
+            &mut g,
+            loop_id,
+            "addTimer:forMode:",
+            &args([loop_id, 0, timer, mode, 0, 0, 0, 0]),
+            &mem,
+        );
+        assert!(
+            matches!(pass(&mut g, loop_id, &mem), Some(StubOutcome::CallGuestWithArgs(_, _))),
+            "an attached timer must fire on the next pass"
+        );
+    }
 }
 
 use super::{FrameworkState, GuestMemory, StubOutcome};
@@ -639,12 +856,125 @@ use wineglass_runtime::stubs::StubArgs;
 
 const NSTIMER_CLASS: &str = "NSTimer";
 
+/// The default run-loop mode a scheduled timer is added to, matching
+/// `+[NSTimer scheduledTimerWithTimeInterval:...]`, which adds the timer to
+/// the current run loop "in the default mode".
+const DEFAULT_MODE_NAME: &str = "kCFRunLoopDefaultMode";
+
+/// Build a `StubArgs` for a call this bridge makes into a sibling framework
+/// module's own message handler, so the bridge drives the same entry point a
+/// guest message would instead of duplicating its logic.
+fn synthetic_args(args: [u64; 8], on_main_thread: bool) -> StubArgs<'static> {
+    StubArgs {
+        name: "objc_msgSend",
+        args,
+        fp: [0; 8],
+        call_site: 0,
+        guest_pc: 0,
+        on_main_thread,
+        sp: 0,
+        all_regs: [0; 31],
+        addr_names: std::sync::Arc::new(std::collections::HashMap::new()),
+    }
+}
+
+/// Record an unsupported entry point in the ranked `[NSTimer:missing]` log.
+fn note_missing(g: &mut FrameworkState, symbol: &str) {
+    if let Some(line) = g.timers.note_missing(symbol) {
+        eprintln!("{line}");
+    }
+}
+
+/// Describe a freshly created timer to the run loop, which owns scheduling.
+/// Without this the run loop has nothing to attach for a guest
+/// `addTimer:forMode:` and the timer could never fire.
+fn describe_to_run_loop(g: &mut FrameworkState, timer: u64) {
+    let Some((fire_at, target, selector, repeats, interval)) = g
+        .timers
+        .get(timer)
+        .map(|m| (m.next_fire, m.target, m.selector.clone(), m.repeats, m.interval))
+    else {
+        return;
+    };
+    // A non-repeating timer reports interval 0 to the run loop so that the
+    // loop removes it after the single fire; the cadence of a repeating
+    // timer is its real interval.
+    let cadence = if repeats { interval } else { 0.0 };
+    let selector_id = g.objc.intern_selector(&selector);
+    super::foundation_nsrunloop::register_timer(g, timer, fire_at, cadence, target, selector_id);
+}
+
+/// `+scheduledTimerWithTimeInterval:...` adds the new timer to the current
+/// run loop in the default mode. The guest never sends `addTimer:forMode:`
+/// for that form, so the bridge performs the documented add itself through
+/// the run loop's own `addTimer:forMode:` handler.
+fn add_to_current_run_loop(g: &mut FrameworkState, timer: u64, on_main_thread: bool, mem: &GuestMemory) {
+    let current = synthetic_args([0; 8], on_main_thread);
+    let loop_id = match super::foundation_nsrunloop::class_message(
+        g,
+        "NSRunLoop",
+        "currentRunLoop",
+        &current,
+        mem,
+    ) {
+        Some(StubOutcome::Return(id)) if id != 0 => id,
+        _ => {
+            note_missing(g, "scheduledTimer (no current run loop)");
+            return;
+        }
+    };
+    let mode = g.ns_string(DEFAULT_MODE_NAME.to_string());
+    let add = synthetic_args([loop_id, 0, timer, mode, 0, 0, 0, 0], on_main_thread);
+    let _ = super::foundation_nsrunloop::instance_message(g, loop_id, "addTimer:forMode:", &add, mem);
+}
+
+/// Deliver one fire of `timer` to its target by tail-calling the guest IMP of
+/// the timer's selector, exactly as the run loop does for a scheduled fire.
+/// The callee is passed in because a non-repeating timer is already gone from
+/// the table by the time its fire is delivered. Returns `None` when the
+/// target or selector cannot be called, after recording the gap, so nothing
+/// is fabricated.
+fn deliver_fire(
+    g: &mut FrameworkState,
+    target: u64,
+    selector: &str,
+    timer: u64,
+) -> Option<StubOutcome> {
+    let imp = if target != 0 && !selector.is_empty() {
+        let class = g.objc.object_class(target).map(str::to_owned);
+        class.and_then(|class| g.objc.lookup_guest_imp(&class, selector))
+    } else {
+        None
+    };
+    let Some(imp) = imp else {
+        note_missing(g, "timer fire (target has no guest IMP)");
+        return None;
+    };
+    let selector_id = g.objc.intern_selector(selector);
+    Some(StubOutcome::CallGuestWithArgs(
+        imp,
+        [target, selector_id, timer, 0, 0, 0, 0, 0],
+    ))
+}
+
+/// Called by the run loop when it has just delivered this timer's callback.
+/// A non-repeating timer "is automatically invalidated after firing", so the
+/// timer retires at the moment of the real fire instead of lingering valid
+/// with a past fire date. Repeating timers keep their entry and schedule.
+pub(super) fn note_delivered(g: &mut FrameworkState, timer: u64) {
+    if let Some(timer_state) = g.timers.get(timer) {
+        if !timer_state.repeats {
+            g.timers.invalidate(timer);
+        }
+    }
+}
+
 pub(super) fn class_message(
     g: &mut FrameworkState,
     class: &str,
     name: &str,
     a: &StubArgs,
-    _mem: &GuestMemory,
+    mem: &GuestMemory,
 ) -> Option<StubOutcome> {
     if class != NSTIMER_CLASS {
         return None;
@@ -652,6 +982,13 @@ pub(super) fn class_message(
     let scheduled = match name {
         "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:" => true,
         "timerWithTimeInterval:target:selector:userInfo:repeats:" => false,
+        // Block timers need a guest block-invoke thunk; the target/selector
+        // form below is what is modelled, so the gap is recorded rather than
+        // answered with a fake timer.
+        "scheduledTimerWithTimeInterval:repeats:block:" | "timerWithTimeInterval:repeats:block:" => {
+            note_missing(g, name);
+            return None;
+        }
         _ => return None,
     };
     let selector = g
@@ -669,11 +1006,14 @@ pub(super) fn class_message(
         repeats: a.args[5] != 0,
         scheduled,
     };
-    if g.timers.insert(id, spec) {
-        Some(StubOutcome::Return(id))
-    } else {
-        Some(StubOutcome::Return(0))
+    if !g.timers.insert(id, spec) {
+        return Some(StubOutcome::Return(0));
     }
+    describe_to_run_loop(g, id);
+    if scheduled {
+        add_to_current_run_loop(g, id, a.on_main_thread, mem);
+    }
+    Some(StubOutcome::Return(id))
 }
 
 pub(super) fn instance_message(
@@ -681,7 +1021,7 @@ pub(super) fn instance_message(
     receiver: u64,
     sel: &str,
     a: &StubArgs,
-    _mem: &GuestMemory,
+    mem: &GuestMemory,
 ) -> Option<StubOutcome> {
     if g.objc.object_class(receiver) != Some(NSTIMER_CLASS) {
         return None;
@@ -689,24 +1029,53 @@ pub(super) fn instance_message(
     if sel == "init" {
         return Some(StubOutcome::Return(receiver));
     }
+    // A timer object outlives its last fire or its invalidation, and still
+    // answers these: `isValid` is then NO and `fireDate` is nil.
+    match sel {
+        "invalidate" => {
+            if g.timers.invalidate(receiver) {
+                // "stops the timer from ever firing again and requests its
+                // removal from its run loop" — drop the run loop's copy too,
+                // otherwise a scheduled timer would still be delivered.
+                super::foundation_nsrunloop::forget_timer(g, receiver);
+            }
+            return Some(StubOutcome::Return(0));
+        }
+        "isValid" => {
+            return Some(StubOutcome::Return(u64::from(g.timers.is_valid(receiver))));
+        }
+        "fireDate" => {
+            return Some(match g.timers.fire_date(receiver) {
+                Some(when) => {
+                    let id = g.objc.alloc_object("NSDate");
+                    g.dates.insert(id, when);
+                    StubOutcome::Return(id)
+                }
+                None => StubOutcome::Return(0),
+            });
+        }
+        _ => {}
+    }
     if !g.timers.contains(receiver) {
         return None;
     }
     match sel {
-        "invalidate" => {
-            g.timers.invalidate(receiver);
-            Some(StubOutcome::Return(0))
-        }
-        "isValid" => Some(StubOutcome::Return(u64::from(g.timers.is_valid(receiver)))),
-        "fireDate" => {
-            let when = g.timers.fire_date(receiver).unwrap_or(0.0);
-            let id = g.objc.alloc_object("NSDate");
-            g.dates.insert(id, when);
-            Some(StubOutcome::Return(id))
-        }
         "setFireDate:" => {
             if let Some(when) = g.dates.get(&a.args[2]).copied() {
-                let _ = g.timers.set_fire_date(receiver, when);
+                if g.timers.set_fire_date(receiver, when) {
+                    // The run loop owns scheduling, so a moved deadline has to
+                    // reach it. A timer from `+scheduledTimerWithTimeInterval:`
+                    // is on the current run loop in the default mode, which is
+                    // where `addTimer:forMode:` replaces its existing slot. A
+                    // timer the guest attached itself keeps the deadline the
+                    // run loop already holds until it is re-added, because the
+                    // loop and mode it was attached to are not recorded here.
+                    describe_to_run_loop(g, receiver);
+                    let was_scheduled = g.timers.get(receiver).map(|t| t.scheduled_form());
+                    if was_scheduled == Some(true) {
+                        add_to_current_run_loop(g, receiver, a.on_main_thread, mem);
+                    }
+                }
             }
             Some(StubOutcome::Return(0))
         }
@@ -724,8 +1093,16 @@ pub(super) fn instance_message(
             g.timers.user_info(receiver).unwrap_or(0),
         )),
         "fire" => {
-            let _ = g.timers.fire(receiver);
-            Some(StubOutcome::Return(0))
+            // "can ... fire a repeating timer without interrupting its
+            // regular firing schedule"; a nonrepeating timer is invalidated
+            // by the fire itself.
+            let callee = g.timers.get(receiver).map(|t| (t.target, t.selector.clone()));
+            if !g.timers.fire(receiver) {
+                return Some(StubOutcome::Return(0));
+            }
+            let outcome = callee
+                .and_then(|(target, selector)| deliver_fire(g, target, &selector, receiver));
+            Some(outcome.unwrap_or(StubOutcome::Return(0)))
         }
         _ => None,
     }

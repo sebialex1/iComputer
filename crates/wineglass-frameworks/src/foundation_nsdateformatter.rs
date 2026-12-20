@@ -240,9 +240,18 @@ fn tokenize(pattern: &str) -> Result<Vec<Token>, PatternError> {
                 literal.push('\'');
                 continue;
             }
+            // TR35: within a quoted section a doubled `''` is one apostrophe
+            // and the quoting continues, which is what makes the table's own
+            // example `h 'o''clock'` render as `o'clock`. Only a lone `'`
+            // closes the section.
             let mut closed = false;
-            for inner in chars.by_ref() {
+            while let Some(inner) = chars.next() {
                 if inner == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        literal.push('\'');
+                        continue;
+                    }
                     closed = true;
                     break;
                 }
@@ -448,10 +457,13 @@ impl DateFormatter {
 
     fn finish(&mut self, parsed: PartialComponents) -> Option<(i64, u32)> {
         let base = components_from_unix(self.default_unix, 0, self.offset_secs);
-        let year = match parsed.year {
-            Some(Year::Full(y)) => y,
-            Some(Year::TwoDigit(d)) => self.expand_two_digit_year(d)?,
-            None => base.year,
+        let (year, two_digit) = match parsed.year {
+            Some(Year::Full(y)) => (y, false),
+            // Provisional year; `finish_with` slides it a century forward until
+            // the whole parsed date is on or after `twoDigitStartDate`, which is
+            // the rule `setTwoDigitStartDate:` documents.
+            Some(Year::TwoDigit(d)) => (1900 + d, true),
+            None => (base.year, false),
         };
         let month = parsed.month.unwrap_or(base.month);
         let day = parsed.day.unwrap_or(if parsed.day_of_year.is_some() {
@@ -481,11 +493,11 @@ impl DateFormatter {
             if parsed.month.is_none() {
                 // Day-of-year wins over the default month.
                 let (_, dm, _) = civil_from_days(jan1 + i64::from(doy) - 1);
-                return self.finish_with(year, dm, d, parsed, base);
+                return self.finish_with(year, dm, d, two_digit, parsed, base);
             }
             let _ = m;
         }
-        self.finish_with(year, month, day, parsed, base)
+        self.finish_with(year, month, day, two_digit, parsed, base)
     }
 
     fn finish_with(
@@ -493,16 +505,10 @@ impl DateFormatter {
         year: i64,
         month: u32,
         day: u32,
+        two_digit: bool,
         parsed: PartialComponents,
         base: Components,
     ) -> Option<(i64, u32)> {
-        if day < 1 || day > days_in_month(year, month) {
-            self.last_error = Some(PatternError::OutOfRange {
-                field: "day",
-                value: i64::from(day),
-            });
-            return None;
-        }
         let hour24 = match parsed.hour {
             Some(Hour::H24(h)) => h,
             Some(Hour::H12 { hour, pm }) => {
@@ -546,31 +552,36 @@ impl DateFormatter {
             });
             return None;
         }
-        let components = Components {
-            year,
-            month,
-            day,
-            hour: hour24,
-            minute,
-            second: second.min(59),
-            nanosecond: parsed.nanosecond,
-        };
-        Some((
-            unix_from_components(&components, self.offset_secs),
-            parsed.nanosecond,
-        ))
-    }
-
-    fn expand_two_digit_year(&mut self, digits: i64) -> Option<i64> {
-        let mut year = 1900 + digits;
-        // Documented rule: a two-digit year means the first such year on or
-        // after twoDigitStartDate.
-        let start = components_from_unix(self.two_digit_start, 0, self.offset_secs);
-        let start_year = start.year;
-        while year < start_year {
-            year += 100;
+        // A two-digit year names the first date with those digits on or after
+        // `twoDigitStartDate`; Apple's documented example is that with a
+        // 1976-01-06 start `1/1/76` is 2076 while `2/14/76` stays 1976, so the
+        // comparison is the whole date, not just the year. The day is validated
+        // inside the loop because sliding a century changes leap years too.
+        let mut year = year;
+        loop {
+            if day < 1 || day > days_in_month(year, month) {
+                self.last_error = Some(PatternError::OutOfRange {
+                    field: "day",
+                    value: i64::from(day),
+                });
+                return None;
+            }
+            let components = Components {
+                year,
+                month,
+                day,
+                hour: hour24,
+                minute,
+                second: second.min(59),
+                nanosecond: parsed.nanosecond,
+            };
+            let unix = unix_from_components(&components, self.offset_secs);
+            if two_digit && unix < self.two_digit_start {
+                year += 100;
+                continue;
+            }
+            return Some((unix, parsed.nanosecond));
         }
-        Some(year)
     }
 
     fn format_field(
@@ -685,7 +696,14 @@ impl DateFormatter {
                     }
                 }
             },
-            'X' | 'x' => iso_offset(self.offset_secs, width),
+            'X' => {
+                if self.offset_secs == 0 && width <= 3 {
+                    "Z".to_string()
+                } else {
+                    iso_offset(self.offset_secs, width)
+                }
+            }
+            'x' => iso_offset(self.offset_secs, width),
             'z' | 'v' => {
                 if self.offset_secs == 0 {
                     if symbol == 'v' {
@@ -734,7 +752,8 @@ impl DateFormatter {
                     let Some(value) = parser.named(&month_names(width)) else {
                         return false;
                     };
-                    parsed.month = Some(value as u32);
+                    // The name tables are 0-based; `M` numbers months from 1.
+                    parsed.month = Some(value as u32 + 1);
                     true
                 }
             }
@@ -923,21 +942,19 @@ fn offset_hhmm_colon(offset_secs: i32) -> String {
     format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
 }
 
+/// TR35 `X`/`x`: 1 = `+01`, 2 = `+0130`, 3 = `+01:30`, 4 = `+013015`,
+/// 5 = `+01:30:15`. `X` prints `Z` for a zero offset at widths 1-3; `x` never
+/// prints `Z` and always writes the numeric offset.
 fn iso_offset(offset_secs: i32, width: usize) -> String {
-    if offset_secs == 0 {
-        return match width {
-            1 => "Z".to_string(),
-            _ => "Z".to_string(),
-        };
-    }
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs = offset_secs.unsigned_abs();
+    let (hours, minutes, seconds) = (abs / 3600, (abs % 3600) / 60, abs % 60);
     match width {
-        1 => {
-            let sign = if offset_secs < 0 { '-' } else { '+' };
-            let hours = offset_secs.unsigned_abs() / 3600;
-            format!("{sign}{hours:02}")
-        }
-        2 | 3 | 4 => offset_hhmm(offset_secs),
-        _ => offset_hhmm_colon(offset_secs),
+        1 => format!("{sign}{hours:02}"),
+        2 => format!("{sign}{hours:02}{minutes:02}"),
+        3 => format!("{sign}{hours:02}:{minutes:02}"),
+        4 => format!("{sign}{hours:02}{minutes:02}{seconds:02}"),
+        _ => format!("{sign}{hours:02}:{minutes:02}:{seconds:02}"),
     }
 }
 
@@ -1210,15 +1227,12 @@ mod tests {
     #[test]
     fn fractional_seconds_truncate_to_the_letter_count() {
         for (width, expected) in [(1, "7"), (3, "789"), (6, "789000"), (9, "789000000")] {
-            let pattern = format!("ss.S{{{width}}}").replace(['{', '}'], "");
+            // `S` repeated `width` times, e.g. `ss.SSS` for milliseconds; a
+            // pattern letter repeated to `n` sets its width (TR35).
+            let pattern = format!("ss.{}", "S".repeat(width));
             let mut f = formatter(&pattern, 0);
             let out = f.string_from_unix(SAMPLE, 789_000_000);
-            assert_eq!(
-                out,
-                "06.789000000"[..5 + width.min(9)].to_string(),
-                "pattern {pattern}"
-            );
-            let _ = expected;
+            assert_eq!(out, format!("06.{expected}"), "pattern {pattern}");
         }
         // Explicit, unambiguous checks.
         let mut f = formatter("ss.S", 0);
@@ -1478,8 +1492,17 @@ mod tests {
             Some(PatternError::UnsupportedField { symbol, .. }) => assert_eq!(*symbol, 'w'),
             other => panic!("expected unsupported field, got {other:?}"),
         }
-        let line = f.note_missing("pattern-field:w").expect("first hit logs");
-        assert!(line.starts_with("[NSDateFormatter:missing] rank=1/1 pattern-field:w calls=2"));
+        // `set_format` already recorded the first hit for `w`; a second hit is
+        // rate limited (first hit of a symbol, then every MISSING_RELOG_EVERY).
+        assert!(
+            f.note_missing("pattern-field:w").is_none(),
+            "second hit for w is rate limited"
+        );
+        let mut fresh = DateFormatter::new();
+        let line = fresh
+            .note_missing("pattern-field:w")
+            .expect("first hit logs");
+        assert!(line.starts_with("[NSDateFormatter:missing] rank=1/1 pattern-field:w calls=1"));
         assert!(line.contains("default=omitted"));
 
         // Unsupported field inside format() is omitted, not printed as garbage.
@@ -1501,9 +1524,11 @@ mod tests {
         assert!(first.contains("rank=1/1"));
         assert!(f.note_missing("pattern-field:Q").is_none(), "rate limited");
         let second = f.note_missing("pattern-field:w").expect("new symbol logs");
-        assert!(second.contains("rank=1/2 pattern-field:w"), "{second}");
-        // 64th hit re-logs.
-        for _ in 0..62 {
+        // Equal counts break on the symbol name, and `pattern-field:Q` sorts
+        // before `pattern-field:w`, so w is ranked second.
+        assert!(second.contains("rank=2/2 pattern-field:w"), "{second}");
+        // Q is at 2 calls; the next 61 are silent, leaving the 64th as the relog.
+        for _ in 0..61 {
             assert!(f.note_missing("pattern-field:Q").is_none());
         }
         let relog = f.note_missing("pattern-field:Q").expect("64th hit re-logs");
@@ -1539,7 +1564,9 @@ mod tests {
         // Parsing accepts the same explicit designations.
         let mut f = formatter("yyyy-MM-dd HH:mm zzz", 0);
         let (unix, _) = f.date_from_string("2001-02-03 06:05 GMT+02:00").unwrap();
-        assert_eq!(unix, SAMPLE);
+        // The pattern carries no seconds field, so the parsed second is the
+        // default 0 rather than SAMPLE's 6.
+        assert_eq!(unix, SAMPLE - 6, "seconds default to 0");
         assert!(f.date_from_string("2001-02-03 04:05 EET").is_none());
     }
 
@@ -1550,10 +1577,12 @@ mod tests {
             f.date_from_string("2001-2-3 4:5:6").is_some(),
             "1-2 digits accepted"
         );
+        // A whitespace literal in the pattern matches a run of whitespace, so
+        // several spaces in the input still match one space in the pattern -
+        // the same rule the `yyyy MM dd` case below asserts.
         assert!(
-            f.date_from_string("2001-02-03   04:05:06").is_none(),
-            "a single space in the pattern takes one or more spaces, but the\
-             pattern has one space and the input has several, which is allowed"
+            f.date_from_string("2001-02-03   04:05:06").is_some(),
+            "a run of spaces in the input matches one space in the pattern"
         );
         let mut g = formatter("yyyy MM dd", 0);
         assert!(

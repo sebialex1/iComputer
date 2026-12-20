@@ -14,12 +14,30 @@
 //!   did-end with the final scale.
 //!
 //! What this module is and is not: it is the geometry and state machine, with
-//! numbers a test can assert. It is not a wired `UIScrollView` — the guest-visible
-//! surface needs the scroll view itself (contentOffset, contentSize, the view
-//! hierarchy and the dispatch arms), which does not exist in this runtime yet.
-//! `contentOffset` is owned by the scroll-view offset surface; this module
-//! reports the offset that a zoom must produce and leaves applying it to the
-//! caller, so there is one authority for that value.
+//! numbers a test can assert. The guest-visible part — `zoomScale` and its
+//! limits storing real state on a live scroll view — is wired here through
+//! [`instance_message`]; the offset that a zoom must produce is still owned by
+//! the scroll-view offset surface
+//! (`uikit_uiscrollview_contentoffset`), which this module reads the content size
+//! from so one authority owns that value. Zooming geometry that needs a gesture
+//! recogniser or an animation clock (`zoomToRect:animated:`, the zoom delegate
+//! callbacks) is not wired.
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use wineglass_runtime::stubs::StubArgs;
+
+/// The selectors this module answers for a `UIScrollView`.
+pub(crate) const SELECTORS: &[&str] = &[
+    "zoomScale",
+    "setZoomScale:",
+    "setZoomScale:animated:",
+    "minimumZoomScale",
+    "setMinimumZoomScale:",
+    "maximumZoomScale",
+    "setMaximumZoomScale:",
+];
 
 /// A size in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +122,18 @@ impl Zoom {
 
     pub fn zoom_scale(&self) -> f64 {
         self.scale
+    }
+
+    /// The viewport the scroll view shows, as the layout gave it. The runtime
+    /// updates this from the live view frame before each zoom question, so the
+    /// geometry matches what the guest actually laid out.
+    pub fn set_bounds_size(&mut self, bounds: Size) {
+        self.bounds = bounds;
+    }
+
+    /// The content size at scale 1, which the scroll-view offset surface owns.
+    pub fn set_content_size(&mut self, content: Size) {
+        self.content = content;
     }
 
     pub fn minimum_zoom_scale(&self) -> f64 {
@@ -273,6 +303,124 @@ impl Zoom {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime wiring
+// ---------------------------------------------------------------------------
+
+const CLASS: &str = "UIScrollView";
+
+thread_local! {
+    /// Guest object address -> zoom state. The interpreter runs guest code on one
+    /// thread, and a per-thread registry also keeps unit tests isolated.
+    static ZOOM_STATES: RefCell<HashMap<u64, Zoom>> = RefCell::new(HashMap::new());
+}
+
+fn with_zoom<R>(receiver: u64, f: impl FnOnce(&mut Zoom) -> R) -> R {
+    ZOOM_STATES.with(|cells| {
+        let mut cells = cells.borrow_mut();
+        let zoom = cells
+            .entry(receiver)
+            .or_insert_with(|| Zoom::new(Size::new(0.0, 0.0), Size::new(0.0, 0.0)));
+        f(zoom)
+    })
+}
+
+/// Drop every scroll view's zoom state, for the same reason the offset surface
+/// resets: a recycled guest object address must not inherit an old scale.
+pub(crate) fn reset() {
+    ZOOM_STATES.with(|cells| cells.borrow_mut().clear());
+}
+
+/// The scroll view's laid-out size and its content size, read before the zoom
+/// registry is borrowed so the geometry follows real layout rather than a
+/// zero-sized default.
+fn laid_out_geometry(g: &FrameworkState, receiver: u64) -> Option<(Size, Size)> {
+    let state = g.views.get(&receiver)?;
+    let bounds = Size::new(f64::from(state.frame.width), f64::from(state.frame.height));
+    let (width, height) = super::uikit_uiscrollview_contentoffset::content_size(receiver);
+    Some((bounds, Size::new(width, height)))
+}
+
+fn sync_geometry(zoom: &mut Zoom, geometry: Option<(Size, Size)>) {
+    if let Some((bounds, content)) = geometry {
+        zoom.set_bounds_size(bounds);
+        zoom.set_content_size(content);
+    }
+}
+
+pub(crate) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    selector: &str,
+    a: &StubArgs<'_>,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if !SELECTORS.contains(&selector) {
+        return None;
+    }
+    let class = g.objc.object_class(receiver)?.to_owned();
+    if !g.objc.is_subclass_of(&class, CLASS) {
+        return None;
+    }
+    match selector {
+        "zoomScale" => {
+            let geometry = laid_out_geometry(g, receiver);
+            let scale = with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.zoom_scale()
+            });
+            Some(StubOutcome::ReturnFloat(scale.to_bits()))
+        }
+        // `animated:` is not modelled: the runtime has no animation clock, so the
+        // call lands on the final scale immediately. Only the endpoint differs
+        // from UIKit, not the value the limited range allows.
+        "setZoomScale:" | "setZoomScale:animated:" => {
+            let requested = f64::from_bits(a.fp[0]);
+            let geometry = laid_out_geometry(g, receiver);
+            with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.set_zoom_scale(requested);
+            });
+            Some(StubOutcome::Return(0))
+        }
+        "minimumZoomScale" => {
+            let geometry = laid_out_geometry(g, receiver);
+            let scale = with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.minimum_zoom_scale()
+            });
+            Some(StubOutcome::ReturnFloat(scale.to_bits()))
+        }
+        "setMinimumZoomScale:" => {
+            let requested = f64::from_bits(a.fp[0]);
+            let geometry = laid_out_geometry(g, receiver);
+            with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.set_minimum_zoom_scale(requested);
+            });
+            Some(StubOutcome::Return(0))
+        }
+        "maximumZoomScale" => {
+            let geometry = laid_out_geometry(g, receiver);
+            let scale = with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.maximum_zoom_scale()
+            });
+            Some(StubOutcome::ReturnFloat(scale.to_bits()))
+        }
+        "setMaximumZoomScale:" => {
+            let requested = f64::from_bits(a.fp[0]);
+            let geometry = laid_out_geometry(g, receiver);
+            with_zoom(receiver, |zoom| {
+                sync_geometry(zoom, geometry);
+                zoom.set_maximum_zoom_scale(requested);
+            });
+            Some(StubOutcome::Return(0))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +559,114 @@ mod tests {
         assert_eq!(square.fit_scale(), 0.5);
         let empty = Zoom::new(Size::new(400.0, 400.0), Size::new(0.0, 0.0));
         assert_eq!(empty.fit_scale(), 1.0);
+    }
+
+    // -- runtime wiring ----------------------------------------------------
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use wineglass_runtime::stubs::StubArgs;
+
+    fn message(receiver: u64, fp: [u64; 8]) -> StubArgs<'static> {
+        StubArgs {
+            name: "objc_msgSend",
+            args: [receiver, 0, 0, 0, 0, 0, 0, 0],
+            fp,
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: Arc::new(HashMap::new()),
+        }
+    }
+
+    fn scale(receiver: u64, value: f64) -> StubArgs<'static> {
+        message(receiver, [value.to_bits(), 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    fn fixture() -> (FrameworkState, u64) {
+        let mut g = FrameworkState::new();
+        crate::uikit_uiscrollview_contentoffset::register_class(&mut g.objc);
+        let scroll = g.objc.alloc_object("UIScrollView");
+        let a = message(scroll, [0; 8]);
+        let mem = GuestMemory::new();
+        // A live scroll view starts as a view, exactly as `init` leaves it.
+        assert!(crate::uikit_uiscrollview_contentoffset::instance_message(
+            &mut g, scroll, "init", &a, &mem
+        )
+        .is_some());
+        (g, scroll)
+    }
+
+    fn send(g: &mut FrameworkState, receiver: u64, selector: &str, a: &StubArgs<'_>) -> StubOutcome {
+        let mem = GuestMemory::new();
+        instance_message(g, receiver, selector, a, &mem)
+            .unwrap_or_else(|| panic!("{selector} was not answered for a UIScrollView"))
+    }
+
+    #[test]
+    fn zoom_scale_stores_real_state_and_stays_inside_the_limits() {
+        let (mut g, scroll) = fixture();
+        let a = message(scroll, [0; 8]);
+        // UIKit's default: 1.0, with both limits at 1.0 so no zoom is possible.
+        assert_eq!(
+            send(&mut g, scroll, "zoomScale", &a),
+            StubOutcome::ReturnFloat(1.0_f64.to_bits())
+        );
+        assert_eq!(
+            send(&mut g, scroll, "maximumZoomScale", &a),
+            StubOutcome::ReturnFloat(1.0_f64.to_bits())
+        );
+        // Raising the maximum and then setting a scale inside the range stores
+        // the requested value.
+        assert_eq!(
+            send(&mut g, scroll, "setMaximumZoomScale:", &scale(scroll, 4.0)),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            send(&mut g, scroll, "setZoomScale:", &scale(scroll, 2.5)),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            send(&mut g, scroll, "zoomScale", &a),
+            StubOutcome::ReturnFloat(2.5_f64.to_bits())
+        );
+        // A request beyond the maximum is clamped, as the documented range
+        // requires, and the stored value is the clamped one.
+        assert_eq!(
+            send(&mut g, scroll, "setZoomScale:", &scale(scroll, 9.0)),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            send(&mut g, scroll, "zoomScale", &a),
+            StubOutcome::ReturnFloat(4.0_f64.to_bits())
+        );
+        // A non-positive request is ignored rather than corrupting the scale.
+        assert_eq!(
+            send(&mut g, scroll, "setZoomScale:", &scale(scroll, 0.0)),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            send(&mut g, scroll, "zoomScale", &a),
+            StubOutcome::ReturnFloat(4.0_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn animated_zoom_lands_on_the_same_scale_as_the_direct_setter() {
+        // The runtime has no animation clock, so the endpoint is the observable
+        // contract and both forms must reach it.
+        let (mut g, scroll) = fixture();
+        send(&mut g, scroll, "setMaximumZoomScale:", &scale(scroll, 4.0));
+        assert_eq!(
+            send(&mut g, scroll, "setZoomScale:animated:", &scale(scroll, 3.0)),
+            StubOutcome::Return(0)
+        );
+        let a = message(scroll, [0; 8]);
+        assert_eq!(
+            send(&mut g, scroll, "zoomScale", &a),
+            StubOutcome::ReturnFloat(3.0_f64.to_bits())
+        );
     }
 }

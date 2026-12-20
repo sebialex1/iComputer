@@ -2,6 +2,9 @@
 //!
 //! Validated level-zero RGB(A) texture targets and window drawable identities.
 //! Other structurally valid storage combinations remain explicitly unsupported.
+#[path = "renderbuffer_storage.rs"]
+mod renderbuffer_storage;
+
 use super::*;
 
 const ENUM: u32 = 0x0500;
@@ -565,6 +568,19 @@ fn execute(ctx: &mut Context, op: &str, args: [u64; 8], mem: &mut GuestMemory) -
         "glIsRenderbuffer" => return Ok(state.renderbuffers.get(a).is_some() as u64),
         "glRenderbufferStorage" => {
             target(a, RENDERBUFFER)?;
+            // The renderbuffer-storage module owns the format and extent rules;
+            // Renderbuffer::allocate applies the same ones, so this gate is the
+            // single place the decision is made before storage is charged.
+            if renderbuffer_storage::format(b as u32).is_none() {
+                return Err(renderbuffer_storage::INVALID_ENUM);
+            }
+            if (c as i32) < 0
+                || (d as i32) < 0
+                || (c as i32) > renderbuffer_storage::MAX_SIZE
+                || (d as i32) > renderbuffer_storage::MAX_SIZE
+            {
+                return Err(renderbuffer_storage::INVALID_VALUE);
+            }
             let store = state.renderbuffers.get(bound_rb).ok_or(OP)?;
             let id = {
                 let mut store = store.lock().unwrap();

@@ -1,15 +1,25 @@
-//! NSOperationQueue: queue state, scheduling model and observable selectors.
+//! NSOperationQueue: queue state, scheduling model, observable selectors and
+//! real operation execution.
 //!
-//! The guest runtime has a single cooperative guest thread, so a real
-//! concurrent NSOperationQueue has nothing to schedule against. What is
-//! implemented here is the documented *observable* model of the class:
-//! admission order, operation accounting, concurrency accounting, suspension,
-//! cancellation, and the property round-trips. Operation *execution* needs the
-//! operation classes (`NSOperation` -start / -main, NSBlockOperation,
-//! NSInvocationOperation), which this module does not own, so queued
-//! operations are retired unexecuted with a ranked missing-API line rather
-//! than left in a state a guest could wait on forever. That keeps the previous
-//! no-hang behaviour while making the gap visible.
+//! The guest runtime has a single cooperative guest thread, so a concurrent
+//! NSOperationQueue has nothing to schedule against. What is implemented here
+//! is the documented *observable* model — admission order, operation
+//! accounting, concurrency accounting, suspension, cancellation and the
+//! property round-trips — plus a deterministic drain: whenever a message makes
+//! work runnable (`-addOperation:`, `-addOperations:waitUntilFinished:`,
+//! `-setSuspended:NO`) the queue starts every operation [`Queue::next_startable`]
+//! allows and invokes each operation's body as a guest call. An
+//! `NSBlockOperation` runs its execution blocks (and any due completion block)
+//! through their block invoke pointers; any other operation is started by
+//! calling its own guest `-start` implementation. Operations whose bodies
+//! return are then retired from the queue.
+//!
+//! The drain is synchronous, so `-waitUntilAllOperationsAreFinished` has
+//! nothing left to wait for once the adding message has returned, and it never
+//! blocks the guest thread. An operation with no runnable body (an unknown
+//! class with no guest `-start`, or a block whose invoke pointer cannot be
+//! read) is reported through the ranked missing-API log and retired rather than
+//! left in a state a guest could wait on forever.
 
 // ---- standalone-core-begin ----
 // Everything between the markers depends on nothing from the crate; a harness
@@ -538,9 +548,12 @@ mod tests {
 }
 // ---- standalone-core-end ----
 
+use super::foundation_nsblockoperation;
 use super::*;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult};
 
 const LOG_LIMIT: usize = 512;
 static LOGS: AtomicUsize = AtomicUsize::new(0);
@@ -602,25 +615,157 @@ fn note_missing(selector: &str, a: &StubArgs) -> StubOutcome {
     StubOutcome::Return(0)
 }
 
-/// Retire operations the queue would start. This module cannot run guest
-/// operation bodies (NSOperation -main/-start, NSBlockOperation and
-/// NSInvocationOperation are separate tasks), so work is finished unexecuted
-/// with one log line instead of leaving a guest blocked on it forever.
-fn drain_unexecutable(q: &mut Queue, missing: &mut MissingLog, selector: &str, a: &StubArgs) {
-    let started = q.next_startable();
+/// One pending guest call in a queue drain.
+struct Frame {
+    addr: u64,
+    args: [u64; 8],
+}
+
+/// Drives a queue's ready operations one guest call at a time, then retires the
+/// operations whose bodies returned. The queue runs on the guest's single
+/// cooperative thread, so a drain is synchronous: the guest calls happen inside
+/// the `-addOperation:` / `-setSuspended:` message that made the work runnable,
+/// and the final resume marks the operations finished.
+struct Drain {
+    queue: u64,
+    frames: Mutex<VecDeque<Frame>>,
+    finishing: Vec<u64>,
+}
+
+impl Drain {
+    fn drive(self: &Arc<Self>) -> GuestCallbackResult {
+        let frame = {
+            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            frames.pop_front()
+        };
+        match frame {
+            None => {
+                let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(q) = guard.registry.queue(self.queue) {
+                    for id in &self.finishing {
+                        q.finish(*id);
+                    }
+                }
+                GuestCallbackResult::Return(0)
+            }
+            Some(frame) => {
+                let me = Arc::clone(self);
+                GuestCallbackResult::Call(GuestCallback::new(
+                    frame.addr,
+                    frame.args,
+                    move |_ret, _mem| me.drive(),
+                ))
+            }
+        }
+    }
+}
+
+/// The guest calls that run one operation's body, or `None` when this layer
+/// cannot execute it.
+///
+/// An `NSBlockOperation` this layer created runs its execution blocks (and any
+/// due completion block) through their block invoke pointers, which is exactly
+/// what its `-start` does. Any other operation is started by calling its own
+/// guest `-start` implementation, so a guest `NSOperation` subclass runs its
+/// real body.
+fn operation_frames(g: &mut FrameworkState, id: u64, mem: &GuestMemory) -> Option<Vec<Frame>> {
+    let class = g.objc.object_class(id)?.to_string();
+    if class == "NSBlockOperation" && g.block_operations.get(id).is_some() {
+        let items = g.block_operations.start_items(id);
+        let mut frames = Vec::new();
+        for block in items {
+            match foundation_nsblockoperation::block_invoke(block, mem) {
+                Some(invoke) => frames.push(Frame {
+                    addr: invoke,
+                    args: [block, 0, 0, 0, 0, 0, 0, 0],
+                }),
+                None => log(&format!(
+                    "NSOperationQueue: block {block:#x} of operation {id:#x} has no readable invoke pointer; its body was not run"
+                )),
+            }
+        }
+        return Some(frames);
+    }
+    let imp = g.objc.lookup_guest_imp(&class, "start")?;
+    Some(vec![Frame {
+        addr: imp,
+        args: [id, 0, 0, 0, 0, 0, 0, 0],
+    }])
+}
+
+/// Start every operation the queue is ready for, invoking each one's body.
+/// Suspension, the concurrency limit and cancellation are all decided by
+/// [`Queue::next_startable`]; an operation with no runnable body is reported and
+/// retired so no guest waits on it forever.
+fn drain(
+    g: &mut FrameworkState,
+    queue: u64,
+    selector: &str,
+    a: &StubArgs,
+    mem: &GuestMemory,
+) -> StubOutcome {
+    let started = {
+        let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .registry
+            .queue(queue)
+            .map(Queue::next_startable)
+            .unwrap_or_default()
+    };
     if started.is_empty() {
-        return;
+        return StubOutcome::Return(0);
     }
-    for id in &started {
-        q.finish(*id);
+    let mut frames = VecDeque::new();
+    let mut running = Vec::new();
+    let mut retired = Vec::new();
+    for id in started {
+        match operation_frames(g, id, mem) {
+            Some(operation) if !operation.is_empty() => {
+                frames.extend(operation);
+                running.push(id);
+            }
+            Some(_) => {
+                // Started, but the operation had nothing to run (a cancelled or
+                // already finished body): it is finished.
+                retired.push(id);
+            }
+            None => {
+                let line = state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .missing
+                    .record("operation-execution", a.on_main_thread, a.call_site);
+                if let Some(line) = line {
+                    log(&line);
+                }
+                log(&format!(
+                    "NSOperationQueue [{selector}] operation {id:#x} has no runnable body; retired unexecuted"
+                ));
+                retired.push(id);
+            }
+        }
     }
-    if let Some(line) = missing.record("operation-execution", a.on_main_thread, a.call_site) {
-        log(&line);
+    {
+        let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(q) = guard.registry.queue(queue) {
+            for id in &retired {
+                q.finish(*id);
+            }
+        }
     }
-    log(&format!(
-        "NSOperationQueue [{selector}] retired {} operation(s) unexecuted; no operation class can run guest bodies yet",
-        started.len()
-    ));
+    if frames.is_empty() {
+        return StubOutcome::Return(0);
+    }
+    let drain = Arc::new(Drain {
+        queue,
+        frames: Mutex::new(frames),
+        finishing: running,
+    });
+    match drain.drive() {
+        GuestCallbackResult::Call(callback) => StubOutcome::GuestCallback(callback),
+        GuestCallbackResult::Return(value) => StubOutcome::Return(value),
+        GuestCallbackResult::Fail(_) => StubOutcome::Return(0),
+    }
 }
 
 pub(super) fn class_message(
@@ -651,6 +796,7 @@ pub(super) fn instance_message(
     receiver: u64,
     selector: &str,
     a: &StubArgs,
+    mem: &GuestMemory,
 ) -> Option<StubOutcome> {
     if g.objc.object_class(receiver) != Some("NSOperationQueue") {
         return None;
@@ -680,13 +826,13 @@ pub(super) fn instance_message(
         }
         "addOperation:" => {
             let operation = a.args[2];
-            let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
-            let State { registry, missing } = &mut *guard;
-            if let Some(q) = registry.queue(receiver) {
-                q.add(operation);
-                drain_unexecutable(q, missing, "addOperation:", a);
+            {
+                let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(q) = guard.registry.queue(receiver) {
+                    q.add(operation);
+                }
             }
-            Some(StubOutcome::Return(0))
+            Some(drain(g, receiver, "addOperation:", a, mem))
         }
         "addOperations:waitUntilFinished:" => {
             let array = a.args[2];
@@ -694,20 +840,29 @@ pub(super) fn instance_message(
             let operations = g.arrays.get(&array).cloned().unwrap_or_default();
             {
                 let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
-                let State { registry, missing } = &mut *guard;
-                if let Some(q) = registry.queue(receiver) {
+                if let Some(q) = guard.registry.queue(receiver) {
                     for operation in operations {
                         q.add(operation);
                     }
-                    drain_unexecutable(q, missing, "addOperations:waitUntilFinished:", a);
                 }
             }
+            let outcome = drain(g, receiver, "addOperations:waitUntilFinished:", a, mem);
             if wait {
-                log(
-                    "NSOperationQueue addOperations:waitUntilFinished:YES cannot block the guest thread; returned without waiting",
-                );
+                let pending = {
+                    let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .registry
+                        .queue(receiver)
+                        .map(|q| q.pending())
+                        .unwrap_or(0)
+                };
+                if pending != 0 {
+                    log(&format!(
+                        "NSOperationQueue addOperations:waitUntilFinished:YES left {pending} operation(s) unrun (suspended or unrunnable); returned without blocking"
+                    ));
+                }
             }
-            Some(StubOutcome::Return(0))
+            Some(outcome)
         }
         "cancelAllOperations" => {
             let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
@@ -765,11 +920,17 @@ pub(super) fn instance_message(
         }
         "setSuspended:" => {
             let suspended = a.args[2] != 0;
-            let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(q) = st.registry.queue(receiver) {
-                q.set_suspended(suspended);
+            {
+                let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(q) = st.registry.queue(receiver) {
+                    q.set_suspended(suspended);
+                }
             }
-            Some(StubOutcome::Return(0))
+            if suspended {
+                return Some(StubOutcome::Return(0));
+            }
+            // Resuming lets the queue reach its queued work.
+            Some(drain(g, receiver, "setSuspended:", a, mem))
         }
         "qualityOfService" => {
             let qos = {
@@ -832,5 +993,135 @@ pub(super) fn instance_message(
         }
         other if is_object_surface(other) => None,
         other => Some(note_missing(other, a)),
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn args(a: [u64; 8]) -> StubArgs<'static> {
+        StubArgs {
+            name: "objc_msgSend",
+            args: a,
+            fp: [0; 8],
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: Arc::new(HashMap::new()),
+        }
+    }
+
+    fn send(
+        g: &mut FrameworkState,
+        recv: u64,
+        sel: &str,
+        a: [u64; 8],
+        mem: &GuestMemory,
+    ) -> Option<StubOutcome> {
+        instance_message(g, recv, sel, &args(a), mem)
+    }
+
+    /// A queue object at a fixed address, so tests never share registry state
+    /// through the object ids the runtime would otherwise hand out first.
+    fn queue(g: &mut FrameworkState, at: u64) -> u64 {
+        g.objc.alloc_object_at(at, "NSOperationQueue")
+    }
+
+    #[test]
+    fn adding_a_guest_operation_calls_its_start() {
+        let mut g = FrameworkState::new();
+        let mem = GuestMemory::new();
+        let q = queue(&mut g, 0x70_1000);
+        let class = g
+            .objc
+            .register_class("TestGuestOperation", Some("NSObject"), vec![]);
+        let sel = g.objc.intern_selector("start");
+        g.objc.add_method(class, sel, 0x3000);
+        let op = g.objc.alloc_object_at(0x70_2000, "TestGuestOperation");
+        let out = send(&mut g, q, "addOperation:", [q, 0, op, 0, 0, 0, 0, 0], &mem);
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "the queue must start the operation by calling its guest -start, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn adding_a_block_operation_invokes_its_block() {
+        let mut g = FrameworkState::new();
+        let mut mem = GuestMemory::new();
+        let q = queue(&mut g, 0x71_1000);
+        let op = g.objc.alloc_object_at(0x71_2000, "NSBlockOperation");
+        g.block_operations.insert_with_block(op, 0x71_3000);
+        // Block literal with a readable invoke pointer.
+        mem.map_region(0x71_3000, 64);
+        mem.write_u64(
+            0x71_3000 + foundation_nsblockoperation::BLOCK_INVOKE_OFFSET,
+            0x4000,
+        )
+        .unwrap();
+        let out = send(&mut g, q, "addOperation:", [q, 0, op, 0, 0, 0, 0, 0], &mem);
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "a queued NSBlockOperation must run its block, got {out:?}"
+        );
+        assert!(
+            g.block_operations.get(op).unwrap().is_finished(),
+            "the queued operation's state machine ran"
+        );
+    }
+
+    #[test]
+    fn a_suspended_queue_runs_nothing_and_resuming_drains() {
+        let mut g = FrameworkState::new();
+        let mem = GuestMemory::new();
+        let q = queue(&mut g, 0x72_1000);
+        let class = g
+            .objc
+            .register_class("TestSuspendedOperation", Some("NSObject"), vec![]);
+        let sel = g.objc.intern_selector("start");
+        g.objc.add_method(class, sel, 0x3100);
+        let op = g.objc.alloc_object_at(0x72_2000, "TestSuspendedOperation");
+        assert_eq!(
+            send(&mut g, q, "setSuspended:", [q, 0, 1, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(
+            send(&mut g, q, "addOperation:", [q, 0, op, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(0)),
+            "a suspended queue must not start work"
+        );
+        assert_eq!(
+            send(&mut g, q, "operationCount", [q, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(1)),
+            "the operation is still queued"
+        );
+        let out = send(&mut g, q, "setSuspended:", [q, 0, 0, 0, 0, 0, 0, 0], &mem);
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "resuming must drain the queued operation, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn operation_without_a_runnable_body_is_reported_and_retired() {
+        let mut g = FrameworkState::new();
+        let mem = GuestMemory::new();
+        let q = queue(&mut g, 0x73_1000);
+        let op = g.objc.alloc_object_at(0x73_2000, "ForeignOperation");
+        let out = send(&mut g, q, "addOperation:", [q, 0, op, 0, 0, 0, 0, 0], &mem);
+        assert_eq!(
+            out,
+            Some(StubOutcome::Return(0)),
+            "nothing can be called for an operation with no guest -start"
+        );
+        assert_eq!(
+            send(&mut g, q, "operationCount", [q, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(0)),
+            "no guest is left waiting on an operation this layer cannot run"
+        );
     }
 }

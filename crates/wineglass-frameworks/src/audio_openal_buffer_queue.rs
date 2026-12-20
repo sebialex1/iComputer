@@ -51,6 +51,7 @@
 //!   instead of being half-implemented here.
 
 #![allow(dead_code)]
+#![allow(unexpected_cfgs)] // `wg_standalone_core` is a rustc --cfg, not a Cargo feature
 
 /// `AL_NO_ERROR`.
 pub const AL_NO_ERROR: i32 = 0;
@@ -847,7 +848,7 @@ impl MissingTally {
 // exercise, and this module is compile-checked once the patch below is applied.
 
 #[cfg(not(wg_standalone_core))]
-mod guest {
+pub(crate) mod guest {
     use super::*;
     use crate::{FrameworkState, GuestMemory, StubOutcome};
     use std::sync::{Arc, Mutex};

@@ -129,7 +129,7 @@ pub(super) struct MissingNote {
 
 /// Per-session stretchable-image model. `Default` is what `FrameworkState::new`
 /// needs; object ids arrive from the ObjC runtime through the `alloc` closure.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Stretchable {
     entries: HashMap<u64, Derivative>,
     missing: BTreeMap<u8, MissingEntry>,

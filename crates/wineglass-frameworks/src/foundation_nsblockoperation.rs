@@ -371,6 +371,24 @@ impl Registry {
         self.operations.get(&id).map(BlockOperation::is_finished)
     }
 
+    /// `-start` for `id` through the state machine: the returned ids are the
+    /// blocks the guest must run, in order (execution blocks, then the
+    /// completion block). A cancelled, not-ready already-finished or unknown
+    /// operation yields only what the documented checks allow — nothing for a
+    /// blocked start, just the completion block for a cancellation.
+    pub fn start_items(&mut self, id: u64) -> Vec<u64> {
+        let (ready, _unresolved) = self.is_ready(id);
+        let Some(op) = self.operations.get_mut(&id) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        op.start(ready, |block| {
+            items.push(block);
+            true
+        });
+        items
+    }
+
     /// `-isReady` for `id`, resolving dependencies through this registry.
     /// Returns `(ready, unresolved_dependency_count)`.
     pub fn is_ready(&mut self, id: u64) -> (bool, u64) {
@@ -488,6 +506,15 @@ pub trait DispatchHost {
     fn alloc_string(&mut self, text: &str) -> u64;
 }
 
+/// The guest blocks a `-start` must run, in order. Produced by the state
+/// machine, so the adapter only has to turn block ids into guest calls.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StartPlan {
+    /// Execution blocks in run order, followed by the completion block when it
+    /// is due. Empty when the documented checks declined to run anything.
+    pub items: Vec<u64>,
+}
+
 /// How the adapter should answer one guest message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
@@ -495,8 +522,8 @@ pub enum Reply {
     NotHandled,
     /// Return this value (object id, BOOL or integer).
     Value(u64),
-    /// Run the operation's blocks now with the adapter's runner, then return 0.
-    Start(u64),
+    /// Run these blocks now, through their guest invoke pointers, then return 0.
+    Start(StartPlan),
     /// The call was recorded as missing; return 0.
     Missing,
 }
@@ -624,7 +651,22 @@ pub fn instance_message(
             }
             Reply::Value(0)
         }
-        "start" => Reply::Start(receiver),
+        "start" | "main" => {
+            // The state machine decides what may run: cancelled, blocked on a
+            // dependency, or already finished operations yield nothing (or
+            // just a pending completion block). Whatever it returns is what the
+            // adapter must hand to the guest, in order.
+            let items = registry.start_items(receiver);
+            if let Some(op) = registry.get(receiver) {
+                let unresolved = op.unresolved_dependencies();
+                if unresolved != 0 {
+                    log.push(format!(
+                        "NSBlockOperation start: {unresolved} dependency operation(s) unknown to this layer treated as finished"
+                    ));
+                }
+            }
+            Reply::Start(StartPlan { items })
+        }
         "cancel" => {
             if let Some(op) = registry.operation(receiver) {
                 op.cancel();
@@ -1155,17 +1197,13 @@ mod tests {
 
         assert_eq!(
             send(&mut registry, &mut missing, &mut host, "start", 0).reply,
-            Reply::Start(0x700)
+            Reply::Start(StartPlan {
+                items: vec![11, 12, 77]
+            }),
+            "dispatch reports the blocks the guest must run: execution blocks then the completion block"
         );
-        // The adapter runs the blocks here; drive the same core call.
-        let (run, seen) = recording();
-        let report = registry.get_mut(0x700).unwrap().start(true, run);
-        assert_eq!(report.ran, vec![11, 12]);
-        assert_eq!(
-            *seen.borrow(),
-            vec![11, 12, 77],
-            "dispatch only reports the start; running it executes the blocks then the completion"
-        );
+        // The state machine advanced during dispatch: the adapter only has to
+        // issue the guest calls for the reported blocks.
         assert_eq!(
             send(&mut registry, &mut missing, &mut host, "isFinished", 0).reply,
             Reply::Value(1)
@@ -1206,8 +1244,11 @@ mod tests {
         assert_eq!(handled.reply, Reply::NotHandled);
 
         let handled = send(&mut registry, &mut missing, &mut host, "main", 0);
-        assert_eq!(handled.reply, Reply::Missing);
-        assert!(handled.log[0].contains("[sel] NSBlockOperation main"));
+        assert_eq!(
+            handled.reply,
+            Reply::Start(StartPlan { items: vec![11] }),
+            "-main runs the operation body, like -start"
+        );
     }
 
     #[test]
@@ -1410,3 +1451,163 @@ mod tests {
     }
 }
 // ---- standalone-core-end ----
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult, StubOutcome};
+use wineglass_runtime::GuestMemory;
+
+/// Offset of the `invoke` field inside a Clang block literal
+/// (`struct Block_layout`: isa, flags, reserved, invoke). The same layout the
+/// `UIAction` handler and `AVAudioSession` permission paths use.
+pub(super) const BLOCK_INVOKE_OFFSET: u64 = 24;
+
+const LOG_LIMIT: usize = 256;
+static LOGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Always-on diagnostic for a block this layer could not call.
+fn log(message: &str) {
+    if LOGS.fetch_add(1, Ordering::Relaxed) < LOG_LIMIT {
+        eprintln!("[wineglass:foundation-nsblockoperation] {message}");
+    }
+}
+
+/// `invoke` pointer of a guest block, or `None` when the pointer or its block
+/// header cannot be read. A Swift thunk or a block whose header is not mapped
+/// cannot be called and is reported instead of being run as a made-up address.
+pub(super) fn block_invoke(block: u64, mem: &GuestMemory) -> Option<u64> {
+    if block == 0 {
+        return None;
+    }
+    mem.read_u64(block.wrapping_add(BLOCK_INVOKE_OFFSET))
+        .ok()
+        .filter(|invoke| *invoke != 0)
+}
+
+/// One pending guest block call in a `-start` chain.
+struct Frame {
+    invoke: u64,
+    block: u64,
+}
+
+/// Drives the ordered execution of one operation's blocks: every frame is
+/// tail-called with the block as the only argument (`void (^)(void)`), and the
+/// next frame starts when the previous body returns. The state machine has
+/// already advanced to finished before the chain starts, because a stub cannot
+/// resume after the last guest call.
+struct Run {
+    frames: Mutex<VecDeque<Frame>>,
+}
+
+impl Run {
+    fn drive(self: &Arc<Self>) -> GuestCallbackResult {
+        let frame = {
+            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            frames.pop_front()
+        };
+        match frame {
+            None => GuestCallbackResult::Return(0),
+            Some(frame) => {
+                let me = Arc::clone(self);
+                GuestCallbackResult::Call(GuestCallback::new(
+                    frame.invoke,
+                    [frame.block, 0, 0, 0, 0, 0, 0, 0],
+                    move |_ret, _mem| me.drive(),
+                ))
+            }
+        }
+    }
+}
+
+/// Turn a `-start` plan into real guest calls. Blocks whose `invoke` pointer
+/// cannot be read are reported and skipped; `-start` returns void, so the
+/// final result is 0.
+pub fn run_plan(plan: StartPlan, mem: &GuestMemory) -> StubOutcome {
+    let mut frames = VecDeque::new();
+    for block in plan.items {
+        match block_invoke(block, mem) {
+            Some(invoke) => frames.push_back(Frame { invoke, block }),
+            None => log(&format!(
+                "start: block {block:#x} has no readable invoke pointer; its body was not run"
+            )),
+        }
+    }
+    if frames.is_empty() {
+        return StubOutcome::Return(0);
+    }
+    let run = Arc::new(Run {
+        frames: Mutex::new(frames),
+    });
+    match run.drive() {
+        GuestCallbackResult::Call(callback) => StubOutcome::GuestCallback(callback),
+        GuestCallbackResult::Return(value) => StubOutcome::Return(value),
+        GuestCallbackResult::Fail(_) => StubOutcome::Return(0),
+    }
+}
+
+#[cfg(test)]
+mod invocation_tests {
+    use super::*;
+
+    fn block_at(mem: &mut GuestMemory, base: u64, invoke: u64) {
+        mem.map_region(base, 64);
+        mem.write_u64(base + BLOCK_INVOKE_OFFSET, invoke).unwrap();
+    }
+
+    #[test]
+    fn start_plan_becomes_a_guest_call_chain() {
+        let mut mem = GuestMemory::new();
+        block_at(&mut mem, 0x1000, 0x2000);
+        block_at(&mut mem, 0x1100, 0x2100);
+        let plan = StartPlan {
+            items: vec![0x1000, 0x1100],
+        };
+        assert!(
+            matches!(run_plan(plan, &mem), StubOutcome::GuestCallback(_)),
+            "a readable block must be invoked through its invoke pointer"
+        );
+    }
+
+    #[test]
+    fn unreadable_block_is_skipped_and_start_returns_void() {
+        let mem = GuestMemory::new();
+        let plan = StartPlan {
+            items: vec![0x1000],
+        };
+        assert_eq!(
+            run_plan(plan, &mem),
+            StubOutcome::Return(0),
+            "a block whose header is unmapped cannot be called"
+        );
+    }
+
+    #[test]
+    fn empty_plan_calls_nothing() {
+        let mem = GuestMemory::new();
+        assert_eq!(run_plan(StartPlan::default(), &mem), StubOutcome::Return(0));
+    }
+
+    #[test]
+    fn slash_main_and_start_share_the_execution_path() {
+        let mut registry = Registry::default();
+        registry.insert_with_block(0x700, 11);
+        let items = registry.start_items(0x700);
+        assert_eq!(items, vec![11]);
+        assert!(registry.get(0x700).unwrap().is_finished());
+    }
+
+    #[test]
+    fn cancelled_operation_reports_only_its_completion_block() {
+        let mut registry = Registry::default();
+        registry.insert_with_block(0x700, 11);
+        let op = registry.get_mut(0x700).unwrap();
+        op.set_completion_block(99);
+        op.cancel();
+        assert_eq!(
+            registry.start_items(0x700),
+            vec![99],
+            "-start on a cancelled operation runs no execution block but still delivers the completion block"
+        );
+    }
+}

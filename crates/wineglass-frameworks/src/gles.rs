@@ -8,7 +8,9 @@ mod mesh_shader;
 mod offscreen;
 mod pipeline;
 mod present_log;
+mod scissor_test;
 mod texels;
+mod texture_filter_modes;
 #[cfg(test)]
 mod texture_upload_tests;
 mod vertex_arrays;
@@ -428,7 +430,23 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     }
                     "glTexParameteri" => {
                         let id = ctx.texture_units.get(&ctx.active).copied().unwrap_or(0);
-                        ctx.parameters.insert((id, arg[1]), arg[2]);
+                        let current = texture_filter_modes::filters_from_params(
+                            ctx.parameters
+                                .get(&(id, texture_filter_modes::TEXTURE_MIN_FILTER))
+                                .copied(),
+                            ctx.parameters
+                                .get(&(id, texture_filter_modes::TEXTURE_MAG_FILTER))
+                                .copied(),
+                        );
+                        match texture_filter_modes::write(current, arg[1], arg[2]) {
+                            texture_filter_modes::Write::Accepted(filters) => {
+                                ctx.parameters.insert((id, arg[1]), filters.value_for(arg[1]));
+                            }
+                            texture_filter_modes::Write::InvalidEnum => ctx.fail(0x500),
+                            texture_filter_modes::Write::NotAFilter => {
+                                ctx.parameters.insert((id, arg[1]), arg[2]);
+                            }
+                        }
                     }
                     "glTexImage2D" => {
                         let ptr = mem.read_u64(a.sp).unwrap_or(0);
@@ -496,11 +514,14 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     }
                     "glViewport" => ctx.viewport = Some(std::array::from_fn(|i| arg[i] as i32)),
                     "glScissor" => {
-                        let rect = std::array::from_fn(|i| arg[i] as i32);
-                        if rect[2] < 0 || rect[3] < 0 {
-                            ctx.fail(0x501);
-                        } else {
-                            ctx.scissor = Some(rect);
+                        // GLES 2.0: a negative width or height is
+                        // GL_INVALID_VALUE and leaves the stored box unchanged.
+                        let rect: [i32; 4] = std::array::from_fn(|i| arg[i] as i32);
+                        match scissor_test::validate(rect[0], rect[1], rect[2], rect[3]) {
+                            Ok(box_) => {
+                                ctx.scissor = Some([box_.x, box_.y, box_.width, box_.height]);
+                            }
+                            Err(code) => ctx.fail(code),
                         }
                     }
                     "glClearColor" => {

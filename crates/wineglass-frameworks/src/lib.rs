@@ -30,10 +30,12 @@ mod foundation_data;
 mod foundation_format;
 mod foundation_http;
 mod foundation_nsblockoperation;
+mod foundation_nsbytecountformatter;
 mod foundation_nscache;
 mod foundation_nscharacterset;
 mod foundation_nscondition;
 mod foundation_nscountedset;
+mod foundation_nsdateformatter;
 mod foundation_nsformatter_base;
 mod foundation_nshashtable;
 mod foundation_nshttpurlresponse_headers;
@@ -50,6 +52,7 @@ mod foundation_nsmeasurement;
 mod foundation_nsmutableorderedset;
 mod foundation_nsnotificationcenter;
 mod foundation_nsnull;
+mod foundation_nsnumberformatter;
 mod foundation_nsoperationqueue;
 mod foundation_nsoutputstream;
 mod foundation_nspipe;
@@ -57,6 +60,7 @@ mod foundation_nspointerarray;
 mod foundation_nsport;
 mod foundation_nspredicate;
 mod foundation_nspropertylistserialization;
+mod foundation_nsregularexpression;
 mod foundation_nsrecursivelock;
 mod foundation_nsrunloop;
 mod foundation_nsscanner;
@@ -82,6 +86,16 @@ mod resource_phase_profile;
 mod streams;
 mod system_reachability;
 mod touch;
+mod uikit_calayer_geometry;
+mod uikit_uiappearance_proxy;
+mod uikit_uigesturerecognizer_long_press;
+mod uikit_uiimage_stretchable;
+mod uikit_uipagecontrol;
+mod uikit_uipasteboard_strings;
+mod uikit_uiscreen_brightness;
+mod uikit_uiscreen_scale;
+mod uikit_uisegmentedcontrol;
+mod uikit_uiuserinterfacestyle;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 pub use touch::{GuestTouch, GuestTouchCall, GuestTouchPhase};
@@ -308,8 +322,21 @@ pub struct FrameworkState {
     pub ui_action_contexts: HashMap<u64, u64>,
     /// `NSDecimalNumber` object id -> string representation.
     pub decimals: HashMap<u64, String>,
+    /// Interface-style model behind `overrideUserInterfaceStyle` / `traitCollection`.
+    ui_style: uikit_uiuserinterfacestyle::Styles,
+    /// Stretchable-image cap-inset model behind `UIImage` resizable selectors.
+    image_stretch: uikit_uiimage_stretchable::Stretchable,
+    /// `UIAppearance` proxy records.
+    appearance: uikit_uiappearance_proxy::AppearanceBook,
+    /// `UIScreen` brightness / software-dimming model.
+    screen_brightness: uikit_uiscreen_brightness::BrightnessState,
     /// `NSDate` object id -> Unix timestamp seconds (f64).
     pub dates: HashMap<u64, f64>,
+    /// `NSDateFormatter` object id -> formatter state.
+    pub date_formatters: std::collections::BTreeMap<u64, foundation_nsdateformatter::DateFormatter>,
+    /// `NSNumberFormatter` object id -> formatter state.
+    pub number_formatters:
+        std::collections::BTreeMap<u64, foundation_nsnumberformatter::NumberFormatter>,
     /// `NSURL` object id -> raw URL string.
     pub urls: HashMap<u64, String>,
     /// `NSURLRequest`/`NSMutableURLRequest` object id -> HttpRequest.
@@ -2043,6 +2070,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) =
+                        foundation_nsbytecountformatter::class_message(&mut g, &cls_name, &sel_name, a)
+                    {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsregularexpression::class_message(
+                        &mut g, &cls_name, &sel_name, &a.args,
+                    ) {
+                        return result;
+                    }
                     {
                         let FrameworkState {
                             objc,
@@ -2108,8 +2145,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             foundation_nsblockoperation::Reply::Value(v) => {
                                 return StubOutcome::Return(v)
                             }
-                            foundation_nsblockoperation::Reply::Missing
-                            | foundation_nsblockoperation::Reply::Start(_) => {
+                            foundation_nsblockoperation::Reply::Start(plan) => {
+                                return foundation_nsblockoperation::run_plan(plan, mem)
+                            }
+                            foundation_nsblockoperation::Reply::Missing => {
                                 return StubOutcome::Return(0)
                             }
                             foundation_nsblockoperation::Reply::NotHandled => {}
@@ -2221,6 +2260,21 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         ) {
                             return StubOutcome::Return(result);
                         }
+                    }
+                    if let Some(result) =
+                        uikit_uiappearance_proxy::class_message(&mut g, &cls_name, &sel_name, a, mem)
+                    {
+                        return result;
+                    }
+                    if let Some(result) =
+                        uikit_uiscreen_scale::class_message(&mut g, &cls_name, &sel_name, a, mem)
+                    {
+                        return result;
+                    }
+                    if let Some(result) = uikit_uipasteboard_strings::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
                     }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
@@ -2499,7 +2553,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return result;
                 }
                 if let Some(result) = foundation_nsoperationqueue::instance_message(
-                    &mut g, receiver, &sel_name, a,
+                    &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
                 }
@@ -2629,6 +2683,26 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 ) {
                     return result;
                 }
+                if let Some(result) = foundation_nsbytecountformatter::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsdateformatter::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsnumberformatter::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsregularexpression::instance_message(
+                    &mut g, receiver, &sel_name, &a.args,
+                ) {
+                    return result;
+                }
                 {
                     let FrameworkState {
                         objc,
@@ -2694,8 +2768,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         foundation_nsblockoperation::Reply::Value(v) => {
                             return StubOutcome::Return(v)
                         }
-                        foundation_nsblockoperation::Reply::Missing
-                        | foundation_nsblockoperation::Reply::Start(_) => {
+                        foundation_nsblockoperation::Reply::Start(plan) => {
+                            return foundation_nsblockoperation::run_plan(plan, mem)
+                        }
+                        foundation_nsblockoperation::Reply::Missing => {
                             return StubOutcome::Return(0)
                         }
                         foundation_nsblockoperation::Reply::NotHandled => {}
@@ -2853,6 +2929,56 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
                 if let Some(result) = bundle_file_manager::instance_message(&g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_calayer_geometry::instance_message(&mut g, receiver, &sel_name, a)
+                {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uiappearance_proxy::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uiimage_stretchable::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
+                    return result;
+                }
+                if let Some(result) = uikit_uiuserinterfacestyle::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uiscreen_scale::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uiscreen_brightness::instance_message(&mut g, receiver, &sel_name, a)
+                {
+                    return result;
+                }
+                if let Some(result) = uikit_uipasteboard_strings::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uipagecontrol::instance_message(&mut g, receiver, &sel_name, a)
+                {
+                    return result;
+                }
+                if let Some(result) =
+                    uikit_uisegmentedcontrol::instance_message(&mut g, receiver, &sel_name, a)
+                {
+                    return result;
+                }
+                if let Some(result) = uikit_uigesturerecognizer_long_press::instance_message(
+                    &mut g, receiver, &sel_name, a,
+                ) {
                     return result;
                 }
                 match sel_name.as_str() {
@@ -5572,6 +5698,12 @@ pub fn reset_session_module_state() {
     foundation_nsshadow::reset();
     foundation_nssortdescriptor::reset();
     foundation_nsmeasurement::reset();
+    uikit_calayer_geometry::reset();
+    uikit_uipagecontrol::reset();
+    uikit_uisegmentedcontrol::reset();
+    uikit_uiscreen_brightness::reset();
+    uikit_uigesturerecognizer_long_press::reset();
+    uikit_uipasteboard_strings::reset();
     foundation_nscharacterset::reset();
 }
 

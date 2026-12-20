@@ -29,6 +29,7 @@
 //! prove the Android output sink calls it; that wiring is the host integration
 //! described in the task log.
 
+#![allow(unexpected_cfgs)] // `wg_standalone_core` is a rustc --cfg, not a Cargo feature
 /// What the current audio-session category allows the Ring/Silent switch to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputPolicy {
@@ -513,4 +514,56 @@ mod tests {
         // A rejected category must not change the live policy.
         assert_eq!(parsed.policy(), OutputPolicy::SilencedBySilentSwitch);
     }
+}
+
+// ---- Bridge-facing integration -------------------------------------------
+//
+// Compiled only inside the crate. The mute state lives on the output stage the
+// PCM sink owns, so the silence decision made for a session property write is
+// the one the next output callback applies. `MuteState` is already `Copy` and
+// lock-free, which is what lets the callback resolve silence without taking the
+// session lock.
+
+#[cfg(not(wg_standalone_core))]
+use crate::FrameworkState;
+#[cfg(not(wg_standalone_core))]
+use wineglass_runtime::stubs::StubOutcome;
+
+/// `-[AVAudioSession isOutputMuted]`, from the live output stage.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_is_output_muted(g: &mut FrameworkState) -> StubOutcome {
+    let muted = g
+        .audio_bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.output_muted());
+    StubOutcome::Return(u64::from(muted))
+}
+
+/// `-[AVAudioSession setOutputMuted:]`: applies from the next output callback.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_set_output_muted(g: &mut FrameworkState, muted: bool) -> StubOutcome {
+    if let Some(bridge) = &g.audio_bridge {
+        bridge.set_output_muted(muted);
+    }
+    StubOutcome::Return(0)
+}
+
+/// Sync the bridge's switch policy with the category the guest selected, so a
+/// category change takes effect on the next buffer rather than at the next
+/// stream start. Returns false for a symbol Apple's table does not define.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_set_category(g: &mut FrameworkState, category: &str) -> bool {
+    match &g.audio_bridge {
+        Some(bridge) => bridge.set_output_category(category),
+        None => policy_for_category(category).is_some(),
+    }
+}
+
+/// One diagnostic line the first time a category obeys the switch and the host
+/// has no source for the switch position. The guest path calls this after a
+/// category change so the gap is visible in logcat, not silent.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_gate_line(g: &mut FrameworkState) -> Option<String> {
+    let bridge = g.audio_bridge.as_ref()?;
+    bridge.output_switch_gate()
 }

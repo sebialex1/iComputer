@@ -258,7 +258,8 @@ impl AppearanceBook {
     pub fn resolve(&self, class_chain: &[String], ancestors: &[String]) -> Vec<(Property, Value)> {
         let mut winners: Vec<(Property, Value, Rank)> = Vec::new();
         for record in &self.records {
-            let Some(class_depth) = class_chain.iter().position(|name| name == &record.class) else {
+            let Some(class_depth) = class_chain.iter().position(|name| name == &record.class)
+            else {
                 continue;
             };
             let outer = match scope_match(&record.scope, ancestors) {
@@ -425,7 +426,7 @@ mod guest {
 
     /// `+appearance` and the contained-in variants, answered for any `UIView`
     /// subclass because appearance proxies exist on every such class.
-    pub(super) fn class_message(
+    pub(crate) fn class_message(
         g: &mut FrameworkState,
         cls_name: &str,
         sel: &str,
@@ -446,7 +447,9 @@ mod guest {
             // scoped proxy cannot be built; returning nil and logging beats
             // returning an unscoped proxy that would restyle far too much.
             "appearanceWhenContainedInInstancesOfClasses:" | "appearanceWhenContainedIn:" => {
-                if let Some(line) = g.appearance.note_unsupported(sel, a.on_main_thread, a.call_site)
+                if let Some(line) =
+                    g.appearance
+                        .note_unsupported(sel, a.on_main_thread, a.call_site)
                 {
                     eprintln!("{line}");
                 }
@@ -459,7 +462,7 @@ mod guest {
     /// Setters sent to a proxy record values; nothing else on a proxy does
     /// anything, which is what `UIAppearance` documents (only appearance
     /// selectors participate).
-    pub(super) fn instance_message(
+    pub(crate) fn instance_message(
         g: &mut FrameworkState,
         receiver: u64,
         sel: &str,
@@ -469,7 +472,10 @@ mod guest {
         let class = g.objc.object_class(receiver)?.to_owned();
         let target_class = class.strip_suffix(PROXY_SUFFIX)?.to_owned();
         let Some((property, kind)) = Property::from_selector(sel) else {
-            if let Some(line) = g.appearance.note_unsupported(sel, a.on_main_thread, a.call_site) {
+            if let Some(line) = g
+                .appearance
+                .note_unsupported(sel, a.on_main_thread, a.call_site)
+            {
                 eprintln!("[wineglass:uiappearance] proxy class={target_class} {line}");
             }
             return Some(StubOutcome::Return(0));
@@ -480,7 +486,8 @@ mod guest {
                     // A nil or unknown colour argument sets nothing; say so
                     // rather than recording a fabricated colour.
                     if let Some(line) =
-                        g.appearance.note_unsupported(sel, a.on_main_thread, a.call_site)
+                        g.appearance
+                            .note_unsupported(sel, a.on_main_thread, a.call_site)
                     {
                         eprintln!("[wineglass:uiappearance] unresolved colour class={target_class} {line}");
                     }
@@ -491,7 +498,10 @@ mod guest {
             ValueKind::Scalar => Value::Scalar(f64::from_bits(a.fp[0]) as f32),
             ValueKind::Boolean => Value::Boolean(a.args[2] != 0),
         };
-        if g.appearance.record(&target_class, Vec::new(), property, value).is_none() {
+        if g.appearance
+            .record(&target_class, Vec::new(), property, value)
+            .is_none()
+        {
             eprintln!("[wineglass:uiappearance] record refused class={target_class} reason=limit");
         }
         Some(StubOutcome::Return(0))
@@ -570,7 +580,10 @@ mod guest {
                 view.corner_radius = styled.corner_radius;
                 view.clips_to_bounds = styled.clips_to_bounds;
             }
-            eprintln!("[wineglass:uiappearance] applied class={class} view={id:#x} ancestors={}", ancestors.len());
+            eprintln!(
+                "[wineglass:uiappearance] applied class={class} view={id:#x} ancestors={}",
+                ancestors.len()
+            );
         }
     }
 
@@ -620,8 +633,13 @@ mod tests {
     fn unqualified_appearance_reaches_the_view_and_its_subclasses() {
         let mut book = AppearanceBook::new();
         let red = Rgba(1.0, 0.0, 0.0, 1.0);
-        book.record("UIView", Vec::new(), Property::BackgroundColor, Value::Color(red))
-            .expect("recorded");
+        book.record(
+            "UIView",
+            Vec::new(),
+            Property::BackgroundColor,
+            Value::Color(red),
+        )
+        .expect("recorded");
 
         let mut styled = Styled::default();
         // A UILabel is not a UIView instance, but UIKit applies a superclass
@@ -642,10 +660,30 @@ mod tests {
     fn every_modelled_property_lands_on_its_own_field() {
         let mut book = AppearanceBook::new();
         let blue = Rgba(0.0, 0.0, 1.0, 1.0);
-        book.record("UILabel", Vec::new(), Property::TintColor, Value::Color(blue));
-        book.record("UILabel", Vec::new(), Property::TextColor, Value::Color(blue));
-        book.record("UILabel", Vec::new(), Property::CornerRadius, Value::Scalar(6.0));
-        book.record("UILabel", Vec::new(), Property::ClipsToBounds, Value::Boolean(true));
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::TintColor,
+            Value::Color(blue),
+        );
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::TextColor,
+            Value::Color(blue),
+        );
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::CornerRadius,
+            Value::Scalar(6.0),
+        );
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::ClipsToBounds,
+            Value::Boolean(true),
+        );
 
         let mut styled = Styled::default();
         book.apply(&label_chain(), &[], &mut styled);
@@ -722,7 +760,12 @@ mod tests {
         let mut book = AppearanceBook::new();
         let global = Rgba(0.1, 0.1, 0.1, 1.0);
         let scoped = Rgba(0.2, 0.2, 0.2, 1.0);
-        book.record("UILabel", Vec::new(), Property::TintColor, Value::Color(global));
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::TintColor,
+            Value::Color(global),
+        );
         book.record(
             "UILabel",
             chain(&["UIWindow"]),
@@ -738,8 +781,18 @@ mod tests {
         let mut book = AppearanceBook::new();
         let first = Rgba(0.3, 0.3, 0.3, 1.0);
         let second = Rgba(0.4, 0.4, 0.4, 1.0);
-        book.record("UILabel", Vec::new(), Property::TintColor, Value::Color(first));
-        book.record("UILabel", Vec::new(), Property::TintColor, Value::Color(second));
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::TintColor,
+            Value::Color(first),
+        );
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::TintColor,
+            Value::Color(second),
+        );
         let mut styled = Styled::default();
         book.apply(&label_chain(), &[], &mut styled);
         assert_eq!(styled.tint, second);
@@ -750,15 +803,29 @@ mod tests {
         let mut book = AppearanceBook::new();
         let from_view = Rgba(0.5, 0.0, 0.0, 1.0);
         let from_label = Rgba(0.0, 0.5, 0.0, 1.0);
-        book.record("UIView", Vec::new(), Property::BackgroundColor, Value::Color(from_view));
-        book.record("UILabel", Vec::new(), Property::BackgroundColor, Value::Color(from_label));
+        book.record(
+            "UIView",
+            Vec::new(),
+            Property::BackgroundColor,
+            Value::Color(from_view),
+        );
+        book.record(
+            "UILabel",
+            Vec::new(),
+            Property::BackgroundColor,
+            Value::Color(from_label),
+        );
         let mut styled = Styled::default();
         book.apply(&label_chain(), &[], &mut styled);
         assert_eq!(styled.background, from_label);
 
         // A plain UIView only sees the UIView record.
         let mut view = Styled::default();
-        book.apply(&chain(&["UIView", "UIResponder", "NSObject"]), &[], &mut view);
+        book.apply(
+            &chain(&["UIView", "UIResponder", "NSObject"]),
+            &[],
+            &mut view,
+        );
         assert_eq!(view.background, from_view);
     }
 
@@ -777,11 +844,21 @@ mod tests {
         let mut book = AppearanceBook::new();
         for _ in 0..MAX_RECORDS {
             assert!(book
-                .record("UIView", Vec::new(), Property::CornerRadius, Value::Scalar(1.0))
+                .record(
+                    "UIView",
+                    Vec::new(),
+                    Property::CornerRadius,
+                    Value::Scalar(1.0)
+                )
                 .is_some());
         }
         assert!(book
-            .record("UIView", Vec::new(), Property::CornerRadius, Value::Scalar(1.0))
+            .record(
+                "UIView",
+                Vec::new(),
+                Property::CornerRadius,
+                Value::Scalar(1.0)
+            )
             .is_none());
         assert_eq!(book.len(), MAX_RECORDS);
     }
@@ -811,7 +888,10 @@ mod tests {
             .note_unsupported("setTitleTextAttributes:forState:", true, 0x5001)
             .expect("first hit logs");
         assert!(first.contains("missing-API rank #1/1"), "{first}");
-        assert!(first.contains("UIAppearance setTitleTextAttributes:forState:"), "{first}");
+        assert!(
+            first.contains("UIAppearance setTitleTextAttributes:forState:"),
+            "{first}"
+        );
         assert!(first.contains("main=1"), "{first}");
         // Repeat calls count but do not re-log.
         assert!(book
@@ -822,3 +902,8 @@ mod tests {
         assert_eq!(book.missing_distinct(), 2);
     }
 }
+
+/// Dispatch entry points for `lib.rs`: `mod guest` is private, so the module
+/// re-exports the functions its message chains call.
+#[cfg(not(wg_standalone_core))]
+pub(super) use guest::{class_message, instance_message};

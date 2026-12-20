@@ -35,6 +35,7 @@
 //! The module has no crate dependencies, so its tests run standalone until the
 //! module is registered; the integration is requested in the T239 log.
 
+#![allow(unexpected_cfgs)] // `wg_standalone_core` is a rustc --cfg, not a Cargo feature
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -357,4 +358,51 @@ mod tests {
         assert_eq!(model.measured_xruns, Some(3));
         assert!(close(model.io_buffer_duration(), 256.0 / 44_100.0));
     }
+}
+
+// ---- Session integration --------------------------------------------------
+//
+// Compiled only inside the crate. The session's latency properties are answered
+// from the numbers this runtime really holds: the virtual route the session
+// reports, and whatever the host transport measured for the open output stream.
+// When nothing measured the hardware latency the model reports zero with a
+// ranked reason instead of a plausible constant.
+
+#[cfg(not(wg_standalone_core))]
+use crate::FrameworkState;
+#[cfg(not(wg_standalone_core))]
+use wineglass_runtime::stubs::StubOutcome;
+
+/// The session's timing inputs, assembled from real state only.
+#[cfg(not(wg_standalone_core))]
+fn model(g: &FrameworkState) -> LatencyModel {
+    let (rate, _channels, frames) = g.audio_session.route();
+    let mut model = LatencyModel {
+        sample_rate: f64::from(rate),
+        buffer_frames: frames,
+        active: g.audio_session.active,
+        measured_output_ms: None,
+        measured_xruns: None,
+    };
+    if let Some(bridge) = &g.audio_bridge {
+        model.measured_output_ms = bridge.output_latency_ms();
+        model.measured_xruns = Some(bridge.metrics().transport_underrun_frames as i64);
+    }
+    model
+}
+
+/// `-[AVAudioSession outputLatency]`: the host measurement, or zero plus one
+/// logged reason saying nothing measured it.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_output_latency(g: &mut FrameworkState) -> StubOutcome {
+    let report = model(g).output_latency();
+    StubOutcome::ReturnFloat(report.seconds.to_bits())
+}
+
+/// `-[AVAudioSession inputLatency]`: this runtime has no input path, so there is
+/// nothing to measure and the log says exactly that.
+#[cfg(not(wg_standalone_core))]
+pub(crate) fn session_input_latency(g: &mut FrameworkState) -> StubOutcome {
+    let report = model(g).input_latency();
+    StubOutcome::ReturnFloat(report.seconds.to_bits())
 }
