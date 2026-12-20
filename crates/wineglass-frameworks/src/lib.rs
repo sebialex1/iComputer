@@ -79,6 +79,7 @@ mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
 mod foundation_nsxmlparser;
 mod gles;
+mod matrix_defaults;
 mod nsdata_storage;
 mod objc_property;
 mod posix_bundle_io;
@@ -3760,7 +3761,15 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                     _ => {
                         let res = g.objc.dispatch(receiver, &sel_name, &a.args[2..]);
-                        StubOutcome::Return(res)
+                        // Unmodelled selector on a known object: answer the
+                        // documented Cocoa default (scalar getter 0, object
+                        // getter nil) instead of echoing the receiver handle.
+                        // `dispatch` still runs first so the unhandled-selector
+                        // log line is unchanged for every unmodelled call.
+                        match matrix_defaults::resolve(&sel_name, receiver) {
+                            Some(value) => StubOutcome::Return(value),
+                            None => StubOutcome::Return(res),
+                        }
                     }
                 }
             }),

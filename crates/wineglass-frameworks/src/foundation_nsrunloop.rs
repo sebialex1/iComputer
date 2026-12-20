@@ -865,6 +865,9 @@ fn dispatch_first(
         g.nsrunloop.note_missing("guest callback target has no IMP");
         return None;
     };
+    // A delivered one-shot timer is no longer valid; keep NSTimer's view of
+    // the run loop consistent with what was just delivered.
+    foundation_nstimer::note_delivered(g, argument);
     Some(StubOutcome::CallGuestWithArgs(
         imp,
         [target, selector, argument, 0, 0, 0, 0, 0],
