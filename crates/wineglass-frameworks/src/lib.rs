@@ -978,6 +978,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         }),
     );
     for name in [
+        "AudioComponentInstanceNew",
+        "AudioUnitInitialize",
         "AudioOutputUnitStop",
         "AudioUnitUninitialize",
         "AudioComponentInstanceDispose",
@@ -3448,14 +3450,14 @@ fn parse_guest_method_list(mem: &GuestMemory, ro: u64) -> Vec<(String, u64)> {
     for i in 0..count {
         let entry = bm + 8 + (i as u64) * entsize;
         let name_ptr = read_rel_or_abs(entry, mem);
-        let mut sel = mem.read_cstring(name_ptr, 256).unwrap_or_default();
-        if sel.is_empty() || !sel.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-            // Swift relative method lists point the name field at a
-            // selector-reference slot in __DATA; dereference it once.
-            if let Ok(slot) = mem.read_u64(name_ptr) {
-                sel = mem.read_cstring(mask48(slot), 256).unwrap_or_default();
-            }
-        }
+        // A selref pointer can itself look like a short ASCII string.
+        // Small-method flags determine whether to dereference its slot.
+        let selector = if entsize_and_flags & 0xc000_0000 == 0x8000_0000 {
+            mem.read_u64(name_ptr).map(mask48).unwrap_or(0)
+        } else {
+            name_ptr
+        };
+        let sel = mem.read_cstring(selector, 256).unwrap_or_default();
         if sel.is_empty() || !sel.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
             continue;
         }
@@ -3679,6 +3681,50 @@ pub fn sf_symbol_fallback_glyph(name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn small_method_list_flags_distinguish_direct_and_indirect_selectors() {
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.map_region(0x4000, 0x1000);
+        let ro = 0x1000;
+        let list = 0x1100;
+        let entry = list + 8;
+        let imp = 0x1700;
+        let text = 0x4141u64;
+        mem.write_u64(ro + 32, list).unwrap();
+        mem.write_u32(list + 4, 1).unwrap();
+        mem.write_u32(entry + 8, (imp - entry - 8) as u32).unwrap();
+        mem.write_bytes(text, b"actualSelector:\0").unwrap();
+        mem.write_u64(0x1200, text).unwrap();
+        mem.write_u32(entry, (0x1200 - entry) as u32).unwrap();
+        mem.write_u32(list, 0x8000000c).unwrap();
+        assert_eq!(
+            parse_guest_method_list(&mem, ro),
+            vec![("actualSelector:".to_owned(), imp)]
+        );
+        mem.write_u32(list, 0xc000000c).unwrap();
+        mem.write_u32(entry, (text - entry) as u32).unwrap();
+        assert_eq!(
+            parse_guest_method_list(&mem, ro),
+            vec![("actualSelector:".to_owned(), imp)]
+        );
+    }
+
+    #[test]
+    fn absent_audio_components_report_failure_without_touching_outputs() {
+        let mut registry = StubRegistry::with_builtins();
+        install_framework_stubs(&mut registry, Arc::new(Mutex::new(FrameworkState::new())));
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x1000);
+        mem.write_u64(0x1000, 73).unwrap();
+        for name in ["_AudioComponentInstanceNew", "_AudioUnitInitialize"] {
+            let result = registry.dispatch(name, [0, 0x1000, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem);
+            assert_eq!(result, Some(StubOutcome::Return((-50i32) as u32 as u64)));
+            assert_eq!(mem.read_u64(0x1000).unwrap(), 73);
+        }
+    }
+
     use super::*;
     use wineglass_runtime::{memory::GuestMemory, stubs::StubRegistry};
 
