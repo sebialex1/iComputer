@@ -24,6 +24,7 @@ mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
 mod inet;
 mod net_extra;
+mod os_dlopen_refusal;
 mod os_mach_timebase_info;
 mod procinfo;
 pub(crate) mod pthread_attrs;
@@ -1129,14 +1130,9 @@ impl StubRegistry {
             "getsectiondata",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
         );
-        self.register(
-            "dlopen",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let path = mem.read_cstring(a.args[0], 512).unwrap_or_default();
-                eprintln!("[wineglass:dlopen] dlopen({path:?}) -> not yet loaded (dynamic dylib chaining pending)");
-                StubOutcome::Return(0)
-            }),
-        );
+        // Documented dlopen refusal plus the per-thread dlerror condition; see
+        // stubs/os_dlopen_refusal.rs for the rules and their sources.
+        os_dlopen_refusal::install(self);
         self.register(
             "dlsym",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
@@ -1144,10 +1140,6 @@ impl StubRegistry {
                 eprintln!("[wineglass:dlsym] dlsym({sym:?}) -> NULL");
                 StubOutcome::Return(0)
             }),
-        );
-        self.register(
-            "dlerror",
-            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
         );
         // ---- heap stubs (shared bump + free-list allocator) ----
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
