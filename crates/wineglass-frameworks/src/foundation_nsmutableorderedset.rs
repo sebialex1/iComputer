@@ -204,7 +204,6 @@ impl OrderedSets {
     fn mutable(&mut self, set: u64) -> &mut Vec<Entry> {
         self.sets.entry(set).or_default()
     }
-
 }
 
 fn element_for<H: OrderedSetHost>(host: &H, object: u64) -> Element {
@@ -235,11 +234,7 @@ fn unsupported<H: OrderedSetHost>(
 }
 
 /// Objects held by an ordered-set-shaped argument, in order.
-fn other_objects<H: OrderedSetHost>(
-    host: &H,
-    sets: &OrderedSets,
-    other: u64,
-) -> Option<Vec<u64>> {
+fn other_objects<H: OrderedSetHost>(host: &H, sets: &OrderedSets, other: u64) -> Option<Vec<u64>> {
     if sets.is_ordered_set(other) {
         return Some(sets.member_objects(other));
     }
@@ -270,7 +265,9 @@ pub fn class_message<H: OrderedSetHost>(
             let object = host.alloc_object(CLASS);
             Some(object)
         }
-        "orderedSetWithCapacity:" | "orderedSetWithArray:" | "orderedSetWithOrderedSet:"
+        "orderedSetWithCapacity:"
+        | "orderedSetWithArray:"
+        | "orderedSetWithOrderedSet:"
         | "orderedSetWithSet:" => {
             let object = host.alloc_object(CLASS);
             let init = match selector {
@@ -334,12 +331,12 @@ pub fn instance_message<H: OrderedSetHost>(
         "lastObject" => Some(sets.entries(receiver).last().map_or(0, |e| e.object)),
         "objectAtIndex:" => {
             let entries = sets.entries(receiver);
-            match usize::try_from(index).ok().and_then(|i| entries.get(i)) {
+            match usize::try_from(argument).ok().and_then(|i| entries.get(i)) {
                 Some(entry) => Some(entry.object),
                 None => {
                     let line = sets
                         .missing
-                        .record_range(class, selector, index, entries.len());
+                        .record_range(class, selector, argument, entries.len());
                     host.log(&line);
                     Some(0)
                 }
@@ -366,8 +363,10 @@ pub fn instance_message<H: OrderedSetHost>(
             }
             let element = element_for(host, argument);
             if sets.position(receiver, &element).is_none() {
-                sets.mutable(receiver)
-                    .push(Entry { element, object: argument });
+                sets.mutable(receiver).push(Entry {
+                    element,
+                    object: argument,
+                });
             }
             Some(0)
         }
@@ -394,9 +393,7 @@ pub fn instance_message<H: OrderedSetHost>(
                 Ok(at) if at == count => insert(host, sets, class, receiver, argument, index),
                 Ok(at) if at < count => replace(host, sets, class, receiver, argument, index),
                 _ => {
-                    let line = sets
-                        .missing
-                        .record_range(class, selector, index, count);
+                    let line = sets.missing.record_range(class, selector, index, count);
                     host.log(&line);
                 }
             }
@@ -420,9 +417,7 @@ pub fn instance_message<H: OrderedSetHost>(
                     sets.mutable(receiver).remove(at);
                 }
                 None => {
-                    let line = sets
-                        .missing
-                        .record_range(class, selector, index, count);
+                    let line = sets.missing.record_range(class, selector, index, count);
                     host.log(&line);
                 }
             }
@@ -556,12 +551,7 @@ fn fresh_entries<H: OrderedSetHost>(host: &H, objects: &[u64]) -> Vec<Entry> {
 }
 
 /// Append every object in `objects` whose element is not already present.
-fn append_all<H: OrderedSetHost>(
-    host: &H,
-    sets: &mut OrderedSets,
-    set: u64,
-    objects: &[u64],
-) {
+fn append_all<H: OrderedSetHost>(host: &H, sets: &mut OrderedSets, set: u64, objects: &[u64]) {
     for object in objects {
         let element = element_for(host, *object);
         if sets.position(set, &element).is_none() {
@@ -593,7 +583,9 @@ fn insert<H: OrderedSetHost>(
     match usize::try_from(index) {
         Ok(at) if at <= count => sets.mutable(set).insert(at, Entry { element, object }),
         _ => {
-            let line = sets.missing.record_range(class, "insertObject:atIndex:", index, count);
+            let line = sets
+                .missing
+                .record_range(class, "insertObject:atIndex:", index, count);
             host.log(&line);
         }
     }
@@ -687,12 +679,7 @@ fn move_members<H: OrderedSetHost>(
 
 /// `intersectOrderedSet:`: keep the receiver's order, drop what is not in the
 /// other collection.
-fn intersect<H: OrderedSetHost>(
-    host: &H,
-    sets: &mut OrderedSets,
-    set: u64,
-    others: &[u64],
-) {
+fn intersect<H: OrderedSetHost>(host: &H, sets: &mut OrderedSets, set: u64, others: &[u64]) {
     let keep: Vec<Element> = others.iter().map(|o| element_for(host, *o)).collect();
     let entries = sets.entries(set).to_vec();
     let kept: Vec<Entry> = entries
@@ -703,12 +690,7 @@ fn intersect<H: OrderedSetHost>(
 }
 
 /// `minusOrderedSet:`: remove each object of the other collection if present.
-fn subtract<H: OrderedSetHost>(
-    host: &H,
-    sets: &mut OrderedSets,
-    set: u64,
-    others: &[u64],
-) {
+fn subtract<H: OrderedSetHost>(host: &H, sets: &mut OrderedSets, set: u64, others: &[u64]) {
     for object in others {
         let element = element_for(host, *object);
         if let Some(at) = sets.position(set, &element) {
@@ -816,7 +798,13 @@ mod tests {
     fn ordered(fake: &mut Fake, sets: &mut OrderedSets, objects: &[u64]) -> u64 {
         let array = fake.alloc_array(objects.to_vec());
         let set = fake.alloc_object(MUTABLE_CLASS);
-        instance_message(fake, sets, set, "initWithArray:", &[0, 0, array, 0, 0, 0, 0, 0]);
+        instance_message(
+            fake,
+            sets,
+            set,
+            "initWithArray:",
+            &[0, 0, array, 0, 0, 0, 0, 0],
+        );
         set
     }
 
@@ -864,7 +852,7 @@ mod tests {
         // the count.
         send(&mut fake, &mut sets, set, "insertObject:atIndex:", 0x14, 1);
         fake.text(0x14, "delta");
-        assert_eq!(members(&sets, set), vec![0x10, 0x12, 0x13]);
+        assert_eq!(members(&sets, set), vec![0x10, 0x14, 0x12, 0x13]);
     }
 
     #[test]
@@ -889,13 +877,28 @@ mod tests {
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12]);
         assert_eq!(send(&mut fake, &mut sets, set, "count", 0, 0), 2);
         // 0x11 has the same characters as 0x10, so it is found at index 0.
-        assert_eq!(send(&mut fake, &mut sets, set, "indexOfObject:", 0x11, 0), 0);
-        assert_eq!(send(&mut fake, &mut sets, set, "indexOfObject:", 0x13, 0), NOT_FOUND);
-        assert_eq!(send(&mut fake, &mut sets, set, "containsObject:", 0x12, 0), 1);
-        assert_eq!(send(&mut fake, &mut sets, set, "containsObject:", 0x13, 0), 0);
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "indexOfObject:", 0x11, 0),
+            0
+        );
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "indexOfObject:", 0x13, 0),
+            NOT_FOUND
+        );
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "containsObject:", 0x12, 0),
+            1
+        );
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "containsObject:", 0x13, 0),
+            0
+        );
         assert_eq!(send(&mut fake, &mut sets, set, "firstObject", 0, 0), 0x10);
         assert_eq!(send(&mut fake, &mut sets, set, "lastObject", 0, 0), 0x12);
-        assert_eq!(send(&mut fake, &mut sets, set, "objectAtIndex:", 1, 0), 0x12);
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "objectAtIndex:", 1, 0),
+            0x12
+        );
         assert_eq!(send(&mut fake, &mut sets, set, "objectAtIndex:", 2, 0), 0);
         assert!(fake
             .log
@@ -915,9 +918,23 @@ mod tests {
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12]);
         // Subscript form is documented as identical to insert: new member goes
         // in at the index, existing member is untouched.
-        send(&mut fake, &mut sets, set, "setObject:atIndexedSubscript:", 0x14, 0);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "setObject:atIndexedSubscript:",
+            0x14,
+            0,
+        );
         assert_eq!(members(&sets, set), vec![0x14, 0x10, 0x12]);
-        send(&mut fake, &mut sets, set, "setObject:atIndexedSubscript:", 0x10, 0);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "setObject:atIndexedSubscript:",
+            0x10,
+            0,
+        );
         assert_eq!(members(&sets, set), vec![0x14, 0x10, 0x12]);
         // setObject:atIndex: appends at the count, replaces below it.
         send(&mut fake, &mut sets, set, "setObject:atIndex:", 0x13, 3);
@@ -933,14 +950,35 @@ mod tests {
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12, 0x13]);
         // 0x12 is already a member at index 1, so replacing index 2 does
         // nothing (Foundation release note for iOS 5).
-        send(&mut fake, &mut sets, set, "replaceObjectAtIndex:withObject:", 0x12, 2);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "replaceObjectAtIndex:withObject:",
+            0x12,
+            2,
+        );
         assert_eq!(members(&sets, set), vec![0x10, 0x12, 0x13]);
         // A fresh object does replace in place, keeping the index.
         fake.text(0x14, "delta");
-        send(&mut fake, &mut sets, set, "replaceObjectAtIndex:withObject:", 0x14, 2);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "replaceObjectAtIndex:withObject:",
+            0x14,
+            2,
+        );
         assert_eq!(members(&sets, set), vec![0x10, 0x12, 0x14]);
         // Past the end is a range error and changes nothing.
-        send(&mut fake, &mut sets, set, "replaceObjectAtIndex:withObject:", 0x13, 3);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "replaceObjectAtIndex:withObject:",
+            0x13,
+            3,
+        );
         assert_eq!(members(&sets, set), vec![0x10, 0x12, 0x14]);
         assert!(fake.log.iter().any(|line| line
             .contains("range error NSMutableOrderedSet -replaceObjectAtIndex:withObject:")));
@@ -963,12 +1001,26 @@ mod tests {
         fake.text(0x14, "delta");
         send(&mut fake, &mut sets, set, "addObject:", 0x14, 0);
         fake.index_set(0x90, &[0, 2]);
-        send(&mut fake, &mut sets, set, "removeObjectsAtIndexes:", 0x90, 0);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "removeObjectsAtIndexes:",
+            0x90,
+            0,
+        );
         assert_eq!(members(&sets, set), vec![0x12, 0x14]);
 
         // An out-of-range index set leaves the set alone and says so.
         fake.index_set(0x91, &[0, 9]);
-        send(&mut fake, &mut sets, set, "removeObjectsAtIndexes:", 0x91, 0);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "removeObjectsAtIndexes:",
+            0x91,
+            0,
+        );
         assert_eq!(members(&sets, set), vec![0x12, 0x14]);
         assert!(fake
             .log
@@ -989,9 +1041,23 @@ mod tests {
         let mut fake = Fake::new();
         let mut sets = OrderedSets::new();
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12, 0x13]);
-        send(&mut fake, &mut sets, set, "exchangeObjectAtIndex:withObjectAtIndex:", 0, 2);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "exchangeObjectAtIndex:withObjectAtIndex:",
+            0,
+            2,
+        );
         assert_eq!(members(&sets, set), vec![0x13, 0x12, 0x10]);
-        send(&mut fake, &mut sets, set, "exchangeObjectAtIndex:withObjectAtIndex:", 0, 5);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "exchangeObjectAtIndex:withObjectAtIndex:",
+            0,
+            5,
+        );
         assert_eq!(members(&sets, set), vec![0x13, 0x12, 0x10]);
 
         // moveObjectsAtIndexes:toIndex: removes first, then inserts at the
@@ -999,13 +1065,27 @@ mod tests {
         // first.
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12, 0x13]);
         fake.index_set(0x92, &[2]);
-        send(&mut fake, &mut sets, set, "moveObjectsAtIndexes:toIndex:", 0x92, 0);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "moveObjectsAtIndexes:toIndex:",
+            0x92,
+            0,
+        );
         assert_eq!(members(&sets, set), vec![0x13, 0x10, 0x12]);
 
         // Moving {0,1} to 1 keeps their relative order after the removal.
         let set = ordered(&mut fake, &mut sets, &[0x10, 0x12, 0x13]);
         fake.index_set(0x93, &[0, 1]);
-        send(&mut fake, &mut sets, set, "moveObjectsAtIndexes:toIndex:", 0x93, 1);
+        send(
+            &mut fake,
+            &mut sets,
+            set,
+            "moveObjectsAtIndexes:toIndex:",
+            0x93,
+            1,
+        );
         assert_eq!(members(&sets, set), vec![0x13, 0x10, 0x12]);
     }
 
@@ -1136,14 +1216,42 @@ mod tests {
         let mut fake = Fake::new();
         let mut sets = OrderedSets::new();
         let set = ordered(&mut fake, &mut sets, &[0x10]);
-        assert_eq!(send(&mut fake, &mut sets, set, "sortedArrayUsingDescriptors:", 0, 0), 0);
-        assert_eq!(send(&mut fake, &mut sets, set, "sortedArrayUsingDescriptors:", 0, 0), 0);
-        assert_eq!(send(&mut fake, &mut sets, set, "reverseObjectEnumerator", 0, 0), 0);
-        assert!(fake.log[0].contains("missing API #1 NSMutableOrderedSet -sortedArrayUsingDescriptors: calls=1"));
-        assert!(fake.log[1].contains("missing API #1 NSMutableOrderedSet -sortedArrayUsingDescriptors: calls=2"));
+        assert_eq!(
+            send(
+                &mut fake,
+                &mut sets,
+                set,
+                "sortedArrayUsingDescriptors:",
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            send(
+                &mut fake,
+                &mut sets,
+                set,
+                "sortedArrayUsingDescriptors:",
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            send(&mut fake, &mut sets, set, "reverseObjectEnumerator", 0, 0),
+            0
+        );
+        assert!(fake.log[0]
+            .contains("missing API #1 NSMutableOrderedSet -sortedArrayUsingDescriptors: calls=1"));
+        assert!(fake.log[1]
+            .contains("missing API #1 NSMutableOrderedSet -sortedArrayUsingDescriptors: calls=2"));
         // The most-called selector ranks first in the summary.
         let summary = sets.missing_summary();
-        assert!(summary.contains("3 distinct, 3 calls"), "{summary}");
-        assert!(summary.contains("#1 {class} -sortedArrayUsingDescriptors: calls=2"), "{summary}");
+        assert!(summary.contains("2 distinct, 3 calls"), "{summary}");
+        assert!(
+            summary.contains("#1 -sortedArrayUsingDescriptors: calls=2"),
+            "{summary}"
+        );
     }
 }

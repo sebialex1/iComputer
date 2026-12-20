@@ -45,6 +45,7 @@ mod foundation_nskeyedunarchiver;
 mod foundation_nslock;
 mod foundation_nsmachport;
 mod foundation_nsmaptable;
+mod foundation_nsmutableorderedset;
 mod foundation_nsnotificationcenter;
 mod foundation_nsnull;
 mod foundation_nsoperationqueue;
@@ -373,6 +374,7 @@ pub struct FrameworkState {
     map_tables: HashMap<u64, Arc<Mutex<foundation_nsmaptable::Table>>>,
     hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
     stream_pairs: foundation_nsstream_pair::Pairs,
+    ordered_sets: foundation_nsmutableorderedset::OrderedSets,
     block_operations: foundation_nsblockoperation::Registry,
     block_op_missing: foundation_nsblockoperation::MissingLog,
     timers: foundation_nstimer::Timers,
@@ -1294,6 +1296,52 @@ impl foundation_nsblockoperation::DispatchHost for BlockOpCtx<'_> {
     }
 }
 
+/// Disjoint borrows of the framework fields ordered sets need.
+struct OrderedSetCtx<'a> {
+    objc: &'a mut ObjcRuntime,
+    strings: &'a HashMap<u64, String>,
+    decimals: &'a HashMap<u64, String>,
+    arrays: &'a mut HashMap<u64, Vec<u64>>,
+    log: &'a mut Vec<String>,
+}
+
+impl foundation_nsmutableorderedset::OrderedSetHost for OrderedSetCtx<'_> {
+    fn class_name(&self, object: u64) -> Option<&str> {
+        self.objc.object_class(object)
+    }
+    fn text_value(&self, object: u64) -> Option<&str> {
+        self.strings.get(&object).map(String::as_str)
+    }
+    fn decimal_value(&self, object: u64) -> Option<&str> {
+        self.decimals.get(&object).map(String::as_str)
+    }
+    fn array_elements(&self, object: u64) -> Option<&[u64]> {
+        self.arrays.get(&object).map(Vec::as_slice)
+    }
+    fn ordered_elements(&self, _object: u64) -> Option<&[u64]> {
+        // Owned by the registry itself; the module reads those directly.
+        None
+    }
+    fn set_elements(&self, _object: u64) -> Option<&[u64]> {
+        None
+    }
+    fn index_set_members(&self, _object: u64) -> Option<&[usize]> {
+        None
+    }
+    fn alloc_object(&mut self, class_name: &str) -> u64 {
+        self.objc.alloc_object(class_name)
+    }
+    fn alloc_array(&mut self, elements: Vec<u64>) -> u64 {
+        let id = self.objc.alloc_object("NSArray");
+        self.arrays.insert(id, elements);
+        id
+    }
+    fn log(&mut self, message: &str) {
+        eprintln!("[wineglass:nsorderedset] {message}");
+        self.log.push(message.to_string());
+    }
+}
+
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     {
         let st = state.clone();
@@ -2085,6 +2133,33 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    {
+                        let FrameworkState {
+                            objc,
+                            strings,
+                            decimals,
+                            arrays,
+                            log,
+                            ordered_sets,
+                            ..
+                        } = &mut *g;
+                        let mut ctx = OrderedSetCtx {
+                            objc,
+                            strings,
+                            decimals,
+                            arrays,
+                            log,
+                        };
+                        if let Some(result) = foundation_nsmutableorderedset::class_message(
+                            &mut ctx,
+                            ordered_sets,
+                            &cls_name,
+                            &sel_name,
+                            &a.args,
+                        ) {
+                            return StubOutcome::Return(result);
+                        }
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -2610,6 +2685,33 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
+                }
+                {
+                    let FrameworkState {
+                        objc,
+                        strings,
+                        decimals,
+                        arrays,
+                        log,
+                        ordered_sets,
+                        ..
+                    } = &mut *g;
+                    let mut ctx = OrderedSetCtx {
+                        objc,
+                        strings,
+                        decimals,
+                        arrays,
+                        log,
+                    };
+                    if let Some(result) = foundation_nsmutableorderedset::instance_message(
+                        &mut ctx,
+                        ordered_sets,
+                        receiver,
+                        &sel_name,
+                        &a.args,
+                    ) {
+                        return StubOutcome::Return(result);
+                    }
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
