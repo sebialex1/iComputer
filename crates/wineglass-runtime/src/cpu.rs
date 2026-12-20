@@ -39,7 +39,7 @@ use crate::memory::{GuestMemory, MemoryError};
 use crate::stubs::{ResolvedImport, StubOutcome, StubRegistry};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use performance::SlowCallbackReport;
 
@@ -78,6 +78,10 @@ pub enum ExecError {
     },
     StepLimit {
         max_steps: u64,
+        pc: u64,
+    },
+    CallbackDeadline {
+        timeout: Duration,
         pc: u64,
     },
     BadPc {
@@ -135,6 +139,9 @@ impl fmt::Display for ExecError {
             Self::StepLimit { max_steps, pc } => write!(
                 f,
                 "step limit {max_steps} exceeded at {pc:#x}"
+            ),
+            Self::CallbackDeadline { timeout, pc } => write!(
+                f, "callback exceeded its {} ms time budget at {pc:#x}", timeout.as_millis()
             ),
             Self::BadPc { pc } => write!(f, "guest pc reached unmapped/sentinel address 0x{pc:x}"),
             Self::Pthread(reason) => write!(f, "guest pthread: {reason}"),
@@ -297,7 +304,7 @@ pub struct Machine {
     pub memory: GuestMemory,
     pub stubs: StubRegistry,
     stub_range: std::ops::RangeInclusive<u64>,
-    stub_map: BTreeMap<u64, ResolvedImport>,
+    stub_map: BTreeMap<u64, std::sync::Arc<ResolvedImport>>,
     pub steps: u64,
     /// When true, log every executed instruction (debugging aid).
     pub trace: bool,
@@ -309,6 +316,9 @@ pub struct Machine {
     guest_callbacks: stub_callbacks::GuestCallbacks,
     tlv: tlv::ThreadLocals,
     next_thread_slice: u64,
+    fast_pair_probe: bool,
+    fast_scalar_fp_memory: bool,
+    fast_instruction_slice: bool,
 }
 
 impl Machine {
@@ -318,7 +328,10 @@ impl Machine {
         stubs: StubRegistry,
         resolved: Vec<ResolvedImport>,
     ) -> Self {
-        let stub_map: BTreeMap<_, _> = resolved.into_iter().map(|r| (r.stub_addr, r)).collect();
+        let stub_map: BTreeMap<_, _> = resolved
+            .into_iter()
+            .map(|r| (r.stub_addr, std::sync::Arc::new(r)))
+            .collect();
         Self {
             cpu,
             memory,
@@ -336,6 +349,12 @@ impl Machine {
             guest_callbacks: stub_callbacks::GuestCallbacks::default(),
             tlv: tlv::ThreadLocals::default(),
             next_thread_slice: 2048,
+            fast_pair_probe: std::env::var_os("WINEGLASS_FAST_PAIR_PROBE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_instruction_slice: std::env::var_os("WINEGLASS_FAST_INSTRUCTION_SLICE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         }
     }
 
@@ -384,7 +403,7 @@ impl Machine {
         if !self.stub_range.contains(&addr) {
             return None;
         }
-        self.stub_map.get(&addr)
+        self.stub_map.get(&addr).map(std::sync::Arc::as_ref)
     }
 
     /// Invoke a guest ARM64 function (e.g. a UIKit target-action IMP) and
@@ -409,6 +428,29 @@ impl Machine {
         fp_args: &[f64],
         max_steps: u64,
     ) -> Result<i64, ExecError> {
+        self.call_guest_callback_with_budget(fn_addr, args, fp_args, Some(max_steps), None)
+    }
+
+    /// Use a wall-clock watchdog instead of an instruction count for the outer callback.
+    /// This does not preempt a synchronous host operation that has not returned.
+    pub fn call_guest_callback_with_timeout(
+        &mut self,
+        fn_addr: u64,
+        args: &[u64],
+        fp_args: &[f64],
+        timeout: Duration,
+    ) -> Result<i64, ExecError> {
+        self.call_guest_callback_with_budget(fn_addr, args, fp_args, None, Some(timeout))
+    }
+
+    fn call_guest_callback_with_budget(
+        &mut self,
+        fn_addr: u64,
+        args: &[u64],
+        fp_args: &[f64],
+        max_steps: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> Result<i64, ExecError> {
         let saved = self.cpu.clone();
         self.cpu.pc = fn_addr;
         self.cpu.x[30] = EXIT_SENTINEL;
@@ -419,7 +461,10 @@ impl Machine {
             self.cpu.fp[i] = d.to_bits();
         }
         let start_steps = self.steps;
-        let result = self.run_to_exit(start_steps.saturating_add(max_steps));
+        let result = self.run_to_exit_with_budget(
+            max_steps.map(|limit| start_steps.saturating_add(limit)),
+            timeout,
+        );
         let fp_environment = self.cpu.fp_environment;
         self.cpu = saved;
         self.cpu.fp_environment = fp_environment;
@@ -450,35 +495,310 @@ impl Machine {
     }
 
     fn run_to_exit(&mut self, step_limit: u64) -> Result<i64, ExecError> {
-        let result = self.run_to_exit_inner(step_limit);
+        self.run_to_exit_with_budget(Some(step_limit), None)
+    }
+
+    fn run_to_exit_with_budget(
+        &mut self,
+        step_limit: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> Result<i64, ExecError> {
+        let result =
+            self.run_to_exit_inner(step_limit, timeout.map(|limit| (Instant::now(), limit)));
         if result.is_err() {
             self.unwind_active_guest_callbacks();
         }
         result
     }
 
-    fn run_to_exit_inner(&mut self, step_limit: u64) -> Result<i64, ExecError> {
+    // Fuse a compiler-generated zero-fill loop. Match every instruction and
+    // register dependency; never match guest addresses or a game identity.
+    fn try_bulk_zero_loop(&mut self, budget: u64) {
+        let _ = self.bulk_zero_loop(budget);
+    }
+
+    fn bulk_zero_loop(&mut self, budget: u64) -> Option<()> {
+        const BRANCH: u32 = 0x54ff_ff81; // B.NE -16
+        static ZERO: [u8; 4096 * 8] = [0; 4096 * 8];
+        if budget < 40
+            || self.trace
+            || self.instruction_observer.is_some()
+            || self.display_profile.is_some()
+            || self.active_has_guest_callback()
+        {
+            return None;
+        }
+        let pc = self.cpu.pc;
+        let code_end = pc.checked_add(20)?;
+        if self.memory.instruction(pc + 16).ok()? != BRANCH
+            || (0..5).any(|i| self.stub_for_addr(pc + i * 4).is_some())
+        {
+            return None;
+        }
+        let load = self.memory.instruction(pc).ok()?;
+        let store = self.memory.instruction(pc + 4).ok()?;
+        let add = self.memory.instruction(pc + 8).ok()?;
+        let cmp = self.memory.instruction(pc + 12).ok()?;
+        if load & 0xffc0_03e0 != 0xf940_03e0 // LDR Xbase,[SP,#imm]
+            || store & 0xffe0_fc1f != 0xf820_781f // STR XZR,[Xbase,Xindex,LSL #3]
+            || add & 0xffff_fc00 != 0x9100_0400 // ADD Xindex,Xindex,#1
+            || cmp & 0xffc0_001f != 0xf100_001f
+        // CMP Xindex,#imm
+        {
+            return None;
+        }
+        let base_r = load & 31;
+        let index_r = add & 31;
+        if base_r == 31
+            || index_r == 31
+            || base_r == index_r
+            || (store >> 5) & 31 != base_r
+            || (store >> 16) & 31 != index_r
+            || (add >> 5) & 31 != index_r
+            || (cmp >> 5) & 31 != index_r
+        {
+            return None;
+        }
+        let index = self.cpu.x[index_r as usize];
+        let limit = u64::from((cmp >> 10) & 4095);
+        let count = limit.checked_sub(index)?.min(budget / 5);
+        if count < 8 {
+            return None;
+        }
+        let slot = self
+            .cpu
+            .sp
+            .checked_add(u64::from((load >> 10) & 4095) * 8)?;
+        let slot_end = slot.checked_add(8)?;
+        let base = self.memory.read_u64(slot).ok()?;
+        let start = base.checked_add(index * 8)?;
+        let end = start.checked_add(count * 8)?;
+        // A store that changes the pointer or the loop instructions needs
+        // scalar execution. Likewise, leave individual memory faults to it.
+        if (start < slot_end && slot < end) || (start < code_end && pc < end) {
+            return None;
+        }
+        self.memory
+            .write_bytes(start, &ZERO[..(count * 8) as usize])
+            .ok()?;
+        let next = index + count;
+        self.cpu.x[base_r as usize] = base;
+        self.cpu.x[index_r as usize] = next;
+        self.cpu
+            .set_flags_sub(next, limit, next.wrapping_sub(limit), 64);
+        self.cpu.pc = if next == limit { code_end } else { pc };
+        self.steps += count * 5;
+        Some(())
+    }
+
+    // Fuse only complete nonmatching iterations of this ordinary compiler
+    // loop. Execute the actual matching iteration with the interpreter.
+    fn bulk_byte_scan(&mut self, budget: u64) -> Option<()> {
+        if budget < 48
+            || self.trace
+            || self.instruction_observer.is_some()
+            || self.display_profile.is_some()
+            || self.active_has_guest_callback()
+        {
+            return None;
+        }
+        let pc = self.cpu.pc;
+        let done = pc.checked_add(24)?;
+        if self.memory.instruction(pc + 20).ok()? != 0x54ff_ff61
+            || self.memory.instruction(pc + 8).ok()? != 0x5400_00a0
+            || (0..6).any(|i| self.stub_for_addr(pc + i * 4).is_some())
+        {
+            return None;
+        }
+        let load = self.memory.instruction(pc).ok()?;
+        let cmp = self.memory.instruction(pc + 4).ok()?;
+        let add = self.memory.instruction(pc + 12).ok()?;
+        let sub = self.memory.instruction(pc + 16).ok()?;
+        if load & 0xffff_fc00 != 0x3940_0000 // LDRB Wbyte,[Xptr]
+            || cmp & 0xffc0_001f != 0x7100_001f // CMP Wbyte,#imm
+            || add & 0xffff_fc00 != 0x9100_0400 // ADD Xptr,Xptr,#1
+            || sub & 0xffff_fc00 != 0xf100_0400
+        // SUBS Xcount,Xcount,#1
+        {
+            return None;
+        }
+        let byte_r = load & 31;
+        let ptr_r = (load >> 5) & 31;
+        let count_r = sub & 31;
+        if byte_r == 31
+            || ptr_r == 31
+            || count_r == 31
+            || byte_r == ptr_r
+            || byte_r == count_r
+            || ptr_r == count_r
+            || (cmp >> 5) & 31 != byte_r
+            || (sub >> 5) & 31 != count_r
+            || add & 31 != ptr_r
+            || (add >> 5) & 31 != ptr_r
+        {
+            return None;
+        }
+        let needle = u8::try_from((cmp >> 10) & 4095).ok()?;
+        let ptr = self.cpu.x[ptr_r as usize];
+        let count = self.cpu.x[count_r as usize];
+        let limit = count.min(budget / 6);
+        if limit < 8 {
+            return None;
+        }
+        let scanned = self
+            .memory
+            .find_byte(ptr, limit, 0, needle)
+            .ok()?
+            .unwrap_or(limit);
+        if scanned < 8 {
+            return None;
+        }
+        let next_ptr = ptr.checked_add(scanned)?;
+        self.cpu.x[byte_r as usize] = u64::from(self.memory.read_u8(next_ptr - 1).ok()?);
+        self.cpu.x[ptr_r as usize] = next_ptr;
+        let remaining = count - scanned;
+        self.cpu.x[count_r as usize] = remaining;
+        self.cpu.set_flags_sub(remaining + 1, 1, remaining, 64);
+        self.cpu.pc = if remaining == 0 { done } else { pc };
+        self.steps += scanned * 6;
+        Some(())
+    }
+
+    // In a diagnostic-free slice, thread callbacks and imports exit to the
+    // scalar loop. Keep the same decoder, memory checks and fresh fetches.
+    #[inline(never)]
+    fn try_unobserved_slice(&mut self, max_count: u32) -> Result<u32, ExecError> {
+        if self.trace
+            || self.instruction_observer.is_some()
+            || self.display_profile.is_some()
+            || !self.guest_callbacks.is_empty()
+        {
+            return Ok(0);
+        }
+        let mut done = 0;
+        while done < max_count {
+            let pc = self.cpu.pc;
+            if pc == EXIT_SENTINEL
+                || pc == stub_callbacks::CALLBACK_RETURN
+                || self.stub_range.contains(&pc)
+            {
+                break;
+            }
+            let lr = self.cpu.x[30];
+            let word = self
+                .memory
+                .instruction(pc)
+                .map_err(|error| ExecError::GuestMemoryFault { pc, lr, error })?;
+            // Existing bulk-loop fusions must retain their original bounds.
+            if matches!(word, 0x54ff_ff81 | 0x54ff_ff61) {
+                break;
+            }
+            self.steps += 1;
+            let next = pc.wrapping_add(4);
+            self.cpu.pc = next;
+            if let Err(e) = self.execute(word, pc, next) {
+                return Err(match e {
+                    ExecError::Memory(error) => ExecError::GuestMemoryFault { pc, lr, error },
+                    other => other,
+                });
+            }
+            if self.cpu.pc == 0
+                && pc != 0
+                && !self.memory.is_mapped(0, 4)
+                && self.stub_for_addr(0).is_none()
+            {
+                return Err(ExecError::GuestNullControlTransfer {
+                    source_pc: pc,
+                    word: self.memory.instruction(pc).ok(),
+                    error: Box::new(ExecError::GuestMemoryFault {
+                        pc: 0,
+                        lr: self.cpu.x[30],
+                        error: MemoryError::Unmapped { addr: 0, len: 4 },
+                    }),
+                });
+            }
+            done += 1;
+        }
+        Ok(done)
+    }
+
+    fn run_to_exit_inner(
+        &mut self,
+        step_limit: Option<u64>,
+        watchdog: Option<(Instant, Duration)>,
+    ) -> Result<i64, ExecError> {
+        let mut iterations = 0u32;
         loop {
-            let waiting = self.threads.main_waiting();
+            if let Some((started, timeout)) = watchdog {
+                if iterations % 1024 == 0 && started.elapsed() >= timeout {
+                    return Err(ExecError::CallbackDeadline {
+                        timeout,
+                        pc: self.cpu.pc,
+                    });
+                }
+                iterations = iterations.wrapping_add(1);
+            }
+            let mut waiting = self.threads.main_waiting();
             if waiting || self.steps >= self.next_thread_slice {
                 self.pump_pthreads()?;
                 self.next_thread_slice = self.steps.saturating_add(2048);
+                waiting = self.threads.main_waiting();
             }
-            if self.steps >= step_limit {
+            if let Some(max_steps) = step_limit.filter(|&limit| self.steps >= limit) {
                 return Err(ExecError::StepLimit {
-                    max_steps: step_limit,
+                    max_steps,
                     pc: self.cpu.pc,
                 });
             }
-            if self.threads.main_waiting() {
+            if waiting {
                 continue;
             }
+            if self.fast_instruction_slice {
+                // Stop at the same watchdog, scheduler, and explicit budget boundaries.
+                let watchdog_room = if watchdog.is_some() {
+                    1024 - (iterations.wrapping_sub(1) & 1023)
+                } else {
+                    64
+                };
+                let until = self.next_thread_slice.min(step_limit.unwrap_or(u64::MAX));
+                let count =
+                    u64::from(watchdog_room.min(64)).min(until.saturating_sub(self.steps)) as u32;
+                let done = self.try_unobserved_slice(count)?;
+                if done != 0 {
+                    if watchdog.is_some() {
+                        iterations = iterations.wrapping_add(done - 1);
+                    }
+                    if let Some(max_steps) = step_limit.filter(|&limit| self.steps >= limit) {
+                        return Err(ExecError::StepLimit {
+                            max_steps,
+                            pc: self.cpu.pc,
+                        });
+                    }
+                    continue;
+                }
+            }
+            let previous_pc = self.cpu.pc;
             if let Some(code) = self.step_with_memory_fault_pc()? {
+                if let Some((started, timeout)) = watchdog {
+                    if started.elapsed() >= timeout {
+                        return Err(ExecError::CallbackDeadline {
+                            timeout,
+                            pc: self.cpu.pc,
+                        });
+                    }
+                }
                 return Ok(code);
             }
-            if self.steps >= step_limit {
+            if self.cpu.pc.checked_add(16) == Some(previous_pc) {
+                let ceiling = step_limit.unwrap_or(u64::MAX).min(self.next_thread_slice);
+                self.try_bulk_zero_loop(ceiling.saturating_sub(self.steps));
+            } else if self.cpu.pc.checked_add(20) == Some(previous_pc) {
+                let ceiling = step_limit.unwrap_or(u64::MAX).min(self.next_thread_slice);
+                self.bulk_byte_scan(ceiling.saturating_sub(self.steps));
+            }
+            if let Some(max_steps) = step_limit.filter(|&limit| self.steps >= limit) {
                 return Err(ExecError::StepLimit {
-                    max_steps: step_limit,
+                    max_steps,
                     pc: self.cpu.pc,
                 });
             }
@@ -587,7 +907,12 @@ impl Machine {
         if pc == EXIT_SENTINEL {
             return Ok(Some(self.cpu.x[0] as i64));
         }
-        if let Some(res) = self.stub_for_addr(pc).cloned() {
+        if let Some(res) = self
+            .stub_range
+            .contains(&pc)
+            .then(|| self.stub_map.get(&pc).cloned())
+            .flatten()
+        {
             let call_site = self.cpu.x[30];
             // dispatch_fp records arguments even on a miss. A proven and
             // unhandled diagnostic marker must never take that path.
@@ -820,11 +1145,223 @@ impl Machine {
 
     #[inline]
     fn execute(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
+        if w & 0x3e00_0000 == 0x3800_0000 {
+            return self.execute_integer_memory(w);
+        }
+        if w & 0x3e00_0000 == 0x2800_0000 && self.fast_pair_probe {
+            return self.execute_integer_pair(w);
+        }
+        if w & 0xbe80_0000 == 0xbc00_0000
+            && self.fast_scalar_fp_memory
+            && Self::canonical_scalar_fp_memory(w)
+        {
+            return self.execute_fp_memory(w);
+        }
         use scalar_fp_route::ScalarFpRoute;
         match scalar_fp_route::scalar_fp_route(w) {
             ScalarFpRoute::Scalar => self.execute_fp(w, pc),
             ScalarFpRoute::Fused => self.execute_fp_fused(w, pc),
             ScalarFpRoute::Fallback => self.execute_legacy(w, pc, next),
+        }
+    }
+
+    fn execute_integer_pair(&mut self, w: u32) -> Result<(), ExecError> {
+        let opc = (w >> 30) & 0x3; // 00 = 32-bit, 10 = 64-bit
+        let mode = (w >> 23) & 0x3; // 01 post, 11 pre, 00 offset (bit24..23)
+        let load = ((w >> 22) & 1) == 1;
+        let imm7 = sign_extend(((w >> 15) & 0x7F) as i64, 7);
+        let rt2 = (w >> 10) & 0x1F;
+        let rn = (w >> 5) & 0x1F;
+        let rt = w & 0x1F;
+        let scale: i64 = if opc == 0b10 { 8 } else { 4 };
+        let offset = imm7 * scale;
+        let base = self.cpu.read_sp(rn);
+        let addr = match mode {
+            0b01 | 0b11 => {
+                if mode == 0b11 {
+                    base.wrapping_add(offset as u64)
+                } else {
+                    base
+                }
+            }
+            _ => base.wrapping_add(offset as u64),
+        };
+        if load {
+            // Only a fully validated combined read may skip the scalar pair.
+            // Otherwise retain exact fault address/width and ordered behavior.
+            let combined = if self.fast_pair_probe && matches!(opc, 0 | 2) {
+                if scale == 8 {
+                    self.memory.read_array::<16>(addr).ok().map(|bytes| {
+                        let packed = u128::from_le_bytes(bytes);
+                        (packed as u64, (packed >> 64) as u64)
+                    })
+                } else {
+                    self.memory.read_array::<8>(addr).ok().map(|bytes| {
+                        let packed = u64::from_le_bytes(bytes);
+                        (u64::from(packed as u32), packed >> 32)
+                    })
+                }
+            } else {
+                None
+            };
+            let (v1, v2) = match combined {
+                Some(pair) => pair,
+                None => (
+                    self.read_pair(addr, scale)?,
+                    self.read_pair(addr.wrapping_add(scale as u64), scale)?,
+                ),
+            };
+            self.cpu.write(rt, v1);
+            self.cpu.write(rt2, v2);
+            if mode == 0b01 {
+                self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
+            } else if mode == 0b11 {
+                self.cpu.write_sp(rn, addr);
+            }
+        } else {
+            let v1 = self.cpu.read(rt);
+            let v2 = self.cpu.read(rt2);
+            let combined = if self.fast_pair_probe && matches!(opc, 0 | 2) {
+                if scale == 8 {
+                    let packed = u128::from(v1) | (u128::from(v2) << 64);
+                    self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
+                } else {
+                    let packed = u64::from(v1 as u32) | (u64::from(v2 as u32) << 32);
+                    self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
+                }
+            } else {
+                false
+            };
+            // A rejected span wrote nothing. Scalar stores still commit the
+            // first lane even if the second lane faults on a separate mapping.
+            if !combined {
+                self.write_pair(addr, scale, v1)?;
+                self.write_pair(addr.wrapping_add(scale as u64), scale, v2)?;
+            }
+            if mode == 0b01 {
+                self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
+            } else if mode == 0b11 {
+                self.cpu.write_sp(rn, addr);
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_integer_memory(&mut self, w: u32) -> Result<(), ExecError> {
+        // LDR/STR register offset & unscaled/pre/post immediate:
+        // bits 29..24 = 111000 (bit21 distinguishes register-offset form)
+        if (w & 0x0100_0000) == 0 {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let rn = (w >> 5) & 0x1F;
+            let rt = w & 0x1F;
+            let width_bytes = 1usize << size_bits;
+            let base = self.cpu.read_sp(rn);
+            let addr = if ((w >> 21) & 1) == 1 {
+                let rm = (w >> 16) & 0x1F;
+                let option = (w >> 13) & 0x7;
+                let shift_amt = if ((w >> 12) & 1) == 1 { size_bits } else { 0 };
+                let idx = extend_reg(self.cpu.read(rm), option, 1) << shift_amt;
+                base.wrapping_add(idx)
+            } else {
+                let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                let mode = (w >> 10) & 0x3;
+                match mode {
+                    0b11 => base.wrapping_add(imm9 as u64), // pre-index
+                    0b01 => base,                           // post-index
+                    _ => base.wrapping_add(imm9 as u64),    // unscaled
+                }
+            };
+            self.load_or_store(addr, width_bytes, opc, rt)?;
+            if ((w >> 21) & 1) == 0 {
+                let mode = (w >> 10) & 0x3;
+                if mode == 0b01 || mode == 0b11 {
+                    let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                    self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
+                }
+            }
+            Ok(())
+        } else {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let rn = (w >> 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << size_bits);
+            let width_bytes = 1usize << size_bits;
+            self.load_or_store(addr, width_bytes, opc, rt)?;
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn canonical_scalar_fp_memory(w: u32) -> bool {
+        // Caller distinguishes the S/D single-register family with op=00/01.
+        w & 0x0100_0000 != 0 // unsigned immediate
+            || if w & 0x0020_0000 != 0 {
+                // Register offset requires mode 10 and a defined extension.
+                w & 0x4c00 == 0x4800
+            } else {
+                // Unscaled, post-index, or pre-index; mode 10 is reserved.
+                w & 0x0c00 != 0x0800
+            }
+    }
+
+    #[inline]
+    fn execute_fp_memory(&mut self, w: u32) -> Result<(), ExecError> {
+        // LDR/STR FP/SIMD unsigned immediate (B/H/S/D): bits 29..24 = 111101
+        if ((w >> 24) & 0x3F) == 0x3D {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let rn = (w >> 5) & 0x1F;
+            let rt = (w & 0x1F) as usize;
+            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
+                16 // Full Q register
+            } else {
+                1usize << size_bits
+            };
+            let shift = if width_bytes == 16 { 4 } else { size_bits };
+            let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << shift);
+            self.load_or_store_fp(addr, width_bytes, (opc & 1) == 1, rt)?;
+            return Ok(());
+        }
+        // LDR/STR FP/SIMD reg/unscaled/pre/post: bits 29..24 = 111100
+        {
+            let size_bits = (w >> 30) & 0x3;
+            let opc = (w >> 22) & 0x3;
+            let rn = (w >> 5) & 0x1F;
+            let rt = (w & 0x1F) as usize;
+            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
+                16
+            } else {
+                1usize << size_bits
+            };
+            let scale_shift = if width_bytes == 16 { 4 } else { size_bits };
+            let base = self.cpu.read_sp(rn);
+            let addr = if ((w >> 21) & 1) == 1 {
+                let rm = (w >> 16) & 0x1F;
+                let option = (w >> 13) & 0x7;
+                let shift_amt = if ((w >> 12) & 1) == 1 { scale_shift } else { 0 };
+                let idx = extend_reg(self.cpu.read(rm), option, 1) << shift_amt;
+                base.wrapping_add(idx)
+            } else {
+                let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                let mode = (w >> 10) & 0x3;
+                match mode {
+                    0b01 => base,
+                    _ => base.wrapping_add(imm9 as u64),
+                }
+            };
+            self.load_or_store_fp(addr, width_bytes, (opc & 1) == 1, rt)?;
+            if ((w >> 21) & 1) == 0 {
+                let mode = (w >> 10) & 0x3;
+                if mode == 0b01 || mode == 0b11 {
+                    let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
+                    self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
+                }
+            }
+            return Ok(());
         }
     }
 
@@ -1061,7 +1598,7 @@ impl Machine {
                 let width = if sf == 1 { 64 } else { 32 };
                 self.cpu.set_flags_sub(a, 0, r, width);
                 // set_flags_sub(a,0) gives C=1; correct for ANDS-style NZCV is
-                // N/Z from result, C/V cleared — adjust:
+                // N/Z from result, C/V cleared â€” adjust:
                 self.cpu.c = false;
                 self.cpu.v = false;
             }
@@ -1397,51 +1934,8 @@ impl Machine {
         if self.cpu.int_bitops(w).is_some() {
             return Ok(());
         }
-        // LDR/STR register offset & unscaled/pre/post immediate:
-        // bits 29..24 = 111000 (bit21 distinguishes register-offset form)
-        if ((w >> 24) & 0x3F) == 0x38 && ((w >> 26) & 1) == 0 {
-            let size_bits = (w >> 30) & 0x3;
-            let opc = (w >> 22) & 0x3;
-            let rn = (w >> 5) & 0x1F;
-            let rt = w & 0x1F;
-            let width_bytes = 1usize << size_bits;
-            let base = self.cpu.read_sp(rn);
-            let addr = if ((w >> 21) & 1) == 1 {
-                let rm = (w >> 16) & 0x1F;
-                let option = (w >> 13) & 0x7;
-                let shift_amt = if ((w >> 12) & 1) == 1 { size_bits } else { 0 };
-                let idx = extend_reg(self.cpu.read(rm), option, 1) << shift_amt;
-                base.wrapping_add(idx)
-            } else {
-                let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
-                let mode = (w >> 10) & 0x3;
-                match mode {
-                    0b11 => base.wrapping_add(imm9 as u64), // pre-index
-                    0b01 => base,                           // post-index
-                    _ => base.wrapping_add(imm9 as u64),    // unscaled
-                }
-            };
-            self.load_or_store(addr, width_bytes, opc, rt)?;
-            if ((w >> 21) & 1) == 0 {
-                let mode = (w >> 10) & 0x3;
-                if mode == 0b01 || mode == 0b11 {
-                    let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
-                    self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
-                }
-            }
-            return Ok(());
-        }
-        // LDR/STR unsigned immediate: bits 29..24 = 111001, V=0
-        if ((w >> 24) & 0x3F) == 0x39 && ((w >> 26) & 1) == 0 {
-            let size_bits = (w >> 30) & 0x3;
-            let opc = (w >> 22) & 0x3;
-            let imm12 = ((w >> 10) & 0xFFF) as u64;
-            let rn = (w >> 5) & 0x1F;
-            let rt = w & 0x1F;
-            let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << size_bits);
-            let width_bytes = 1usize << size_bits;
-            self.load_or_store(addr, width_bytes, opc, rt)?;
-            return Ok(());
+        if w & 0x3e00_0000 == 0x3800_0000 {
+            return self.execute_integer_memory(w);
         }
         // LDXP/LDAXP and STXP/STLXP for pairs of 64-bit registers.
         if w & 0xffff_0000 == 0xc87f_0000 || w & 0xffe0_0000 == 0xc820_0000 {
@@ -1507,49 +2001,8 @@ impl Machine {
             return Ok(());
         }
         // STP / LDP (pair): bits 29..25 = 10100
-        if ((w >> 25) & 0x1F) == 0b10100 {
-            let opc = (w >> 30) & 0x3; // 00 = 32-bit, 10 = 64-bit
-            let mode = (w >> 23) & 0x3; // 01 post, 11 pre, 00 offset (bit24..23)
-            let load = ((w >> 22) & 1) == 1;
-            let imm7 = sign_extend(((w >> 15) & 0x7F) as i64, 7);
-            let rt2 = (w >> 10) & 0x1F;
-            let rn = (w >> 5) & 0x1F;
-            let rt = w & 0x1F;
-            let scale: i64 = if opc == 0b10 { 8 } else { 4 };
-            let offset = imm7 * scale;
-            let base = self.cpu.read_sp(rn);
-            let addr = match mode {
-                0b01 | 0b11 => {
-                    if mode == 0b11 {
-                        base.wrapping_add(offset as u64)
-                    } else {
-                        base
-                    }
-                }
-                _ => base.wrapping_add(offset as u64),
-            };
-            if load {
-                let v1 = self.read_pair(addr, scale)?;
-                let v2 = self.read_pair(addr.wrapping_add(scale as u64), scale)?;
-                self.cpu.write(rt, v1);
-                self.cpu.write(rt2, v2);
-                if mode == 0b01 {
-                    self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
-                } else if mode == 0b11 {
-                    self.cpu.write_sp(rn, addr);
-                }
-            } else {
-                let v1 = self.cpu.read(rt);
-                let v2 = self.cpu.read(rt2);
-                self.write_pair(addr, scale, v1)?;
-                self.write_pair(addr.wrapping_add(scale as u64), scale, v2)?;
-                if mode == 0b01 {
-                    self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
-                } else if mode == 0b11 {
-                    self.cpu.write_sp(rn, addr);
-                }
-            }
-            return Ok(());
+        if w & 0x3e00_0000 == 0x2800_0000 {
+            return self.execute_integer_pair(w);
         }
         // LDR literal (64/32): 00 011000 imm19 Rt
         if (w & 0x3F00_0000) == 0x1800_0000 {
@@ -1580,59 +2033,8 @@ impl Machine {
             }
             return Ok(());
         }
-        // LDR/STR FP/SIMD unsigned immediate (B/H/S/D): bits 29..24 = 111101
-        if ((w >> 24) & 0x3F) == 0x3D {
-            let size_bits = (w >> 30) & 0x3;
-            let opc = (w >> 22) & 0x3;
-            let imm12 = ((w >> 10) & 0xFFF) as u64;
-            let rn = (w >> 5) & 0x1F;
-            let rt = (w & 0x1F) as usize;
-            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
-                16 // Full Q register
-            } else {
-                1usize << size_bits
-            };
-            let shift = if width_bytes == 16 { 4 } else { size_bits };
-            let addr = self.cpu.read_sp(rn).wrapping_add(imm12 << shift);
-            self.load_or_store_fp(addr, width_bytes, (opc & 1) == 1, rt)?;
-            return Ok(());
-        }
-        // LDR/STR FP/SIMD reg/unscaled/pre/post: bits 29..24 = 111100
-        if ((w >> 24) & 0x3F) == 0x3C {
-            let size_bits = (w >> 30) & 0x3;
-            let opc = (w >> 22) & 0x3;
-            let rn = (w >> 5) & 0x1F;
-            let rt = (w & 0x1F) as usize;
-            let width_bytes = if size_bits == 0 && (opc & 0b10) != 0 {
-                16
-            } else {
-                1usize << size_bits
-            };
-            let scale_shift = if width_bytes == 16 { 4 } else { size_bits };
-            let base = self.cpu.read_sp(rn);
-            let addr = if ((w >> 21) & 1) == 1 {
-                let rm = (w >> 16) & 0x1F;
-                let option = (w >> 13) & 0x7;
-                let shift_amt = if ((w >> 12) & 1) == 1 { scale_shift } else { 0 };
-                let idx = extend_reg(self.cpu.read(rm), option, 1) << shift_amt;
-                base.wrapping_add(idx)
-            } else {
-                let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
-                let mode = (w >> 10) & 0x3;
-                match mode {
-                    0b01 => base,
-                    _ => base.wrapping_add(imm9 as u64),
-                }
-            };
-            self.load_or_store_fp(addr, width_bytes, (opc & 1) == 1, rt)?;
-            if ((w >> 21) & 1) == 0 {
-                let mode = (w >> 10) & 0x3;
-                if mode == 0b01 || mode == 0b11 {
-                    let imm9 = sign_extend(((w >> 12) & 0x1FF) as i64, 9);
-                    self.cpu.write_sp(rn, base.wrapping_add(imm9 as u64));
-                }
-            }
-            return Ok(());
+        if w & 0x3e00_0000 == 0x3c00_0000 {
+            return self.execute_fp_memory(w);
         }
         // LDP / STP FP/SIMD (S/D pairs): bits 29..25 = 10110
         if ((w >> 25) & 0x1F) == 0b10110 {
@@ -2783,6 +3185,285 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 mod tests {
 
     #[test]
+    fn fast_pair_probe_matches_unsigned_lanes_faults_and_writeback() {
+        for program in [
+            vec![0xa9000c22, 0xa9401424], // STP X2,X3,[X1]; LDP X4,X5,[X1]
+            vec![0x29000c22, 0x29401424], // STP W2,W3,[X1]; LDP W4,W5,[X1]
+            vec![0xa8810c22, 0xa9ff1424], // STP post +16; LDP pre -16
+        ] {
+            for (base, regions) in [
+                (0x2200, [(0x2000, 0x1000), (0x3000, 0x1000)]),
+                (0x2ffc, [(0x2000, 0x2000), (0, 0)]), // legal unaligned cross-page
+                (0x2ff8, [(0x2000, 0x1000), (0x3000, 0x1000)]), // per-lane mappings
+                (0x2ff8, [(0x2000, 0x1000), (0, 0)]), // partial store fault
+                (0x2ffc, [(0x2000, 0x1000), (0, 0)]), // first-lane fault
+            ] {
+                let setup = |fast| {
+                    let mut memory = GuestMemory::new();
+                    memory.map_region(0x1000, 0x1000);
+                    for (at, size) in regions {
+                        memory.map_region(at, size)
+                    }
+                    for (i, &word) in program.iter().enumerate() {
+                        memory.write_u32(0x1000 + 4 * i as u64, word).unwrap()
+                    }
+                    let mut m = Machine::new(
+                        CpuState::new(0x1000, 0),
+                        memory,
+                        StubRegistry::new(),
+                        vec![],
+                    );
+                    m.fast_pair_probe = fast;
+                    m.cpu.x[1] = base;
+                    m.cpu.x[2] = 0x1234_5678_89ab_cdef;
+                    m.cpu.x[3] = 0x8776_6554_4332_2110;
+                    m.cpu.x[4] = u64::MAX;
+                    m.cpu.x[5] = u64::MAX;
+                    m.memory.reservation = Some((base + 8, 8));
+                    m
+                };
+                let (mut a, mut b) = (setup(false), setup(true));
+                for _ in 0..program.len() {
+                    let ra = a.step_with_memory_fault_pc();
+                    let rb = b.step_with_memory_fault_pc();
+                    assert_eq!(ra, rb, "base={base:#x} program={program:x?}");
+                    assert_eq!(a.cpu.x, b.cpu.x);
+                    assert_eq!(a.cpu.pc, b.cpu.pc);
+                    assert_eq!(a.steps, b.steps);
+                    assert_eq!(a.memory.reservation, b.memory.reservation);
+                    for (at, size) in regions {
+                        assert_eq!(
+                            a.memory.read_bytes(at, size as usize),
+                            b.memory.read_bytes(at, size as usize)
+                        );
+                    }
+                    if ra.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // On second-lane load failure, both destination registers must stay unchanged.
+        let mut a = machine_with_code(&[0xa9401424], 0x1000);
+        let mut b = machine_with_code(&[0xa9401424], 0x1000);
+        for m in [&mut a, &mut b] {
+            m.memory.map_region(0x100000, 8);
+            m.memory.write_u64(0x100000, 3).unwrap();
+            m.cpu.x[1] = 0x100000;
+            m.cpu.x[4] = 9;
+            m.cpu.x[5] = 11;
+        }
+        a.fast_pair_probe = false;
+        b.fast_pair_probe = true;
+        assert_eq!(a.step_with_memory_fault_pc(), b.step_with_memory_fault_pc());
+        assert_eq!(b.cpu.x[4..6], [9, 11]);
+    }
+
+    #[test]
+    fn fast_scalar_fp_memory_preserves_full_step_and_fault_state() {
+        for size in [0u32, 1, 2, 3] {
+            for op in [0u32, 1, 2, 3] {
+                for addr_bits in [
+                    0x100_1c00, 0x000_0000, 0x01f_f400, 0x000_8c00, 0x000_8800, 0x026_c800,
+                    0x026_e800, 0x026_d800, 0x026_5800, 0x026_2000,
+                ] {
+                    for base in [0x2ffc, 0x10ffc, 0x11000] {
+                        for rn in [1u32, 31] {
+                            let word =
+                                0x3c00_0000 | size << 30 | op << 22 | addr_bits | rn << 5 | 7;
+                            let setup = |enabled| {
+                                let mut m = machine_with_code(&[word, 0xd65f03c0], 0x1000);
+                                m.fast_scalar_fp_memory = enabled;
+                                m.cpu.x[1] = base;
+                                m.cpu.sp = base;
+                                m.cpu.x[6] = 4;
+                                m.cpu.fp[7] = 0xfedcb_a98765_43210;
+                                m.cpu.fp_hi[7] = 0x7654_3210_89ab_cdef;
+                                m.memory.write_bytes(0x2fd0, &[0x35; 96]).unwrap();
+                                m.memory.write_bytes(0x10fd0, &[0x51; 48]).unwrap();
+                                m
+                            };
+                            let mut a = setup(false);
+                            let mut b = setup(true);
+                            assert_eq!(
+                                format!("{:?}", a.step_with_memory_fault_pc()),
+                                format!("{:?}", b.step_with_memory_fault_pc()),
+                                "{word:#010x}"
+                            );
+                            assert_eq!(
+                                format!("{:?}", a.cpu),
+                                format!("{:?}", b.cpu),
+                                "{word:#010x}"
+                            );
+                            assert_eq!(a.steps, b.steps, "{word:#010x}");
+                            for (addr, len) in [(0x2fd0, 96), (0x10fd0, 48)] {
+                                assert_eq!(
+                                    a.memory.read_bytes(addr, len).unwrap(),
+                                    b.memory.read_bytes(addr, len).unwrap(),
+                                    "{word:#010x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(Machine::canonical_scalar_fp_memory(0xbc40_4520));
+        assert!(Machine::canonical_scalar_fp_memory(0xbc6c_6961));
+        assert!(!Machine::canonical_scalar_fp_memory(0xbc00_8800));
+    }
+
+    #[test]
+    fn bulk_byte_scan_stops_before_match_and_preserves_flags() {
+        let code = [
+            0x3940014c, 0x7100ed9f, 0x540000a0, 0x9100054a, 0xf100056b, 0x54ffff61, 0xd65f03c0,
+            0xd65f03c0,
+        ];
+        let setup = || {
+            let mut m = machine_with_code(&code, 0x1000);
+            let mut data = [b'x'; 128];
+            data[23] = b';';
+            m.memory.write_bytes(0x2ff0, &data).unwrap();
+            m.cpu.x[10] = 0x2ff0;
+            m.cpu.x[11] = data.len() as u64;
+            m
+        };
+        let mut fast = setup();
+        let mut scalar = setup();
+        for _ in 0..60 {
+            scalar.step().unwrap();
+        }
+        fast.bulk_byte_scan(65);
+        assert_eq!(fast.steps, 60);
+        assert_eq!(fast.cpu.x, scalar.cpu.x);
+        assert_eq!(fast.cpu.pc, scalar.cpu.pc);
+        assert_eq!(
+            (fast.cpu.n, fast.cpu.z, fast.cpu.c, fast.cpu.v),
+            (scalar.cpu.n, scalar.cpu.z, scalar.cpu.c, scalar.cpu.v)
+        );
+        fast.bulk_byte_scan(800);
+        for _ in 60..138 {
+            scalar.step().unwrap();
+        }
+        assert_eq!(fast.steps, 138);
+        assert_eq!(fast.cpu.x, scalar.cpu.x);
+        assert_eq!(fast.cpu.pc, 0x1000);
+        for _ in 0..3 {
+            fast.step().unwrap();
+            scalar.step().unwrap();
+        }
+        assert_eq!(fast.cpu.x, scalar.cpu.x);
+        assert_eq!(fast.cpu.pc, 0x101c);
+        assert!(fast.cpu.z);
+    }
+
+    #[test]
+    fn bulk_zero_loop_matches_scalar_and_honors_budget() {
+        let code = [
+            0xf94027ea, 0xf829795f, 0x91000529, 0xf104013f, 0x54ffff81, 0xd65f03c0,
+        ];
+        let setup = || {
+            let mut m = machine_with_code(&code, 0x1000);
+            m.cpu.sp = 0x2100;
+            m.memory.write_u64(0x2148, 0x2600).unwrap();
+            m.memory.write_bytes(0x2600, &[0xab; 2048]).unwrap();
+            m
+        };
+        let mut fast = setup();
+        let mut scalar = setup();
+        fast.try_bulk_zero_loop(51);
+        assert_eq!(fast.steps, 50, "only complete iterations may be batched");
+        for _ in 0..50 {
+            scalar.step().unwrap();
+        }
+        assert_eq!(fast.cpu.pc, scalar.cpu.pc);
+        assert_eq!(fast.cpu.x, scalar.cpu.x);
+        assert_eq!(fast.cpu.n, scalar.cpu.n);
+        assert_eq!(fast.cpu.z, scalar.cpu.z);
+        assert_eq!(fast.cpu.c, scalar.cpu.c);
+        assert_eq!(fast.cpu.v, scalar.cpu.v);
+        assert_eq!(
+            fast.memory.read_bytes(0x2600, 2048).unwrap(),
+            scalar.memory.read_bytes(0x2600, 2048).unwrap()
+        );
+        fast.try_bulk_zero_loop(1230);
+        assert_eq!(fast.steps, 1280);
+        assert_eq!(fast.cpu.pc, 0x1014);
+        assert!(fast.cpu.z);
+        assert_eq!(fast.memory.read_bytes(0x2600, 2048).unwrap(), vec![0; 2048]);
+    }
+
+    #[test]
+    fn bulk_zero_loop_preserves_exact_step_limit() {
+        let mut m = machine_with_code(
+            &[
+                0xf94027ea, 0xf829795f, 0x91000529, 0xf104013f, 0x54ffff81, 0xd65f03c0,
+            ],
+            0x1000,
+        );
+        m.cpu.sp = 0x2100;
+        m.memory.write_u64(0x2148, 0x2600).unwrap();
+        m.memory.write_bytes(0x2600, &[0xab; 2048]).unwrap();
+        assert!(matches!(
+            m.run_to_exit(63),
+            Err(ExecError::StepLimit {
+                max_steps: 63,
+                pc: 0x100c
+            })
+        ));
+        assert_eq!(m.steps, 63);
+        assert_eq!(m.cpu.x[9], 13);
+        assert_eq!(m.memory.read_u64(0x2600 + 12 * 8).unwrap(), 0);
+        assert_eq!(
+            m.memory.read_u64(0x2600 + 13 * 8).unwrap(),
+            0xabab_abab_abab_abab
+        );
+    }
+
+    #[test]
+    fn bulk_zero_loop_declines_aliases_unmapped_buffers_and_mutated_code() {
+        let mut m = machine_with_code(
+            &[
+                0xf94027ea, 0xf829795f, 0x91000529, 0xf104013f, 0x54ffff81, 0xd65f03c0,
+            ],
+            0x1000,
+        );
+        m.cpu.sp = 0x2100;
+        for base in [0x1000, 0x2100, 0xffff_ffff_ffff_fb00, 0x10f00] {
+            m.memory.write_u64(0x2148, base).unwrap();
+            assert!(m.bulk_zero_loop(1280).is_none());
+            assert_eq!(m.steps, 0);
+            assert_eq!(m.cpu.pc, 0x1000);
+            assert_eq!(m.memory.read_u64(0x2148).unwrap(), base);
+        }
+        m.memory.write_u64(0x2148, 0x2600).unwrap();
+        m.memory.write_u32(0x1004, 0xf829795e).unwrap(); // STR X30 instead of XZR
+        assert!(m.bulk_zero_loop(1280).is_none());
+        assert_eq!(m.steps, 0);
+    }
+
+    #[test]
+    fn callback_time_budget_stops_a_guest_loop_and_restores_caller() {
+        let mut m = machine_with_code(&[0x1400_0000, 0xd65f_03c0], 0x1000);
+        let pc = m.cpu.pc;
+        let timeout = Duration::from_millis(2);
+        assert!(matches!(
+            m.call_guest_callback_with_timeout(0x1000, &[], &[], timeout),
+            Err(ExecError::CallbackDeadline { pc: 0x1000, .. })
+        ));
+        assert_eq!(m.cpu.pc, pc);
+        assert_eq!(
+            m.call_guest_callback_with_timeout(0x1004, &[7], &[], Duration::from_secs(1))
+                .unwrap(),
+            7
+        );
+        assert!(matches!(
+            m.call_guest_callback(0x1000, &[], &[], 4),
+            Err(ExecError::StepLimit { .. })
+        ));
+    }
+
+    #[test]
     fn guest_nonlocal_jump_restores_registers_and_returns_nonzero() {
         let mut mem = GuestMemory::new();
         mem.map_region(0x1000, 0x3000);
@@ -3590,3 +4271,6 @@ mod tests {
         assert_eq!(out2.exit_code, -2);
     }
 }
+
+#[cfg(test)]
+mod slice_dispatch_tests;

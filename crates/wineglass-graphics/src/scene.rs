@@ -71,10 +71,22 @@ pub struct Vertex {
 pub struct Draw {
     pub vertices: Vec<Vertex>,
     pub texture: Option<std::sync::Arc<Texture>>,
+    /// A GPU view generated on the window device. texture remains the fallback
+    /// for host registration failure, device change or non-window consumers.
+    pub resident: Option<std::sync::Arc<crate::resident_present::ResidentGuestImage>>,
     /// Snapshot from the guest draw, unaffected by later texture parameters.
     pub sampler: Option<TextureSampler>,
     /// Color-only line draws using GLES SRC_ALPHA, ONE.
     pub additive: bool,
+}
+
+impl Draw {
+    /// Resolve a CPU image only for a consumer that cannot use the resident view.
+    pub fn cpu_texture(&self) -> Option<&std::sync::Arc<Texture>> {
+        self.texture
+            .as_ref()
+            .or_else(|| self.resident.as_ref()?.cpu_fallback())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

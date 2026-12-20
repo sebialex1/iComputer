@@ -181,7 +181,7 @@ pub struct AppContainer {
     pub hidden: bool,
     pub id: String,
     pub root: std::path::PathBuf,
-    pub files: std::collections::BTreeMap<String, Vec<u8>>,
+    pub files: std::collections::BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl AppContainer {
@@ -1608,7 +1608,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             let started = g.resource_phase_profile.start(kind);
                             let data = g.container.as_ref().and_then(|c| c.files.get(name));
                             let input_bytes = data.map_or(0, |d| d.len() as u64);
-                            let value = data.and_then(|d| plist::Value::from_reader(std::io::Cursor::new(d)).ok());
+                            let value = data.and_then(|d| plist::Value::from_reader(std::io::Cursor::new(d.as_slice())).ok());
                             eprintln!("[bundle] plist {name:?} loaded={}", value.is_some());
                             let result = value.map_or(0, |v| g.plist_object(&v));
                             g.resource_phase_profile.record(kind, started, input_bytes, 0, result != 0);
@@ -3898,7 +3898,7 @@ mod tests {
                 hidden: false,
                 id: "org.example.assets".into(),
                 root: "does-not-exist-on-host".into(),
-                files: [("art/panel-hd.png".into(), vec![42])]
+                files: [("art/panel-hd.png".into(), Arc::new(vec![42]))]
                     .into_iter()
                     .collect(),
             });
@@ -4400,4 +4400,11 @@ mod tests {
             Some(StubOutcome::Return(0))
         );
     }
+}
+
+/// Bind an optional surface-compatible Vulkan producer only to the live guest worker.
+pub fn set_live_resident_gpu(
+    presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
+) {
+    gles::set_live_resident_gpu(presenter);
 }

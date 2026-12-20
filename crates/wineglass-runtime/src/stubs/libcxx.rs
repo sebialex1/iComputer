@@ -48,6 +48,56 @@ fn short_repr(data: &[u8]) -> Option<[u8; 24]> {
     Some(inline)
 }
 
+/// Snapshot only the requested bytes before writing a potentially aliased
+/// destination. Construction never owns the previous destination contents.
+fn construct_substring(
+    mem: &mut GuestMemory,
+    heap: &Mutex<HeapState>,
+    dst: u64,
+    src: u64,
+    pos: u64,
+    count: u64,
+) -> Option<()> {
+    let source = mem.read_array::<24>(src).ok()?;
+    if source[23] & 128 == 0 {
+        let len = u64::from(source[23]);
+        if len > 22 || pos > len {
+            return None;
+        }
+        let end = pos + count.min(len - pos);
+        let repr = short_repr(&source[pos as usize..end as usize])?;
+        return mem.write_bytes(dst, &repr).ok();
+    }
+    let base = u64::from_le_bytes(source[..8].try_into().unwrap());
+    let len = u64::from_le_bytes(source[8..16].try_into().unwrap());
+    // Keep the original full-range check even when the slice is empty.
+    if len > HEAP_SIZE || pos > len || (len != 0 && !mem.is_mapped(base, len)) {
+        return None;
+    }
+    let take = count.min(len - pos) as usize;
+    let addr = base.checked_add(pos)?;
+    if take <= 22 {
+        let mut repr = [0; 24];
+        if take != 0 {
+            if mem.fast_string_paths {
+                mem.read_into(addr, &mut repr[..take]).ok()?;
+            } else if len - pos >= 22 {
+                let bytes = mem.read_array::<22>(addr).ok()?;
+                repr[..take].copy_from_slice(&bytes[..take]);
+            } else {
+                let tail = mem.read_bytes(addr, take).ok()?;
+                repr[..take].copy_from_slice(&tail);
+            }
+        }
+        repr[23] = take as u8;
+        return mem.write_bytes(dst, &repr).ok();
+    }
+    let data = mem.read_bytes(addr, take).ok()?;
+    // Preserve the old constructor's empty destination on allocation failure.
+    mem.write_bytes(dst, &[0; 24]).ok()?;
+    assign(mem, &mut heap.lock().unwrap(), dst, &data)
+}
+
 fn assign(mem: &mut GuestMemory, heap: &mut HeapState, obj: u64, data: &[u8]) -> Option<()> {
     let old = mem.read_bytes(obj, 24).ok()?;
     let mut b = [0; 24];
@@ -486,9 +536,25 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
             }),
         );
     }
+    {
+        let h = heap.clone();
+        reg.register(
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_",
+            stub_handler(move |a, mem, _| {
+                let [dst, src, pos, count, ..] = a.args;
+                if construct_substring(mem, &h, dst, src, pos, count).is_some() {
+                    return StubOutcome::Return(dst);
+                }
+                eprintln!(
+                    "[libc++] invalid string or allocation failure at {:#x}",
+                    a.call_site
+                );
+                StubOutcome::Return(0)
+            }),
+        );
+    }
     for op in [
         "aSERKS5_",
-        "C2ERKS5_mmRKS4_",
         "D1Ev",
         "6assignEPKc",
         "6assignEPKcm",
@@ -534,11 +600,6 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                         };
                         data.splice(pos..end, addition);
                         Some(data)
-                    }),
-                    "C2ERKS5_mmRKS4_" => read(mem, src).and_then(|v| {
-                        let suffix = v.get(n as usize..)?;
-                        mem.write_bytes(dst, &[0; 24]).ok()?;
-                        Some(suffix[..suffix.len().min(a.args[3] as usize)].to_vec())
                     }),
                     "D1Ev" => Some(Vec::new()),
                     "aSERKS5_" => read(mem, src),
@@ -786,5 +847,113 @@ mod resize_tests {
             Some(StubOutcome::Exit(134))
         );
         assert_eq!(mem.read_bytes(OBJECT, 24).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod substring_tests {
+    use super::*;
+    const SRC: u64 = 0x1000;
+    const DST: u64 = 0x1080;
+    fn fixture() -> (GuestMemory, Mutex<HeapState>) {
+        let mut mem = GuestMemory::new();
+        mem.map_region(SRC, 0x1000);
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        (mem, Mutex::new(HeapState::new()))
+    }
+
+    #[test]
+    fn substring_copies_requested_bytes_and_preserves_binary_data() {
+        let (mut mem, heap) = fixture();
+        let data: Vec<u8> = (0..9000).map(|i| i as u8).collect();
+        assign(&mut mem, &mut heap.lock().unwrap(), SRC, &data).unwrap();
+        let source = mem.read_u64(SRC).unwrap();
+        let mut registry = StubRegistry::with_builtins();
+        const SYMBOL: &str =
+            "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_";
+        let call = |r: &mut StubRegistry, m: &mut GuestMemory, p, n| {
+            r.dispatch(SYMBOL, [DST, SRC, p, n, 0, 0, 0, 0], 0, 0, 0, m)
+        };
+        assert_eq!(
+            call(&mut registry, &mut mem, 4090, 22),
+            Some(StubOutcome::Return(DST))
+        );
+        assert_eq!(read(&mem, DST).unwrap(), &data[4090..4112]);
+        // Use the fixture's shared heap for allocating another long string.
+        assert_eq!(
+            construct_substring(&mut mem, &heap, DST, SRC, 8975, u64::MAX),
+            Some(())
+        );
+        assert_eq!(read(&mem, DST).unwrap(), &data[8975..]);
+        let result = mem.read_u64(DST).unwrap();
+        assert_ne!(source, result);
+        assert_eq!(mem.read_u8(result + 25).unwrap(), 0);
+        assert_eq!(read(&mem, SRC).unwrap(), data);
+        assert_eq!(
+            call(&mut registry, &mut mem, 9001, 0),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(mem.read_u64(DST).unwrap(), result);
+        heap.lock().unwrap().free(result);
+        assert_eq!(
+            call(&mut registry, &mut mem, 9000, u64::MAX),
+            Some(StubOutcome::Return(DST))
+        );
+        assert_eq!(mem.read_array::<24>(DST).unwrap(), [0; 24]);
+    }
+
+    #[test]
+    fn substring_alias_and_invalid_ranges_preserve_original_behavior() {
+        let (mut mem, heap) = fixture();
+        let data = [b'A', 0, 0xff, b'Z'];
+        mem.write_bytes(SRC, &short_repr(&data).unwrap()).unwrap();
+        assert_eq!(
+            construct_substring(&mut mem, &heap, SRC + 2, SRC, 1, 3),
+            Some(())
+        );
+        assert_eq!(read(&mem, SRC + 2).unwrap(), &data[1..]);
+
+        mem.write_bytes(SRC, &[0; 24]).unwrap();
+        mem.write_u64(SRC, 0x1ffc).unwrap();
+        mem.write_u64(SRC + 8, 24).unwrap();
+        mem.write_u64(SRC + 16, (1 << 63) | 32).unwrap();
+        mem.write_bytes(DST, &[0x55; 24]).unwrap();
+        assert_eq!(construct_substring(&mut mem, &heap, DST, SRC, 0, 1), None);
+        assert_eq!(construct_substring(&mut mem, &heap, DST, SRC, 24, 0), None);
+        assert_eq!(mem.read_array::<24>(DST).unwrap(), [0x55; 24]);
+    }
+
+    #[test]
+    fn short_result_from_long_string_preserves_binary_tail_sparse_bytes_and_aliases() {
+        for tail in 0..=23_u64 {
+            for count in [0, 1, 4, 12, 22, u64::MAX] {
+                for dst_case in 0..3 {
+                    let cases = [false, true].map(|fast| {
+                        let (mut mem, heap) = fixture();
+                        mem.fast_string_paths = fast;
+                        let addr = 0x4000;
+                        mem.map_region(addr, 0x1010);
+                        let raw = [0xff, 0x00, 0xd3, 0x0d].repeat(8);
+                        let base = addr + 0xfe8;
+                        mem.write_u64(SRC, base).unwrap();
+                        mem.write_u64(SRC + 8, 40).unwrap();
+                        mem.write_u64(SRC + 16, (1 << 63) | 64).unwrap();
+                        mem.write_bytes(base, &raw).unwrap();
+                        let dst = [DST, SRC, base + 4][dst_case];
+                        let result =
+                            construct_substring(&mut mem, &heap, dst, SRC, 40 - tail, count);
+                        (
+                            result,
+                            mem.read_bytes(dst, 24).ok(),
+                            mem.read_bytes(base, 40).ok(),
+                        )
+                    });
+                    assert_eq!(
+                        cases[0], cases[1],
+                        "tail={tail} count={count} dst={dst_case}"
+                    );
+                }
+            }
+        }
     }
 }

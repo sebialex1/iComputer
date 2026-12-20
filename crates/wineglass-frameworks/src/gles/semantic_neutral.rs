@@ -1,6 +1,6 @@
 //! Conservative proof for a neutral ES 1.00 texture composite.
 //! This is not a GLSL compiler: it only lowers when every effect branch
-//! is demonstrably inactive and the surviving program is a texture sample.
+//! is demonstrably inactive or matched to an exact supported operation.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,6 +21,10 @@ pub(super) struct Proof {
     pub(super) uv: String,
     pub(super) sampler: String,
     guards: Vec<Guard>,
+    shock_line_guard: Option<usize>,
+    hue_identity_guard: Option<usize>,
+    chromatic_guard: Option<usize>,
+    invert_color_guard: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +39,7 @@ enum Type {
 enum Global {
     Uniform(Type),
     Varying(Type),
+    BoundedConstVec3,
     Other,
 }
 
@@ -139,14 +144,132 @@ impl Guard {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BlockerState {
+    DefinitelyActive,
+    NeutralityIndeterminate,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GuardBlocker<'a> {
+    branch: usize,
+    state: BlockerState,
+    uniforms: Vec<&'a str>,
+}
+
+impl Guard {
+    fn names<'a>(&'a self, out: &mut Vec<&'a str>) {
+        fn scalar<'a>(s: &'a Scalar, out: &mut Vec<&'a str>) {
+            if let Scalar::Uniform { name, .. } = s {
+                if out.len() < 8 && !out.contains(&name.as_str()) {
+                    out.push(name);
+                }
+            }
+        }
+        match self {
+            Self::Bool(s) => scalar(s, out),
+            Self::Compare(a, _, b) => {
+                scalar(a, out);
+                scalar(b, out);
+            }
+            Self::Not(g) => g.names(out),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.names(out);
+                b.names(out);
+            }
+        }
+    }
+}
+
 impl Proof {
+    /// For an opt-in rejection trace only. This never approves an effect or
+    /// feeds a decision back into the renderer.
+    pub(super) fn unsupported_guard_report<'a>(
+        &'a self,
+        mut read: impl FnMut(&str, bool, usize) -> Option<Uniform>,
+    ) -> (Vec<GuardBlocker<'a>>, usize) {
+        let mut blockers = Vec::new();
+        let mut omitted = 0;
+        for (i, guard) in self.guards.iter().enumerate() {
+            if self.shock_line_guard == Some(i)
+                || self.chromatic_guard == Some(i)
+                || self.inactive_or_identity(i, guard, &mut read)
+            {
+                continue;
+            }
+            if blockers.len() >= 8 {
+                omitted += 1;
+                continue;
+            }
+            let state = if guard.evaluate(&mut read) == Some(true) {
+                BlockerState::DefinitelyActive
+            } else {
+                BlockerState::NeutralityIndeterminate
+            };
+            let mut uniforms = Vec::new();
+            guard.names(&mut uniforms);
+            blockers.push(GuardBlocker {
+                branch: i,
+                state,
+                uniforms,
+            });
+        }
+        (blockers, omitted)
+    }
+    fn inactive_or_identity(
+        &self,
+        i: usize,
+        guard: &Guard,
+        read: &mut impl FnMut(&str, bool, usize) -> Option<Uniform>,
+    ) -> bool {
+        if guard.evaluate(read) == Some(false) {
+            return true;
+        }
+        if self.hue_identity_guard != Some(i) {
+            return false;
+        }
+        let scalar = |x: Option<Uniform>, want| matches!(x,Some(Uniform::Float(v,1)) if v[0]==want);
+        scalar(read("_hueShiftCosA", false, 1), 1.) && scalar(read("_hueShiftSinA", false, 1), 0.)
+    }
+
+    pub(super) fn uv_effects_supported(
+        &self,
+        mut read: impl FnMut(&str, bool, usize) -> Option<Uniform>,
+    ) -> bool {
+        let backend_order = !matches!((self.chromatic_guard, self.invert_color_guard),
+            (Some(chromatic), Some(invert)) if chromatic >= invert);
+        let invert_values = !self.has_invert_color()
+            || matches!(read("_invertColorValue", false, 4), Some(Uniform::Float(v, 4))
+                if v.into_iter().all(f32::is_finite));
+        backend_order
+            && invert_values
+            && (self.has_shock_line() || self.has_chromatic() || self.has_invert_color())
+            && self.guards.iter().enumerate().all(|(i, guard)| {
+                self.shock_line_guard == Some(i)
+                    || self.chromatic_guard == Some(i)
+                    || self.invert_color_guard == Some(i)
+                    || self.inactive_or_identity(i, guard, &mut read)
+            })
+    }
+
+    pub(super) fn has_shock_line(&self) -> bool {
+        self.shock_line_guard.is_some()
+    }
+    pub(super) fn has_chromatic(&self) -> bool {
+        self.chromatic_guard.is_some()
+    }
+
+    pub(super) fn has_invert_color(&self) -> bool {
+        self.invert_color_guard.is_some()
+    }
+
     pub(super) fn neutral(
         &self,
         mut read: impl FnMut(&str, bool, usize) -> Option<Uniform>,
     ) -> bool {
         self.guards
             .iter()
-            .all(|guard| guard.evaluate(&mut read) == Some(false))
+            .enumerate()
+            .all(|(i, guard)| self.inactive_or_identity(i, guard, &mut read))
     }
 }
 
@@ -419,6 +542,7 @@ fn analyze(tokens: &[&str]) -> Option<Proof> {
                     "varying" => Global::Varying(ty),
                     _ => {
                         t.expect("=")?;
+                        let initializer = t.left;
                         let mut saw_operand = false;
                         let mut depth = 0usize;
                         while let Some(token) = t.next() {
@@ -438,7 +562,16 @@ fn analyze(tokens: &[&str]) -> Option<Proof> {
                         if !saw_operand {
                             return None;
                         }
-                        Global::Other
+                        let consumed = initializer.len().checked_sub(t.left.len())?;
+                        if ty == Type::Float(3)
+                            && matches!(&initializer[..consumed],
+                                ["vec3", "(", x, ",", y, ",", z, ")", ";"]
+                                if [x,y,z].into_iter().all(|v| number(v).is_some_and(|n| n.is_finite() && n.abs()<=1.)))
+                        {
+                            Global::BoundedConstVec3
+                        } else {
+                            Global::Other
+                        }
                     }
                 };
                 if globals.insert(symbol, value).is_some() {
@@ -476,11 +609,66 @@ fn analyze(tokens: &[&str]) -> Option<Proof> {
     None
 }
 
+// Only the recognized UV displacement is lowered. Other guarded effects still
+// have to be proven inactive before this path is usable.
+fn is_shock_line_body(tokens: &[&str]) -> bool {
+    const BODY: &str = r#"
+
+        float dis = _shockLineAxis ? ((targetVec.y * _textureScaleInv.y - _shockLineCenter) * _screenAspect) : (targetVec.x * _textureScaleInv.x - _shockLineCenter);
+        float k = _shockLineMaxDistVal == 0.0 ? 1.0 : (clamp(1.0 + (dis < 0.0 ? 1.0 : -1.0) * dis * _shockLineMaxDistVal, 0.0, 1.0));
+        if (_shockLineDual) dis = abs(dis);
+        if (_shockLineDirection) dis = 1.0-dis;
+        k *= clamp(smoothstep(_shockLineTime1, _shockLineTime2, dis) - smoothstep(_shockLineTime3, _shockLineTime4, dis), 0.0, 1.0);
+        targetVec += k * sin(dis*_shockLineWaves-_shockLineTime) * _shockLineStrength * vec2(1.0, _screenAspectInv);
+    "#;
+    let mut expected = Vec::new();
+    lex(BODY, &mut expected);
+    tokens == expected
+}
+
+fn is_identity_hue_body(tokens: &[&str], globals: &BTreeMap<&str, Global>) -> bool {
+    if globals.get("_hueShiftK") != Some(&Global::BoundedConstVec3)
+        || globals.get("_hueShiftSinA") != Some(&Global::Uniform(Type::Float(1)))
+    {
+        return false;
+    }
+    let mut expected = Vec::new();
+    lex("gl_FragColor.rgb = vec3(gl_FragColor.rgb * _hueShiftCosA + cross(_hueShiftK, gl_FragColor.rgb) * _hueShiftSinA + _hueShiftK * dot(_hueShiftK, gl_FragColor.rgb) * (1.0 - _hueShiftCosA));",&mut expected);
+    tokens == expected
+}
+
+fn is_chromatic_body(tokens: &[&str], sampler: &str) -> bool {
+    let source = format!(
+        "vec4 r = texture2D({sampler}, targetVec + vec2(_chromaticXOff, _chromaticYOff));          vec4 b = texture2D({sampler}, targetVec + vec2(-_chromaticXOff, -_chromaticYOff));          gl_FragColor = vec4(r.r, gl_FragColor.g, b.b, max(r.a, max(gl_FragColor.a, b.a)));"
+    );
+    let mut expected = Vec::new();
+    lex(&source, &mut expected);
+    tokens == expected
+}
+
+// Recognize the RGB-only transform; alpha is the enable condition, not a
+// multiplier or part of the output. The original source stays external.
+fn is_invert_color_body(tokens: &[&str]) -> bool {
+    let mut expected = Vec::new();
+    lex(
+        "vec4 texColor = 1.0 - gl_FragColor;
+         gl_FragColor.rgb = gl_FragColor.rgb * (1.0 - _invertColorValue.rgb)
+                            + texColor.rgb * _invertColorValue.rgb;",
+        &mut expected,
+    );
+    tokens == expected
+}
+
 fn analyze_main(body: &[&str], globals: &BTreeMap<&str, Global>) -> Option<Proof> {
     let mut t = Tokens { left: body };
     let mut aliases = BTreeMap::new();
-    let mut output = None;
+    let mut output: Option<(String, String)> = None;
     let mut guards = Vec::new();
+    let mut shock_line_guard = None;
+    let mut hue_identity_guard = None;
+    let mut chromatic_guard = None;
+    let mut invert_color_guard = None;
+    let mut supported_target = false;
 
     let forward = |symbol, aliases: &BTreeMap<_, _>| {
         if globals.get(symbol) == Some(&Global::Varying(Type::Float(2))) {
@@ -491,24 +679,74 @@ fn analyze_main(body: &[&str], globals: &BTreeMap<&str, Global>) -> Option<Proof
     };
     while let Some(head) = t.next() {
         match head {
-            "if" => loop {
-                if guards.len() >= MAX_CONDITIONS {
-                    return None;
+            "if" => {
+                let mut chained = false;
+                loop {
+                    if guards.len() >= MAX_CONDITIONS {
+                        return None;
+                    }
+                    let guard_tokens = t.balanced("(", ")", MAX_GUARD_TOKENS)?;
+                    let mut cond = Tokens { left: guard_tokens };
+                    let guard = disjunction(&mut cond, globals, 0)?;
+                    if cond.peek().is_some() {
+                        return None;
+                    }
+                    let block = t.balanced("{", "}", MAX_TOKENS)?;
+                    let recognized = output.is_none()
+                        && guard_tokens == ["_shockLineTime", "!=", "0.0"]
+                        && aliases.contains_key("targetVec")
+                        && is_shock_line_body(block);
+                    if recognized {
+                        if shock_line_guard.replace(guards.len()).is_some() {
+                            return None;
+                        }
+                    }
+                    let hue = output.is_some()
+                        && guard_tokens == ["_hueShiftCosA", "!=", "0.0"]
+                        && is_identity_hue_body(block, globals);
+                    if hue && hue_identity_guard.replace(guards.len()).is_some() {
+                        return None;
+                    }
+                    let chromatic = supported_target
+                        && output.as_ref().is_some_and(|(_, sampler)| {
+                            guard_tokens
+                                == [
+                                    "_chromaticXOff",
+                                    "!=",
+                                    "0.0",
+                                    "||",
+                                    "_chromaticYOff",
+                                    "!=",
+                                    "0.0",
+                                ]
+                                && globals.get("_chromaticXOff")
+                                    == Some(&Global::Uniform(Type::Float(1)))
+                                && globals.get("_chromaticYOff")
+                                    == Some(&Global::Uniform(Type::Float(1)))
+                                && is_chromatic_body(block, sampler)
+                        });
+                    if chromatic && chromatic_guard.replace(guards.len()).is_some() {
+                        return None;
+                    }
+                    let invert = output.is_some()
+                        && guard_tokens == ["_invertColorValue", ".", "a", ">", "0.0"]
+                        && globals.get("_invertColorValue")
+                            == Some(&Global::Uniform(Type::Float(4)))
+                        && is_invert_color_body(block);
+                    if invert && (chained || invert_color_guard.replace(guards.len()).is_some()) {
+                        return None;
+                    }
+                    guards.push(guard);
+                    if !t.take("else") {
+                        break;
+                    }
+                    if recognized || hue || chromatic || invert {
+                        return None;
+                    }
+                    t.expect("if")?;
+                    chained = true;
                 }
-                let mut cond = Tokens {
-                    left: t.balanced("(", ")", MAX_GUARD_TOKENS)?,
-                };
-                let guard = disjunction(&mut cond, globals, 0)?;
-                if cond.peek().is_some() {
-                    return None;
-                }
-                guards.push(guard);
-                t.balanced("{", "}", MAX_TOKENS)?;
-                if !t.take("else") {
-                    break;
-                }
-                t.expect("if")?;
-            },
+            }
             "vec2" if output.is_none() => {
                 let dst = t.next()?;
                 if aliases.len() >= 16
@@ -532,7 +770,9 @@ fn analyze_main(body: &[&str], globals: &BTreeMap<&str, Global>) -> Option<Proof
                     return None;
                 }
                 t.expect(",")?;
-                let uv = forward(t.next()?, &aliases)?;
+                let sample_coord = t.next()?;
+                supported_target = sample_coord == "targetVec";
+                let uv = forward(sample_coord, &aliases)?;
                 t.expect(")")?;
                 t.expect(";")?;
                 output = Some((uv.to_owned(), sampler.to_owned()));
@@ -545,6 +785,10 @@ fn analyze_main(body: &[&str], globals: &BTreeMap<&str, Global>) -> Option<Proof
         uv,
         sampler,
         guards,
+        shock_line_guard: shock_line_guard.filter(|_| supported_target),
+        hue_identity_guard,
+        chromatic_guard,
+        invert_color_guard,
     })
 }
 
@@ -643,7 +887,210 @@ fn scalar(t: &mut Tokens, globals: &BTreeMap<&str, Global>) -> Option<Scalar> {
 }
 #[cfg(test)]
 mod tests {
+
+    const INVERT: &str = r#"
+        if (_invertColorValue.a > 0.0) {
+            vec4 texColor = 1.0 - gl_FragColor;
+            gl_FragColor.rgb = gl_FragColor.rgb * (1.0 - _invertColorValue.rgb)
+                               + texColor.rgb * _invertColorValue.rgb;
+        }
+    "#;
+    const CHROMATIC: &str = r#"
+        if (_chromaticXOff != 0.0 || _chromaticYOff != 0.0) {
+            vec4 r = texture2D(tex, targetVec + vec2(_chromaticXOff, _chromaticYOff));
+            vec4 b = texture2D(tex, targetVec + vec2(-_chromaticXOff, -_chromaticYOff));
+            gl_FragColor = vec4(r.r, gl_FragColor.g, b.b, max(r.a, max(gl_FragColor.a, b.a)));
+        }
+    "#;
+
+    fn fixture(before: &str, after: &str) -> String {
+        format!(
+            r#"
+            varying vec2 uv;
+            uniform sampler2D tex;
+            uniform vec4 _invertColorValue;
+            uniform float _chromaticXOff;
+            uniform float _chromaticYOff;
+            void main() {{
+                vec2 targetVec = uv;
+                {before}
+                gl_FragColor = texture2D(tex, targetVec);
+                {after}
+            }}
+        "#
+        )
+    }
+
+    fn active(name: &str, boolean: bool, lanes: usize) -> Option<Uniform> {
+        if boolean {
+            return Some(Uniform::Bool(false));
+        }
+        let v = match name {
+            "_invertColorValue" => [1. / 6., 1. / 12., 1. / 12., 1. / 12.],
+            "_chromaticXOff" => [0.0036637236, 0., 0., 0.],
+            _ => [0.; 4],
+        };
+        Some(Uniform::Float(v, lanes))
+    }
+
+    #[test]
+    fn exact_active_invert_is_supported_but_never_classified_neutral() {
+        let p = prove(&fixture("", INVERT)).unwrap();
+        assert!(p.has_invert_color());
+        assert!(!p.neutral(active));
+        assert!(p.uv_effects_supported(active));
+        let zero_alpha = |name: &str, boolean, lanes| {
+            if name == "_invertColorValue" {
+                Some(Uniform::Float([0.75, 0.5, 0.25, 0.], 4))
+            } else {
+                active(name, boolean, lanes)
+            }
+        };
+        assert!(
+            p.neutral(zero_alpha),
+            "RGB weights do not enable the alpha guard"
+        );
+        assert!(!p.uv_effects_supported(|_, _, _| None));
+        assert!(!p.uv_effects_supported(|_, _, _| Some(Uniform::Float([f32::NAN; 4], 4))));
+        assert!(!p.uv_effects_supported(|_, _, _| Some(Uniform::Float([0.; 4], 1))));
+    }
+
+    #[test]
+    fn near_miss_invert_programs_are_not_lowered_as_that_effect() {
+        for modified in [
+            INVERT.replace("gl_FragColor.rgb =", "gl_FragColor.rgba ="),
+            INVERT.replace("_invertColorValue.a > 0.0", "_invertColorValue.a != 0.0"),
+            INVERT.replace("1.0 - gl_FragColor;", "0.5 - gl_FragColor;"),
+            INVERT.replace(
+                "texColor.rgb * _invertColorValue.rgb",
+                "texColor.rgb * _invertColorValue.aaa",
+            ),
+        ] {
+            let p = prove(&fixture("", &modified)).unwrap();
+            assert!(!p.has_invert_color());
+            assert!(!p.uv_effects_supported(active));
+            assert!(!p.neutral(active));
+        }
+        let p = prove(&fixture(INVERT, "")).unwrap();
+        assert!(
+            !p.has_invert_color(),
+            "inversion before the sample is not the supported operation"
+        );
+        assert!(prove(&fixture("", &format!("{INVERT}{INVERT}"))).is_none());
+        assert!(prove(&fixture(
+            "",
+            &format!("{INVERT} else if (_chromaticXOff > 0.0) {{}}")
+        ))
+        .is_none());
+        assert!(prove(&fixture(
+            "",
+            &format!("if (_chromaticXOff > 0.0) {{}} else {INVERT}")
+        ))
+        .is_none());
+        assert!(prove(&fixture("", INVERT).replace(
+            "uniform vec4 _invertColorValue",
+            "uniform vec3 _invertColorValue"
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn recognized_invert_must_follow_chromatic_to_reuse_backend_order() {
+        let good = prove(&fixture("", &format!("{CHROMATIC}{INVERT}"))).unwrap();
+        assert!(good.has_chromatic() && good.has_invert_color());
+        assert!(good.uv_effects_supported(active));
+        let wrong = prove(&fixture("", &format!("{INVERT}{CHROMATIC}"))).unwrap();
+        assert!(wrong.has_chromatic() && wrong.has_invert_color());
+        assert!(!wrong.uv_effects_supported(active));
+    }
+
+    #[test]
+    fn supported_shock_line_does_not_authorize_another_active_effect() {
+        let src = format!(
+            r#"
+            varying vec2 uv; uniform sampler2D tex; uniform float _shockLineTime;
+            uniform float other;
+            void main() {{
+                vec2 targetVec = uv;
+                if (_shockLineTime != 0.0) {{ {} }}
+                if (other != 0.0) {{ targetVec.x = 0.0; }}
+                gl_FragColor = texture2D(tex, targetVec);
+            }}"#,
+            r#"
+        float dis = _shockLineAxis ? ((targetVec.y * _textureScaleInv.y - _shockLineCenter) * _screenAspect) : (targetVec.x * _textureScaleInv.x - _shockLineCenter);
+        float k = _shockLineMaxDistVal == 0.0 ? 1.0 : (clamp(1.0 + (dis < 0.0 ? 1.0 : -1.0) * dis * _shockLineMaxDistVal, 0.0, 1.0));
+        if (_shockLineDual) dis = abs(dis);
+        if (_shockLineDirection) dis = 1.0-dis;
+        k *= clamp(smoothstep(_shockLineTime1, _shockLineTime2, dis) - smoothstep(_shockLineTime3, _shockLineTime4, dis), 0.0, 1.0);
+        targetVec += k * sin(dis*_shockLineWaves-_shockLineTime) * _shockLineStrength * vec2(1.0, _screenAspectInv);
+"#
+        );
+        let proof = prove(&src).expect("shader has a guarded texture plan");
+        assert!(!proof.neutral(|name, _, _| Some(Uniform::Float(
+            [if name == "_shockLineTime" { 0.7 } else { 0. }, 0., 0., 0.],
+            1
+        ))));
+        assert!(proof.uv_effects_supported(|_, _, _| Some(Uniform::Float([0.; 4], 1))));
+        assert!(!proof.uv_effects_supported(|_, _, _| Some(Uniform::Float([1.; 4], 1))));
+        assert!(!prove(&src.replace(
+            "sin(dis*_shockLineWaves-_shockLineTime)",
+            "cos(dis*_shockLineWaves-_shockLineTime)"
+        ))
+        .unwrap()
+        .uv_effects_supported(|_, _, _| Some(Uniform::Float([0.; 4], 1))));
+    }
+
     use super::*;
+    #[test]
+    fn rejection_trace_distinguishes_active_unknown_and_indeterminate_guards() {
+        let src = r#"
+            varying vec2 uv; uniform sampler2D tex; uniform float active;
+            uniform float uncertain; uniform float inactive;
+            void main() {
+                vec2 targetVec = uv;
+                if (active > 0.0) { targetVec.x = 0.0; }
+                if (uncertain != 0.0) { targetVec.y = 0.0; }
+                if (inactive > 0.0) { targetVec.x = 1.0; }
+                gl_FragColor = texture2D(tex, targetVec);
+            }
+        "#;
+        let proof = prove(src).expect("guard extraction");
+        let vals = |name: &str, _, _| {
+            Some(Uniform::Float(
+                [
+                    match name {
+                        "active" => 0.5,
+                        "uncertain" => 0.000123,
+                        _ => 0.,
+                    },
+                    0.,
+                    0.,
+                    0.,
+                ],
+                1,
+            ))
+        };
+        assert_eq!(
+            proof.unsupported_guard_report(vals),
+            (
+                vec![
+                    GuardBlocker {
+                        branch: 0,
+                        state: BlockerState::DefinitelyActive,
+                        uniforms: vec!["active"]
+                    },
+                    GuardBlocker {
+                        branch: 1,
+                        state: BlockerState::NeutralityIndeterminate,
+                        uniforms: vec!["uncertain"]
+                    },
+                ],
+                0
+            )
+        );
+        assert!(!proof.neutral(vals));
+        assert!(!proof.uv_effects_supported(vals));
+    }
 
     const POST: &str = r#"
         #ifdef GL_ES

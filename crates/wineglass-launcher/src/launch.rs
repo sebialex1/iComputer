@@ -118,6 +118,13 @@ impl LaunchPlan {
             );
             env.insert("WINEGLASS_STARTUP_STEP_LIMIT", limit.to_string());
         }
+        if let Some(timeout) = settings.live_display_timeout_ms {
+            ensure!(
+                (250..=60_000).contains(&timeout),
+                "Live display timeout must be 250 to 60000 ms"
+            );
+            env.insert("WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS", timeout.to_string());
+        }
         if settings.audio {
             env.insert("WINEGLASS_ENABLE_AUDIO", "1".into());
             if settings.wasapi && cfg!(windows) {
@@ -148,6 +155,47 @@ impl LaunchPlan {
             NetworkMode::AllPublicHosts => {
                 args.push("--allow-all-public-hosts".into());
             }
+        }
+        if settings.trace_rejected_shaders {
+            env.insert("WINEGLASS_SHADER_DRAW_TRACE", "1".into());
+        }
+        if settings.experimental_wide_vulkan_batch && settings.experimental_vulkan_fbo {
+            env.insert("WINEGLASS_EXPERIMENTAL_WIDE_VULKAN_BATCH", "1".into());
+        }
+        if settings.experimental_effect_performance {
+            env.insert("WINEGLASS_FAST_SCALAR_FP_MEMORY", "1".into());
+            env.insert("WINEGLASS_EXPERIMENTAL_INDEXED_ENDPOINT_CACHE", "1".into());
+            if settings.experimental_vulkan_fbo {
+                env.insert("WINEGLASS_EXPERIMENTAL_REUSE_EFFECT_READBACK", "1".into());
+            }
+        }
+        if settings.experimental_fast_string_paths {
+            env.insert("WINEGLASS_FAST_STRING_PATHS", "1".into());
+        }
+        if settings.experimental_fast_instruction_slice {
+            env.insert("WINEGLASS_FAST_INSTRUCTION_SLICE", "1".into());
+        }
+        if settings.experimental_fast_cpu_pairs {
+            env.insert("WINEGLASS_FAST_PAIR_PROBE", "1".into());
+        }
+        if settings.experimental_resident_plain && settings.experimental_resident_present {
+            env.insert("WINEGLASS_EXPERIMENTAL_RESIDENT_PLAIN", "1".into());
+        }
+        if settings.experimental_resident_present {
+            env.insert("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT", "1".into());
+        }
+        if settings.experimental_vulkan_fbo {
+            env.insert("WINEGLASS_VULKAN_FBO_PROBE", "1".into());
+            env.insert("WINEGLASS_VULKAN_RESIDENT_EFFECT", "1".into());
+        }
+        if settings.experimental_sampled_uv_effects {
+            env.insert("WINEGLASS_EXPERIMENTAL_SAMPLED_UV_EFFECTS", "1".into());
+        }
+        if settings.profile_guest_callbacks {
+            env.insert("WINEGLASS_GUEST_CALLBACK_PROFILE", "1".into());
+        }
+        if settings.profile_asset_loading {
+            env.insert("WINEGLASS_RESOURCE_PHASE_TRACE", "1".into());
         }
         if settings.debug_logging {
             env.extend(DIAGNOSTIC_ENV.into_iter().map(|name| (name, "1".into())));
@@ -207,5 +255,46 @@ mod tests {
         ] {
             assert!(normalize_host(bad).is_none(), "{bad}");
         }
+    }
+    #[test]
+    fn cpu_fast_paths_are_only_enabled_by_the_preview_profile() {
+        let runtime = std::env::current_exe().unwrap();
+        let ipa = std::env::temp_dir().join(format!(
+            "wineglass-dispatch-launch-plan-{}-{}.ipa",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&ipa, []).unwrap();
+        let normal = LaunchPlan::new(&runtime, &ipa, &Preferences::default());
+        let preview: Preferences = serde_json::from_str(
+            r#"{"experimental_fast_instruction_slice":true,"experimental_fast_string_paths":true}"#,
+        )
+        .unwrap();
+        let fast = LaunchPlan::new(&runtime, &ipa, &preview);
+        std::fs::remove_file(ipa).unwrap();
+        let normal = normal.unwrap();
+        let fast = fast.unwrap();
+        assert_eq!(normal.arguments(), fast.arguments());
+        assert!(!normal
+            .environment()
+            .contains_key("WINEGLASS_FAST_INSTRUCTION_SLICE"));
+        assert!(!normal
+            .environment()
+            .contains_key("WINEGLASS_FAST_STRING_PATHS"));
+        assert_eq!(
+            fast.environment()
+                .get("WINEGLASS_FAST_STRING_PATHS")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            fast.environment()
+                .get("WINEGLASS_FAST_INSTRUCTION_SLICE")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 }

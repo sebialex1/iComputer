@@ -44,6 +44,7 @@ pub(super) fn log(
     fragment: &str,
     selector: &str,
     framebuffer: u32,
+    draw_reason: &'static str,
     texture: impl FnMut(u32) -> (u32, Option<[usize; 2]>),
 ) {
     if !*ENABLED.get_or_init(|| std::env::var_os("WINEGLASS_SHADER_DRAW_TRACE").is_some())
@@ -53,18 +54,27 @@ pub(super) fn log(
     {
         return;
     }
-    let reason = program
+    let affine_reason = program
         .mesh_error
         .unwrap_or("shader has no supported affine mesh plan");
+    let plan = program.neutral_mesh.as_ref().map(|plan| {
+        let p = &plan.proof;
+        let (blockers, omitted) = p.unsupported_guard_report(|name, boolean, lanes| {
+            program.neutral_guard_value(name, boolean, lanes)
+        });
+        (p.has_shock_line(), p.has_chromatic(), blockers, omitted)
+    });
+    let enabled = super::sampled_uv_effects_enabled();
+
     let Some(report) = summarize(program, fragment, texture) else {
         eprintln!(
-            "[gles:shader-draw] selector={selector} program={program_id} framebuffer={framebuffer} reason={reason} fragment_bytes={} summary=outside bounded lexical trace",
+            "[gles:shader-draw] selector={selector} program={program_id} framebuffer={framebuffer} draw_reason={draw_reason:?} affine_reason={affine_reason:?} uv_effects_opt_in={enabled} guarded_plan={plan:?} fragment_bytes={} summary=outside bounded lexical trace",
             fragment.len()
         );
         return;
     };
     eprintln!(
-        "[gles:shader-draw] selector={selector} program={program_id} framebuffer={framebuffer} reason={reason} fragment_bytes={} guard_candidates={:?} more_guards={} samplers={:?}",
+        "[gles:shader-draw] selector={selector} program={program_id} framebuffer={framebuffer} draw_reason={draw_reason:?} affine_reason={affine_reason:?} uv_effects_opt_in={enabled} guarded_plan={plan:?} fragment_bytes={} guard_candidates={:?} more_guards={} samplers={:?}",
         fragment.len(), report.guards, report.more_guards, report.samplers
     );
 }

@@ -37,7 +37,7 @@ mod tests {
         state.lock().unwrap().container = Some(AppContainer {
             id: "org.example.storage-fixture".into(),
             root: root.into(),
-            files: [("asset.bin".into(), b"bundle resource".to_vec())]
+            files: [("asset.bin".into(), Arc::new(b"bundle resource".to_vec()))]
                 .into_iter()
                 .collect(),
             hidden: false,

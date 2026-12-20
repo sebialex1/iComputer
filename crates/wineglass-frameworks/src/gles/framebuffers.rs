@@ -175,10 +175,14 @@ impl Drop for Renderbuffer {
     }
 }
 
+#[path = "framebuffers_gpu_pending.rs"]
+mod gpu_pending;
+
 #[derive(Debug)]
 struct TextureImage {
     internal: u32,
     pixels: Arc<Texture>,
+    pending: gpu_pending::Pending,
 }
 
 type TextureRef = Arc<Mutex<Option<TextureImage>>>;
@@ -275,6 +279,11 @@ impl ColorTarget {
         let color = rgba.map(|x| (x * 255.).round() as u8);
         let mut cell = self.0.lock().unwrap();
         let image = cell.as_mut().unwrap();
+        if scissor.is_none() {
+            image.pending = gpu_pending::Pending::default();
+        } else {
+            gpu_pending::flush(image);
+        }
         super::offscreen::clear(
             Arc::make_mut(&mut image.pixels),
             image.internal == 0x1907,
@@ -286,11 +295,12 @@ impl ColorTarget {
     pub(super) fn render(
         &self,
         vertices: &[wineglass_graphics::scene::Vertex],
+        owned_source: Option<&Arc<Texture>>,
         sampler: Option<super::offscreen::Sampler<'_>>,
         blend: Option<(u32, u32)>,
         scissor: Option<[i32; 4]>,
         cull: bool,
-    ) -> Result<(), (u32, &'static str)> {
+    ) -> Result<bool, (u32, &'static str)> {
         let mut cell = self.0.lock().unwrap();
         let image = cell.as_mut().unwrap();
         if sampler
@@ -299,6 +309,12 @@ impl ColorTarget {
         {
             return Err((OP, "draw samples its own framebuffer attachment"));
         }
+        if gpu_pending::enabled()
+            && gpu_pending::queue(image, vertices, owned_source, sampler, blend, scissor, cull)?
+        {
+            return Ok(false);
+        }
+        gpu_pending::flush(image);
         super::offscreen::render(
             Arc::make_mut(&mut image.pixels),
             image.internal == 0x1907,
@@ -321,6 +337,9 @@ pub(super) struct Framebuffers {
 }
 
 impl Framebuffers {
+    pub(super) fn warm_gpu_if_enabled() {
+        gpu_pending::warmup();
+    }
     /// Record a successful nonzero GL_TEXTURE_2D bind, before image definition.
     pub(super) fn note_texture_2d(&mut self, name: u32) -> Result<(), u32> {
         if name != 0 {
@@ -332,16 +351,61 @@ impl Framebuffers {
         Ok(())
     }
 
+    pub(super) fn try_produce_resident_effect(
+        &self,
+        name: u32,
+        effect: &wineglass_graphics::vulkan_rgba_batch::ResidentSampleEffect,
+        wave: super::offscreen::ShockLine,
+    ) -> Option<std::sync::Arc<wineglass_graphics::resident_present::ResidentGuestImage>> {
+        if !gpu_pending::enabled() {
+            return None;
+        }
+        let slot = self.textures_2d.get(&name)?.lock().unwrap();
+        gpu_pending::produce_resident(slot.as_ref()?, Some((effect, wave)))
+    }
+
+    pub(super) fn try_produce_resident_plain(
+        &self,
+        name: u32,
+    ) -> Option<std::sync::Arc<wineglass_graphics::resident_present::ResidentGuestImage>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var("WINEGLASS_EXPERIMENTAL_RESIDENT_PLAIN").as_deref() == Ok("1")
+        }) || !gpu_pending::enabled()
+        {
+            return None;
+        }
+        let slot = self.textures_2d.get(&name)?.lock().unwrap();
+        gpu_pending::produce_resident(slot.as_ref()?, None)
+    }
+
+    pub(super) fn try_bake_pending_effect(
+        &self,
+        name: u32,
+        effect: &wineglass_graphics::vulkan_rgba_batch::ResidentSampleEffect,
+    ) -> Option<Arc<Texture>> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED
+            .get_or_init(|| std::env::var("WINEGLASS_VULKAN_RESIDENT_EFFECT").as_deref() == Ok("1"))
+            || !gpu_pending::enabled()
+        {
+            return None;
+        }
+        let slot = self.textures_2d.get(&name)?.lock().unwrap();
+        gpu_pending::bake_effect(slot.as_ref()?, effect).map(Arc::new)
+    }
+
+    /// Read metadata without forcing a queued offscreen readback.
+    pub(super) fn texture_dimensions(&self, name: u32) -> Option<[usize; 2]> {
+        let slot = self.textures_2d.get(&name)?.lock().unwrap();
+        Some(slot.as_ref()?.pixels.size)
+    }
+
     pub(super) fn texture(&self, name: u32) -> Option<Arc<Texture>> {
-        Some(
-            self.textures_2d
-                .get(&name)?
-                .lock()
-                .unwrap()
-                .as_ref()?
-                .pixels
-                .clone(),
-        )
+        let mut slot = self.textures_2d.get(&name)?.lock().unwrap();
+        let image = slot.as_mut()?;
+        gpu_pending::flush(image);
+        Some(image.pixels.clone())
     }
 
     pub(super) fn renderbuffer_id(&self, name: u32) -> Option<RenderbufferId> {
@@ -385,6 +449,7 @@ impl Framebuffers {
             *slot.lock().unwrap() = Some(TextureImage {
                 internal,
                 pixels: image,
+                pending: gpu_pending::Pending::default(),
             });
         }
     }
@@ -764,4 +829,10 @@ mod tests {
         assert_eq!(gl(&mut ctx, &mut mem, "glIsFramebuffer", &[a]), Ok(0));
         assert_eq!(status(&mut ctx, &mut mem), 0x8cd5);
     }
+}
+
+pub(super) fn set_live_resident_gpu(
+    presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
+) {
+    gpu_pending::set_live_resident_gpu(presenter);
 }

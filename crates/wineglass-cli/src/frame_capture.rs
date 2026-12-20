@@ -66,11 +66,12 @@ fn surface_dimensions(scene: &SceneNode) -> Result<(u32, u32)> {
         ensure!(
             draw.vertices.iter().all(|v| {
                 v.pos.iter().all(|n| n.is_finite())
-                    && (draw.texture.is_none() || v.uv.iter().all(|n| n.is_finite()))
+                    && ((draw.texture.is_none() && draw.resident.is_none())
+                        || v.uv.iter().all(|n| n.is_finite()))
             }),
             "guest draw has non-finite coordinates"
         );
-        if let Some(texture) = &draw.texture {
+        if let Some(texture) = draw.cpu_texture() {
             let [w, h] = texture.size;
             ensure!(
                 w > 0 && h > 0 && w <= MAX_EDGE as usize && h <= MAX_EDGE as usize,
@@ -186,6 +187,7 @@ mod tests {
                     })
                     .collect(),
                 texture: None,
+                resident: None,
                 additive: false,
                 sampler: None,
             }]),

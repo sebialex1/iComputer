@@ -8,12 +8,87 @@ const OOM: u32 = 0x505;
 const MAX_PIXEL_TESTS: usize = 16 * 1024 * 1024;
 type DrawError = (u32, &'static str);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShockLine {
+    pub time: f32,
+    pub edges: [f32; 4],
+    pub waves: f32,
+    pub strength: [f32; 2],
+    pub center: f32,
+    pub max_distance: f32,
+    pub axis_y: bool,
+    pub dual: bool,
+    pub reverse: bool,
+    pub scale_inv: [f32; 2],
+    pub aspect: f32,
+    pub aspect_inv: f32,
+}
+
+impl ShockLine {
+    pub(super) fn identity() -> Self {
+        Self {
+            time: 0.,
+            edges: [0., 1., 0., 1.],
+            waves: 0.,
+            strength: [0.; 2],
+            center: 0.,
+            max_distance: 0.,
+            axis_y: false,
+            dual: false,
+            reverse: false,
+            scale_inv: [1.; 2],
+            aspect: 1.,
+            aspect_inv: 1.,
+        }
+    }
+
+    fn offset(self, coord: f32) -> [f32; 2] {
+        let axis = usize::from(self.axis_y);
+        let mut d = (coord * self.scale_inv[axis] - self.center)
+            * if self.axis_y { self.aspect } else { 1. };
+        let falloff = (1. - d.abs() * self.max_distance).clamp(0., 1.);
+        if self.dual {
+            d = d.abs();
+        }
+        if self.reverse {
+            d = 1. - d;
+        }
+        let smooth = |lo: f32, hi: f32| {
+            let t = ((d - lo) / (hi - lo)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let [a, b, c, e] = self.edges;
+        let band = (smooth(a, b) - smooth(c, e)).clamp(0., 1.);
+        let wave = falloff * band * (d * self.waves - self.time).sin();
+        [
+            wave * self.strength[0],
+            wave * self.strength[1] * self.aspect_inv,
+        ]
+    }
+
+    fn map(self, uv: [f32; 2]) -> [f32; 2] {
+        let [dx, dy] = self.offset(uv[usize::from(self.axis_y)]);
+        [uv[0] + dx, uv[1] + dy]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Sampler<'a> {
     pub texture: &'a Texture,
     pub wrap: [u32; 2],
     pub min: u32,
     pub mag: u32,
+    pub shock_line: Option<ShockLine>,
+    pub chromatic: [f32; 2],
+    pub invert_color: [f32; 3],
+}
+
+fn apply_invert_color(mut color: [f32; 4], invert: [f32; 3]) -> [f32; 4] {
+    for (channel, strength) in color[..3].iter_mut().zip(invert) {
+        let v = *channel;
+        *channel = v * (1. - strength) + (1. - v) * strength;
+    }
+    color
 }
 
 impl Sampler<'_> {
@@ -40,6 +115,147 @@ impl Sampler<'_> {
     }
 
     fn sample(self, uv: [f32; 2], filter: u32) -> [f32; 4] {
+        let uv = self.shock_line.map_or(uv, |wave| wave.map(uv));
+        self.sample_channels(uv, filter)
+    }
+
+    fn sample_channels(self, uv: [f32; 2], filter: u32) -> [f32; 4] {
+        let color = self.sample_chromatic(uv, filter);
+        if self.invert_color == [0.; 3] {
+            color
+        } else {
+            apply_invert_color(color, self.invert_color)
+        }
+    }
+
+    fn sample_chromatic(self, uv: [f32; 2], filter: u32) -> [f32; 4] {
+        let center = self.raw_sample(uv, filter);
+        let [u, v] = self.chromatic;
+        if u == 0. && v == 0. {
+            return center;
+        }
+        let red = self.raw_sample([uv[0] + u, uv[1] + v], filter);
+        let blue = self.raw_sample([uv[0] - u, uv[1] - v], filter);
+        [
+            red[0],
+            center[1],
+            blue[2],
+            red[3].max(center[3]).max(blue[3]),
+        ]
+    }
+
+    /// Retained egui draws have a single sampled texture. Evaluate the proven
+    /// shader at level-zero texel centers, keeping the resulting image local to
+    /// this draw (the guest texture itself is not modified). The native sampler
+    /// can interpolate this image when drawable and source resolutions differ.
+    pub(super) fn bake_retained(self) -> Result<Texture, DrawError> {
+        let [w, h] = self.texture.size;
+        let pixels = w
+            .checked_mul(h)
+            .filter(|n| *n <= 4 * 1024 * 1024)
+            .ok_or((OOM, "screen effect texture exceeds bake budget"))?;
+        if pixels == 0 || self.texture.rgba.len() != pixels * 4 {
+            return Err((OP, "invalid screen-effect texture backing"));
+        }
+        let filter = self.filter(1.)?;
+        // Pure RGB inversion is affine and is evaluated at texel centers.
+        // Skip redundant resampling in the software fallback; copy alpha.
+        if self.shock_line.is_none() && self.chromatic == [0.; 2] && self.invert_color != [0.; 3] {
+            let mut out = self.texture.clone();
+            for pixel in out.rgba.chunks_exact_mut(4) {
+                for (channel, strength) in pixel[..3].iter_mut().zip(self.invert_color) {
+                    let v = f32::from(*channel);
+                    *channel = (v * (1. - strength) + (255. - v) * strength).round() as u8;
+                }
+            }
+            return Ok(out);
+        }
+        let axis = self.shock_line.map(|wave| usize::from(wave.axis_y));
+        // Shock-line phase depends on just one UV axis: one sin per row or
+        // column, not per pixel. The chromatic taps share the same displacement.
+        let offsets = self.shock_line.map(|wave| {
+            let n = if wave.axis_y { h } else { w };
+            (0..n)
+                .map(|i| wave.offset((i as f32 + 0.5) / n as f32))
+                .collect::<Vec<_>>()
+        });
+        let mut rgba = Vec::with_capacity(pixels * 4);
+        if self.invert_color == [0.; 3]
+            && self.wrap == [0x812f; 2]
+            && filter == 0x2601
+            && axis != Some(0)
+        {
+            // Fixed Y coordinates and a common fractional X shift per row/tap.
+            // Work directly in source texels to avoid three general sampler calls.
+            let [du, dv] = self.chromatic;
+            let source = &self.texture.rgba;
+            for y in 0..h {
+                let [dx, dy] = offsets.as_ref().map_or([0.; 2], |v| v[y]);
+                let row = |u: f32, v: f32| {
+                    let shift = u * w as f32;
+                    let shift_floor = shift.floor();
+                    let sy = (y as f32 + v * h as f32).clamp(0., (h - 1) as f32);
+                    let j = sy as usize;
+                    (
+                        shift_floor as i32,
+                        shift - shift_floor,
+                        j * w * 4,
+                        (j + 1).min(h - 1) * w * 4,
+                        sy - j as f32,
+                    )
+                };
+                let mid = row(dx, dy);
+                let plus = row(dx + du, dy + dv);
+                let minus = row(dx - du, dy - dv);
+                let sample =
+                    |x: usize, (shift, a, r0, r1, b): (i32, f32, usize, usize, f32), c: usize| {
+                        let raw = x as i32 + shift;
+                        let x0 = raw.clamp(0, w as i32 - 1) as usize * 4 + c;
+                        let x1 = (raw + 1).clamp(0, w as i32 - 1) as usize * 4 + c;
+                        let top =
+                            f32::from(source[r0 + x0]) * (1. - a) + f32::from(source[r0 + x1]) * a;
+                        let bot =
+                            f32::from(source[r1 + x0]) * (1. - a) + f32::from(source[r1 + x1]) * a;
+                        top * (1. - b) + bot * b
+                    };
+                let byte = |v: f32| (v + 0.5) as u8;
+                for x in 0..w {
+                    rgba.extend([
+                        byte(sample(x, plus, 0)),
+                        byte(sample(x, mid, 1)),
+                        byte(sample(x, minus, 2)),
+                        byte(
+                            sample(x, plus, 3)
+                                .max(sample(x, mid, 3))
+                                .max(sample(x, minus, 3)),
+                        ),
+                    ]);
+                }
+            }
+            return Ok(Texture { size: [w, h], rgba });
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let [dx, dy] = match (&offsets, axis) {
+                    (Some(v), Some(0)) => v[x],
+                    (Some(v), Some(1)) => v[y],
+                    _ => [0.; 2],
+                };
+                let uv = [
+                    (x as f32 + 0.5) / w as f32 + dx,
+                    (y as f32 + 0.5) / h as f32 + dy,
+                ];
+                rgba.extend(
+                    self.sample_channels(uv, filter)
+                        .map(|f| (f.clamp(0., 1.) * 255.).round() as u8),
+                );
+            }
+        }
+        Ok(Texture { size: [w, h], rgba })
+    }
+
+    fn raw_sample(self, uv: [f32; 2], filter: u32) -> [f32; 4] {
         let coords: [f32; 2] = std::array::from_fn(|i| {
             let v = match self.wrap[i] {
                 0x812f => uv[i].clamp(0., 1.),
@@ -156,20 +372,19 @@ struct Triangle<'a> {
     filter: u32,
 }
 
-pub(super) fn render(
-    target: &mut Texture,
-    opaque: bool,
-    vertices: &[Vertex],
+fn prepare<'a>(
+    size: [usize; 2],
+    vertices: &'a [Vertex],
     sampler: Option<Sampler<'_>>,
     blend: Option<(u32, u32)>,
     scissor: Option<[i32; 4]>,
     cull: bool,
-) -> Result<(), DrawError> {
+) -> Result<Vec<Triangle<'a>>, DrawError> {
     if blend.is_some_and(|(s, d)| !valid_factor(s) || !valid_factor(d)) {
         return Err((OP, "offscreen blend function is unsupported"));
     }
-    let [w, h] = target.size;
-    let (clip_lo, clip_hi) = clipped(target.size, scissor);
+    let [w, h] = size;
+    let (clip_lo, clip_hi) = clipped(size, scissor);
     let mut budget = 0;
     let mut triangles = Vec::new();
     for verts in vertices.chunks_exact(3) {
@@ -222,6 +437,48 @@ pub(super) fn render(
             hi,
             filter,
         });
+    }
+
+    Ok(triangles)
+}
+
+pub(super) fn validated_gpu_vertices(
+    size: [usize; 2],
+    vertices: &[Vertex],
+    sampler: Option<Sampler<'_>>,
+    blend: Option<(u32, u32)>,
+    scissor: Option<[i32; 4]>,
+    cull: bool,
+) -> Result<Option<(Vec<Vertex>, bool)>, DrawError> {
+    let list = prepare(size, vertices, sampler, blend, scissor, cull)?;
+    let required = list.first().map_or(0x2601, |t| t.filter);
+    if list.iter().any(|t| t.filter != required) {
+        return Ok(None);
+    }
+    Ok(Some((
+        list.into_iter()
+            .flat_map(|t| t.verts.map(|v| v.clone()))
+            .collect(),
+        required == 0x2601,
+    )))
+}
+
+pub(super) fn render(
+    target: &mut Texture,
+    opaque: bool,
+    vertices: &[Vertex],
+    sampler: Option<Sampler<'_>>,
+    blend: Option<(u32, u32)>,
+    scissor: Option<[i32; 4]>,
+    cull: bool,
+) -> Result<bool, DrawError> {
+    let [w, h] = target.size;
+    let (clip_lo, clip_hi) = clipped(target.size, scissor);
+    let triangles = prepare(target.size, vertices, sampler, blend, scissor, cull)?;
+    if let Some(s) = sampler {
+        if try_full_blit(target, opaque, &triangles, s, blend, clip_lo, clip_hi) {
+            return Ok(true);
+        }
     }
 
     for Triangle {
@@ -277,12 +534,390 @@ pub(super) fn render(
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Specialize only a pair of white screen-aligned triangles spanning the
+/// whole target, with matching unrotated/clamped texture coordinates.
+fn try_full_blit(
+    target: &mut Texture,
+    opaque: bool,
+    triangles: &[Triangle<'_>],
+    sampler: Sampler<'_>,
+    blend: Option<(u32, u32)>,
+    lo: [usize; 2],
+    hi: [usize; 2],
+) -> bool {
+    let [a, b] = triangles else { return false };
+    if sampler.shock_line.is_some()
+        || sampler.chromatic != [0.; 2]
+        || sampler.invert_color != [0.; 3]
+        || sampler.wrap != [0x812f; 2]
+        || a.filter != 0x2601
+        || b.filter != 0x2601
+        || !matches!(blend, None | Some((1, 0) | (1, 0x303) | (0x302, 0x303)))
+    {
+        return false;
+    }
+    let [w, h] = target.size;
+    let [sw, sh] = sampler.texture.size;
+    if w == 0
+        || h == 0
+        || sw == 0
+        || sh == 0
+        || !a.verts.iter().chain(&b.verts).all(|v| v.color == [255; 4])
+    {
+        return false;
+    }
+    let id = |[x, y]: Point| -> Option<u8> {
+        let x = if x == 0. {
+            0
+        } else if x == 1. {
+            1
+        } else {
+            return None;
+        };
+        let y = if y == 0. {
+            0
+        } else if y == 1. {
+            2
+        } else {
+            return None;
+        };
+        Some(x + y)
+    };
+    let ids = |t: &Triangle<'_>| -> Option<u8> {
+        let [ix, iy, iz] = [
+            id(t.verts[0].pos)?,
+            id(t.verts[1].pos)?,
+            id(t.verts[2].pos)?,
+        ];
+        Some((1 << ix) | (1 << iy) | (1 << iz))
+    };
+    let (Some(a_ids), Some(b_ids)) = (ids(a), ids(b)) else {
+        return false;
+    };
+    if !matches!((a_ids, b_ids), (11, 13) | (13, 11) | (7, 14) | (14, 7)) {
+        return false;
+    }
+    let v0 = a.verts[0];
+    let flip = [v0.pos[0] != v0.uv[0], v0.pos[1] != v0.uv[1]];
+    if !a
+        .verts
+        .iter()
+        .chain(&b.verts)
+        .all(|v| v.uv == std::array::from_fn(|i| if flip[i] { 1. - v.pos[i] } else { v.pos[i] }))
+    {
+        return false;
+    }
+    let axis = |index: usize, n: usize, size: usize, flip: bool| {
+        let uv = (index as f32 + 0.5) / n as f32;
+        let f = (if flip { 1. - uv } else { uv }) * size as f32 - 0.5;
+        let i = f.floor() as i32;
+        let c = |x: i32| x.clamp(0, size as i32 - 1) as usize;
+        (c(i), c(i + 1), f - i as f32)
+    };
+    let columns = (lo[0]..hi[0])
+        .map(|x| axis(x, w, sw, flip[0]))
+        .collect::<Vec<_>>();
+    let texture = &sampler.texture.rgba;
+    for y in lo[1]..hi[1] {
+        let (r0, r1, wy) = axis(y, h, sh, flip[1]);
+        let r0 = &texture[r0 * sw * 4..(r0 + 1) * sw * 4];
+        let r1 = &texture[r1 * sw * 4..(r1 + 1) * sw * 4];
+        let row = (h - 1 - y) * w;
+        let out = &mut target.rgba[(row + lo[0]) * 4..(row + hi[0]) * 4];
+        for (px, &(x0, x1, wx)) in out.chunks_exact_mut(4).zip(&columns) {
+            let rgba = |r: &[u8], x| {
+                let v: [u8; 4] = r[x * 4..x * 4 + 4].try_into().unwrap();
+                v.map(|c| f32::from(c) / 255.)
+            };
+            let [p00, p10, p01, p11] = [rgba(r0, x0), rgba(r0, x1), rgba(r1, x0), rgba(r1, x1)];
+            let src: [f32; 4] = std::array::from_fn(|i| {
+                (p00[i] * (1. - wx) + p10[i] * wx) * (1. - wy)
+                    + (p01[i] * (1. - wx) + p11[i] * wx) * wy
+            });
+            let mul = if blend == Some((0x302, 0x303)) {
+                src[3]
+            } else {
+                1.
+            };
+            let add = if matches!(blend, Some((1, 0x303) | (0x302, 0x303))) {
+                1. - src[3]
+            } else {
+                0.
+            };
+            for i in 0..4 {
+                px[i] = if opaque && i == 3 {
+                    255
+                } else {
+                    ((src[i] * mul + f32::from(px[i]) / 255. * add).clamp(0., 1.) * 255.).round()
+                        as u8
+                };
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_pure_invert_fast_path_preserves_alpha_and_sampling() {
+        let source = Texture {
+            size: [3, 2],
+            rgba: (0..24).map(|i| (i * 17 + 3) as u8).collect(),
+        };
+        for filter in [0x2600, 0x2601] {
+            let s = Sampler {
+                texture: &source,
+                wrap: [0x812f, 0x8370],
+                min: filter,
+                mag: filter,
+                shock_line: None,
+                chromatic: [0.; 2],
+                invert_color: [1. / 6., 1. / 12., 1. / 12.],
+            };
+            let out = s.bake_retained().unwrap();
+            for y in 0..2 {
+                for x in 0..3 {
+                    let at = [(x as f32 + 0.5) / 3., (y as f32 + 0.5) / 2.];
+                    let expect = s.sample(at, filter).map(|v| (v * 255.).round() as u8);
+                    let offset = (y * 3 + x) * 4;
+                    assert!(out.rgba[offset..offset + 3]
+                        .iter()
+                        .zip(expect[..3].iter())
+                        .all(|(&a, &b)| a.abs_diff(b) <= 1));
+                    assert_eq!(out.rgba[offset + 3], source.rgba[offset + 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invert_color_applies_per_channel_without_changing_alpha() {
+        let color = [0.2, 0.3, 0.8, 0.375];
+        let got = apply_invert_color(color, [0.25, 1.0, 0.5]);
+        for (a, b) in got.into_iter().zip([0.35_f32, 0.7, 0.5, 0.375]) {
+            assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        }
+        assert_eq!(apply_invert_color(color, [0.; 3]), color);
+    }
+
+    #[test]
+    fn full_linear_quad_matches_reference_triangles_with_scissor_and_blend() {
+        let source = Texture {
+            size: [17, 13],
+            rgba: (0..17 * 13 * 4).map(|i| (i * 37 + i / 7) as u8).collect(),
+        };
+        let sampler = Sampler {
+            texture: &source,
+            wrap: [0x812f; 2],
+            min: 0x2601,
+            mag: 0x2601,
+            shock_line: None,
+            chromatic: [0.; 2],
+            invert_color: [0.; 3],
+        };
+        let diags = [
+            [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]],
+            [[0., 0.], [1., 0.], [0., 1.], [1., 0.], [1., 1.], [0., 1.]],
+        ];
+        for (case, pos) in diags.into_iter().enumerate() {
+            for mode in 0..14 {
+                let flip: [bool; 2] = [mode & 1 != 0, mode & 2 != 0];
+                let quad = pos.map(|pos: [f32; 2]| Vertex {
+                    pos,
+                    uv: std::array::from_fn(|i| if flip[i] { 1. - pos[i] } else { pos[i] }),
+                    color: if mode == 12 {
+                        [210, 230, 202, 255]
+                    } else {
+                        [255; 4]
+                    },
+                });
+                let opaque = mode & 8 != 0;
+                let scissor = (mode & 4 != 0).then_some([5, 12, 240, 143]);
+                let cull = mode == 13;
+                let blend = match mode & 3 {
+                    0 => Some((0x302, 0x303)),
+                    1 => Some((1, 0x303)),
+                    2 => None,
+                    _ => Some((0x306, 0x307)),
+                };
+                let mut reference = Texture {
+                    size: [283, 179],
+                    rgba: [51, 61, 71, 255].repeat(283 * 179),
+                };
+                let mut fast = reference.clone();
+                for tri in quad.chunks_exact(3) {
+                    render(
+                        &mut reference,
+                        opaque,
+                        tri,
+                        Some(sampler),
+                        blend,
+                        scissor,
+                        cull,
+                    )
+                    .unwrap();
+                }
+                render(
+                    &mut fast,
+                    opaque,
+                    &quad,
+                    Some(sampler),
+                    blend,
+                    scissor,
+                    cull,
+                )
+                .unwrap();
+                let maximum = fast
+                    .rgba
+                    .iter()
+                    .zip(&reference.rgba)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap();
+                let tolerance = if cull || mode & 3 == 3 || mode == 12 {
+                    0
+                } else {
+                    1
+                };
+                assert!(
+                    maximum <= tolerance,
+                    "diagonal {case}, mode {mode}: max channel delta {maximum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_quad_blit_does_not_skip_sampled_effects() {
+        let source = Texture {
+            size: [17, 13],
+            rgba: (0..17 * 13 * 4).map(|i| (i * 37 + i / 7) as u8).collect(),
+        };
+        let sampler = Sampler {
+            texture: &source,
+            wrap: [0x812f; 2],
+            min: 0x2601,
+            mag: 0x2601,
+            shock_line: None,
+            chromatic: [0.; 2],
+            invert_color: [0.; 3],
+        };
+        let quad = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]].map(|pos| Vertex {
+            pos,
+            uv: pos,
+            color: [255; 4],
+        });
+        let mut baseline = Texture {
+            size: [34, 26],
+            rgba: vec![0; 34 * 26 * 4],
+        };
+        let mut effect = baseline.clone();
+        assert!(render(
+            &mut baseline,
+            false,
+            &quad,
+            Some(sampler),
+            None,
+            None,
+            false
+        )
+        .unwrap());
+        for active in [
+            Sampler {
+                chromatic: [0.1, 0.],
+                invert_color: [0.; 3],
+                ..sampler
+            },
+            Sampler {
+                shock_line: Some(ShockLine {
+                    time: 4.1,
+                    edges: [0., 0.2, 0.8, 1.],
+                    waves: 45.,
+                    strength: [0.2, -0.15],
+                    center: 0.25,
+                    max_distance: 1.,
+                    axis_y: true,
+                    dual: false,
+                    reverse: false,
+                    scale_inv: [1., 1.],
+                    aspect: 2.,
+                    aspect_inv: 0.5,
+                }),
+                ..sampler
+            },
+        ] {
+            assert!(!render(&mut effect, false, &quad, Some(active), None, None, false).unwrap());
+            assert_ne!(baseline.rgba, effect.rgba);
+        }
+    }
+
+    #[test]
+    fn retained_linear_fast_path_matches_direct_combined_effect() {
+        let [w, h] = [17, 7];
+        let texture = Texture {
+            size: [w, h],
+            rgba: (0..w * h * 4).map(|i| (i * 37) as u8).collect(),
+        };
+        let sampler = Sampler {
+            texture: &texture,
+            wrap: [0x812F; 2],
+            min: 0x2601,
+            mag: 0x2601,
+            shock_line: Some(ShockLine {
+                time: 4.1,
+                edges: [0., 0.2, 0.8, 1.],
+                waves: 45.,
+                strength: [0.2, -0.15],
+                center: 0.25,
+                max_distance: 1.,
+                axis_y: true,
+                dual: false,
+                reverse: false,
+                scale_inv: [1., 1.],
+                aspect: 2.,
+                aspect_inv: 0.5,
+            }),
+            chromatic: [0.237, -0.177],
+            invert_color: [0.; 3],
+        };
+        let baked = sampler.bake_retained().unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+                let expected = sampler.sample(uv, 0x2601).map(|v| (v * 255.).round() as u8);
+                let px = &baked.rgba[(y * w + x) * 4..][..4];
+                assert!(
+                    expected.iter().zip(px).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "sample ({x}, {y}) expected {expected:?}, got {px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retained_chromatic_effect_samples_distinct_channels() {
+        let t = Texture {
+            size: [3, 1],
+            rgba: vec![9, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+        };
+        let sampler = Sampler {
+            texture: &t,
+            wrap: [0x812F; 2],
+            min: 0x2600,
+            mag: 0x2600,
+            shock_line: None,
+            chromatic: [1. / 3., 0.],
+            invert_color: [0.; 3],
+        };
+        let baked = sampler.bake_retained().unwrap();
+        assert_eq!(&baked.rgba[4..8], &[90, 60, 30, 120]);
+        assert_eq!(&t.rgba[4..8], &[50, 60, 70, 80]);
+    }
 
     #[test]
     fn scissored_rgb_clear_writes_only_lower_left_and_retains_opaque_alpha() {
@@ -306,6 +941,9 @@ mod tests {
             wrap: [0x812f, 0x812f],
             min: 0x2601,
             mag: 0x2601,
+            shock_line: None,
+            chromatic: [0.; 2],
+            invert_color: [0.; 3],
         };
         assert_eq!(s.sample([0.75, 0.5], 0x2600)[..3], [0., 0., 1.]);
         assert_eq!(s.sample([0.5, 0.5], 0x2601)[..3], [0.5, 0., 0.5]);
@@ -331,4 +969,25 @@ mod tests {
         .unwrap();
         assert!(target.rgba.chunks_exact(4).all(|p| p == [0, 0, 128, 255]));
     }
+}
+
+#[test]
+fn shock_line_displaces_sample_inside_band_only() {
+    let wave = ShockLine {
+        time: -std::f32::consts::FRAC_PI_2,
+        edges: [0., 0.25, 0.75, 1.],
+        waves: 0.,
+        strength: [0.1, 0.2],
+        center: 0.,
+        max_distance: 0.,
+        axis_y: false,
+        dual: false,
+        reverse: false,
+        scale_inv: [1., 1.],
+        aspect: 2.,
+        aspect_inv: 0.5,
+    };
+    let p = wave.map([0.5, 0.25]);
+    assert!((p[0] - 0.6).abs() < 1e-6 && (p[1] - 0.35).abs() < 1e-6);
+    assert_eq!(wave.map([0., 0.25]), [0., 0.25]);
 }

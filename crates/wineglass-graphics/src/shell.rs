@@ -359,7 +359,7 @@ impl ShellApp {
 
     pub(crate) fn prepare_guest_sampler_textures(
         &mut self,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
     ) {
@@ -1365,7 +1365,12 @@ impl ShellApp {
                 textures.retain(|_, (weak, _)| weak.strong_count() > 0);
                 for draw in draws.iter() {
                     let mut mesh = egui::Mesh::default();
-                    if let Some(texture) = &draw.texture {
+                    if let Some(id) = self
+                        .native_guest_textures
+                        .resident_id(draw.resident.as_ref(), draw.sampler)
+                    {
+                        mesh.texture_id = id;
+                    } else if let Some(texture) = draw.cpu_texture() {
                         if let Some(id) = self.native_guest_textures.id(texture, draw.sampler) {
                             mesh.texture_id = id;
                         } else {
@@ -1389,12 +1394,15 @@ impl ShellApp {
                                 .1;
                             mesh.texture_id = handle.id();
                         }
+                    } else if draw.resident.is_some() {
+                        // Never turn a failed image into an opaque white mesh.
+                        continue;
                     }
                     for v in &draw.vertices {
                         let pos = r.min + egui::vec2(v.pos[0] * r.width(), v.pos[1] * r.height());
                         mesh.vertices.push(egui::epaint::Vertex {
                             pos,
-                            uv: if draw.texture.is_some() {
+                            uv: if draw.texture.is_some() || draw.resident.is_some() {
                                 v.uv.into()
                             } else {
                                 egui::epaint::WHITE_UV
@@ -1563,6 +1571,7 @@ fn render_offscreen_rgba_inner(
     ))
     .map_err(|e| ShellError::VulkanUnavailable(e.to_string()))?;
 
+    let device = Arc::new(device);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen-target"),
@@ -1697,8 +1706,8 @@ fn render_offscreen_rgba_inner(
 
 struct InnerGpu {
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
 }
@@ -1740,6 +1749,7 @@ struct FrameMailboxState {
     latest: Option<GuestFrameUpdate>,
     wake: Option<FrameWake>,
     signal: FrameSignal,
+    present_gpu: Option<Arc<crate::resident_present::SharedPresentGpu>>,
 }
 
 impl FrameMailboxState {
@@ -1754,6 +1764,18 @@ impl FrameMailboxState {
 }
 
 impl FrameMailbox {
+    /// The latest window-device generation, or None before readiness and on shutdown.
+    pub fn present_gpu(&self) -> Option<Arc<crate::resident_present::SharedPresentGpu>> {
+        self.state.lock().unwrap().present_gpu.clone()
+    }
+
+    pub(crate) fn set_present_gpu(
+        &self,
+        gpu: Option<Arc<crate::resident_present::SharedPresentGpu>>,
+    ) {
+        self.state.lock().unwrap().present_gpu = gpu;
+    }
+
     pub fn publish(&self, frame: GuestFrameUpdate) {
         let wake = {
             let mut state = self.state.lock().unwrap();
@@ -1939,6 +1961,7 @@ mod guest_title_tests {
                     Draw {
                         vertices: Vec::new(),
                         texture: None,
+                        resident: None,
                         additive: false,
                         sampler: None,
                     };
@@ -2332,6 +2355,17 @@ pub fn run_shell_with_guest_lifecycle(
                     };
                     surface.configure(&device, &config);
                     let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+                    let device=Arc::new(device);
+                    let queue=Arc::new(queue);
+                    if let Some(frames) = &frames {
+                        if std::env::var_os("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT")
+                            .is_some_and(|value|value=="1")
+                        {
+                            frames.set_present_gpu(Some(Arc::new(crate::resident_present::SharedPresentGpu::new(
+                                device.clone(),queue.clone()
+                            ))));
+                        }
+                    }
                     app.native_guest_textures = Default::default();
                     gpu = Some(InnerGpu {
                         surface,
@@ -2589,6 +2623,11 @@ pub fn run_shell_with_guest_lifecycle(
                     _ => {
                         window.request_redraw();
                     }
+                }
+            }
+            Event::LoopExiting => {
+                if let Some(frames) = &frames {
+                    frames.set_present_gpu(None);
                 }
             }
             Event::AboutToWait => {

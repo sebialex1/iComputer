@@ -53,6 +53,7 @@ pub struct Context {
     presented_window_color: Option<RenderbufferId>,
     framebuffers: framebuffers::Framebuffers,
     depth_func: u32,
+    depth_mask: Option<bool>,
     depth_clear: Option<f32>,
     stencil_clear: u32,
     line_width: Option<f32>,
@@ -234,6 +235,7 @@ impl Context {
     }
 
     pub fn present(&mut self, screen: (f32, f32)) {
+        framebuffers::Framebuffers::warm_gpu_if_enabled();
         let (width, height) = self
             .active_window_drawable()
             .map_or(screen, |extent| (extent.logical[0], extent.logical[1]));
@@ -340,6 +342,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glIsEnabled",
         "glBlendFunc",
         "glDepthFunc",
+        "glDepthMask",
         "glClearDepthf",
         "glClearStencil",
         "glLineWidth",
@@ -461,7 +464,14 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                         ctx.blend = (arg[0], arg[1]);
                         ctx.blend_set = true;
                     }
-                    "glDepthFunc" => ctx.depth_func = arg[0],
+                    "glDepthFunc" => {
+                        if (0x0200..=0x0207).contains(&arg[0]) {
+                            ctx.depth_func = arg[0];
+                        } else {
+                            ctx.fail(0x500);
+                        }
+                    }
+                    "glDepthMask" => ctx.depth_mask = Some(arg[0] as u8 != 0),
                     "glClearDepthf" => {
                         ctx.depth_clear = Some(f32::from_bits(a.fp[0] as u32).clamp(0., 1.));
                     }
@@ -1085,4 +1095,10 @@ fn reset_pass_round_trips_clear_values_using_exact_guest_widths() {
     assert_eq!(get_floats(&mem, 0x1010, 4), [0.; 4]);
     assert_eq!(get_floats(&mem, 0x1004, 1), [1.]);
     assert_eq!(mem.read_u32(0x1000).unwrap(), 0);
+}
+
+pub(crate) fn set_live_resident_gpu(
+    presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
+) {
+    framebuffers::set_live_resident_gpu(presenter);
 }

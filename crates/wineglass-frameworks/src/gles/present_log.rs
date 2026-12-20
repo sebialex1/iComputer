@@ -124,6 +124,7 @@ mod tests {
                 vertices: source.to_vec(),
                 texture: None,
                 sampler: None,
+                resident: None,
                 additive: false,
             });
             ctx.back_vertices = 3;
@@ -150,6 +151,7 @@ mod tests {
             ],
             texture: None,
             sampler: None,
+            resident: None,
             additive: false,
         });
         another.present((801., 400.));

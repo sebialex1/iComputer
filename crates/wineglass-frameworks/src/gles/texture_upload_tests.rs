@@ -22,6 +22,9 @@ fn padded_packed_rgba_upload_samples_translucent_checker() {
         wrap: [0x812f; 2],
         min: 0x2600,
         mag: 0x2600,
+        shock_line: None,
+        chromatic: [0.; 2],
+        invert_color: [0.; 3],
     };
     let mut surface = Texture {
         size: [2, 2],
