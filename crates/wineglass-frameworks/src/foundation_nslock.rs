@@ -244,8 +244,14 @@ mod tests {
         let (mut g, mem, id) = setup();
         assert_eq!(send(&mut g, &mem, id, "init", 0), id);
         let other = g.objc.alloc_object("NSObject");
-        assert_eq!(instance_message(&mut g, other, "lock", &args(0), &mem), None);
-        assert_eq!(instance_message(&mut g, id, "isLocked", &args(0), &mem), None);
+        assert_eq!(
+            instance_message(&mut g, other, "lock", &args(0), &mem),
+            None
+        );
+        assert_eq!(
+            instance_message(&mut g, id, "isLocked", &args(0), &mem),
+            None
+        );
     }
 
     #[test]
@@ -281,9 +287,15 @@ mod tests {
         assert_eq!(send(&mut g, &mem, id, "lockBeforeDate:", 0x9000), 0);
         let l = &g.locks.entries[&id];
         assert_eq!(l.unbounded_waits, 1);
-        assert_eq!(l.depth, 1, "a failed acquisition must not disturb the holder");
+        assert_eq!(
+            l.depth, 1,
+            "a failed acquisition must not disturb the holder"
+        );
         let summary = g.locks.missing.summary(4);
-        assert!(summary.contains("NSLock lockBeforeDate: (unwaited)"), "{summary}");
+        assert!(
+            summary.contains("NSLock lockBeforeDate: (unwaited)"),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -339,6 +351,9 @@ mod tests {
         let described = send(&mut g, &mem, id, "description", 0);
         assert_eq!(g.get_string(described), Some("save lock"));
         let summary = g.locks.missing.summary(4);
-        assert!(summary.contains("NSLock description (unnamed)"), "{summary}");
+        assert!(
+            summary.contains("NSLock description (unnamed)"),
+            "{summary}"
+        );
     }
 }

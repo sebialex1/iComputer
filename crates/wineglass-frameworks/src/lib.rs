@@ -31,6 +31,7 @@ mod foundation_format;
 mod foundation_http;
 mod foundation_nslock;
 mod foundation_nsrecursivelock;
+mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
 mod gles;
 mod nsdata_storage;
@@ -284,6 +285,7 @@ pub struct FrameworkState {
     pub battery_monitoring_enabled: bool,
     pub network_policy: wineglass_host::NetworkPolicy,
     foundation_http: foundation_http::Http,
+    nsurlrequest_copy: foundation_nsurlrequest_mutable_copy::Accounting,
     pub offline: bool,
     audio_session: audio_session::AudioSession,
     pub views: HashMap<u64, ViewState>,
@@ -1918,6 +1920,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
 
                 if let Some(result) = foundation_http::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsurlrequest_mutable_copy::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
                     return result;
                 }
                 if let Some(result) = foundation_nsuserdefaults::instance_message(
