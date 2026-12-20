@@ -755,7 +755,6 @@ mod tests {
 
     const PUBLIC: &str = "93.184.216.34:443";
 
-
     #[test]
     fn raw_request_serialization_pins_authority_and_closes_connection() {
         let mut r = req("https://guest-example.com/search?q=fixture");
@@ -892,10 +891,16 @@ mod tests {
                 assert_eq!(hop.name.as_deref(), Some("guest-example.com"));
                 assert_eq!(hop.port, 443);
                 assert_eq!(hop.address, "93.184.216.34".parse::<IpAddr>().unwrap());
-                assert_eq!(hop.url.as_str(), "https://guest-example.com/search?q=guest-secret");
+                assert_eq!(
+                    hop.url.as_str(),
+                    "https://guest-example.com/search?q=guest-secret"
+                );
                 assert_eq!(
                     hop.headers,
-                    [("Authorization".to_owned(), "Bearer secret-bearer".to_owned())]
+                    [(
+                        "Authorization".to_owned(),
+                        "Bearer secret-bearer".to_owned()
+                    )]
                 );
                 assert_eq!(hop.body, "@not-a-host-file\né");
                 // The OS curl configuration built from those same values stays

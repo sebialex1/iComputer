@@ -2530,6 +2530,12 @@ fn first_call_trace(name: &str, handled: bool) {
 fn worker_call_trace(name: &str, args: [u64; 8], call_site: u64, handled: bool) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
+    if matches!(
+        name,
+        "_pthread_mutex_lock" | "_pthread_mutex_unlock" | "_usleep" | "_clock_gettime_nsec_np"
+    ) {
+        return;
+    }
     if N.fetch_add(1, Ordering::Relaxed) < 4000 {
         eprintln!(
             "[wineglass:workercall] {name} a0={:#x} a1={:#x} a2={:#x} site={call_site:#x}{}",

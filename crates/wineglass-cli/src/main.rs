@@ -570,13 +570,15 @@ fn run_cmd(args: &[String]) -> ExitCode {
     }
     let allow_local_network = args.iter().any(|a| a == "--allow-local-network");
     let offline = std::env::var_os("WINEGLASS_OFFLINE").is_some();
-    let public_network = match wineglass_host::net::public_access::PublicNetwork::from_args(args, offline, headless) {
-        Ok(network) => network.map(Arc::new),
-        Err(error) => {
-            eprintln!("run: {error}");
-            return ExitCode::from(2);
-        }
-    };
+    let public_network =
+        match wineglass_host::net::public_access::PublicNetwork::from_args(args, offline, headless)
+        {
+            Ok(network) => network.map(Arc::new),
+            Err(error) => {
+                eprintln!("run: {error}");
+                return ExitCode::from(2);
+            }
+        };
     if args.iter().any(|a| a == "--demo-calculator") {
         if headless {
             eprintln!("run: --demo-calculator needs a window (drop --headless)");

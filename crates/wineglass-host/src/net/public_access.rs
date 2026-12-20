@@ -131,9 +131,7 @@ impl PublicNetwork {
 
     pub fn remember_at(&self, host: &str, endpoint: SocketAddr, now: Instant) {
         if !self.allows_host(host, endpoint.port())
-            || super::TcpAccess::PublicOnly
-                .check_target(endpoint)
-                .is_err()
+            || super::TcpAccess::PublicOnly.check_target(endpoint).is_err()
         {
             return;
         }

@@ -127,9 +127,7 @@ fn read_response(
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Err(unavailable("HTTPS transfer timed out"))
             }
             // Some servers close the TCP stream without a TLS close_notify.
@@ -163,7 +161,10 @@ impl Scanner {
     fn new() -> Self {
         Self {
             body: None,
-            chunk: ChunkCursor { offset: 0, done: false },
+            chunk: ChunkCursor {
+                offset: 0,
+                done: false,
+            },
         }
     }
 
@@ -312,7 +313,9 @@ fn normalize(response: Vec<u8>, method: &str) -> Result<Vec<u8>, NetworkError> {
         Framing::Length(length) => {
             let body = &response[head_end..];
             if body.len() < length {
-                return Err(unavailable("HTTPS response ended before its content length"));
+                return Err(unavailable(
+                    "HTTPS response ended before its content length",
+                ));
             }
             let mut out = Vec::with_capacity(head_end + length);
             out.extend_from_slice(&response[..head_end]);
@@ -359,7 +362,9 @@ fn chunked_body(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn trim_space(bytes: &[u8]) -> &[u8] {
@@ -392,10 +397,7 @@ fn status_of(response: &[u8]) -> Option<u16> {
 /// literal address when the guest asked for one; the pinned route decides only
 /// where the bytes are sent.
 fn server_name(hop: &Hop) -> Result<ServerName<'static>, NetworkError> {
-    let name = hop
-        .name
-        .clone()
-        .unwrap_or_else(|| hop.address.to_string());
+    let name = hop.name.clone().unwrap_or_else(|| hop.address.to_string());
     ServerName::try_from(name.trim_end_matches('.').to_owned())
         .map_err(|_| NetworkError::InvalidUrl("invalid HTTPS server name".into()))
 }
@@ -437,10 +439,7 @@ fn failed(context: &str, detail: impl std::fmt::Display) -> NetworkError {
 /// Keeps one diagnostic detail to a printable, fixed-size fragment: error
 /// text may reach a log, never a header or body.
 fn bounded(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    text.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
 /// One always-on line per hop, so a device log shows whether the request was
@@ -459,10 +458,7 @@ struct Trace {
 impl Trace {
     fn new(hop: &Hop) -> Self {
         Self {
-            host: hop
-                .name
-                .clone()
-                .unwrap_or_else(|| hop.address.to_string()),
+            host: hop.name.clone().unwrap_or_else(|| hop.address.to_string()),
             port: hop.port,
             method: hop.method.clone(),
             handshake: "none",

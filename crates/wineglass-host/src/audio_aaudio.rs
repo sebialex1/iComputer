@@ -46,7 +46,10 @@ extern "C" {
     fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
     fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, channels: i32);
     fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, rate: i32);
-    fn AAudioStreamBuilder_setBufferCapacityInFrames(builder: *mut AAudioStreamBuilder, frames: i32);
+    fn AAudioStreamBuilder_setBufferCapacityInFrames(
+        builder: *mut AAudioStreamBuilder,
+        frames: i32,
+    );
     fn AAudioStreamBuilder_setFramesPerDataCallback(builder: *mut AAudioStreamBuilder, frames: i32);
     fn AAudioStreamBuilder_setDataCallback(
         builder: *mut AAudioStreamBuilder,
