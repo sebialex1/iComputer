@@ -291,3 +291,11 @@ run for the APK artifact, install on R5CW10M42JP and verify GD online Featured p
 portrait-launch-shows-demo bug (T499/T500 in TASK_QUEUE.md).
 
 Spawned: 500-task queue in TASK_QUEUE.md, waves 1-10 of 50. Subagent rules unchanged (AGENT_BRIEF.md).
+
+## 2026-12-20 23:05 - 500 tasks assigned to 50 live agents (slot-limited)
+
+Concurrency cap is 50 agents per task tree. Instead of one task per agent, each agent
+`wg_tNNN` (T001..T050) owns a strided share of TASK_QUEUE.md: task NN, NN+50, NN+100 ... so
+50 agents cover all 500 rows, 10 tasks each, worked sequentially. Each task still gets its own
+log `agents/<TASKID>.md` and its own DONE/BLOCKED message. If a slot frees, new agents should
+pick up any row that is still `queued` in TASK_QUEUE.md and has no log file.
