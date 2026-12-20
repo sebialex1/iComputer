@@ -150,7 +150,7 @@ impl Default for Http {
             strict: None,
             trace: Trace::from_env(),
             execute: Arc::new(|req, route| match route {
-                Route::Legacy(policy) => net::execute_http(req, policy),
+                Route::Legacy(policy) => net::session::execute(req, policy),
                 Route::Public(policy) => {
                     net::execute_public_https_with_host_policy(req, |host, port| policy(host, port))
                 }

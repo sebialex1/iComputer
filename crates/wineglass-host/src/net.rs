@@ -15,6 +15,18 @@ mod tcp;
 pub use tcp::{BoundedTcp, DarwinNetError, TcpAccess, TcpFamily, TcpStatus, TCP_IO_MAX};
 mod body_bound;
 mod chunked;
+mod addrinfo_flags;
+mod alpn;
+mod auth_basic;
+mod conn_reuse;
+mod cookie_store;
+mod dns_cache;
+mod sni_check;
+mod socket_timeout;
+mod urlcache;
+pub mod session;
+#[cfg(target_os = "android")]
+mod tls_resume;
 
 use std::collections::HashMap;
 use std::fmt;

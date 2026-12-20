@@ -230,14 +230,21 @@ pub fn plan(
 
 /// Cheap syntactic test for "this was meant to be an address".
 ///
+/// Public so the guest `getaddrinfo` path can reject an ambiguous numeric
+/// spelling (`010.1.1.1`, `1.2.3.4.5`) as `EAI_NONAME` without duplicating the
+/// rule, which is what makes it resolver-independent instead of
+/// resolver-dependent. An empty node is not numeric.
+///
 /// Kept deliberately narrow: a leading digit plus only address characters, or
 /// a `%` zone, or more than one dot. Anything else is a hostname and may reach
 /// the bounded resolver, which applies the real name policy.
-fn looks_numeric(node: &str) -> bool {
+pub fn looks_numeric(node: &str) -> bool {
     if node.contains('%') {
         return true;
     }
-    let first = node.as_bytes()[0];
+    let Some(&first) = node.as_bytes().first() else {
+        return false;
+    };
     if first.is_ascii_digit() {
         let allowed = node
             .bytes()
