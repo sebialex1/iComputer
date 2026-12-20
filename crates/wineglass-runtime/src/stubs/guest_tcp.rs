@@ -28,6 +28,15 @@ const SO_ERROR: u32 = 0x1007;
 const SO_TYPE: u32 = 0x1008;
 const SO_NOSIGPIPE: u32 = 0x1022;
 const TCP_NODELAY: u32 = 1;
+// Darwin tuning options curl 7.48 issues best-effort (CURLOPT_TCP_KEEPALIVE,
+// buffer sizing). The host stream owns the real values; accept and ignore.
+const SO_REUSEADDR: u32 = 0x4;
+const SO_KEEPALIVE: u32 = 0x8;
+const SO_SNDBUF: u32 = 0x1001;
+const SO_RCVBUF: u32 = 0x1002;
+const TCP_KEEPALIVE: u32 = 0x10;
+const TCP_KEEPINTVL: u32 = 0x101;
+const TCP_KEEPCNT: u32 = 0x102;
 const MSG_DONTWAIT: u32 = 0x80;
 
 const EBADF: u32 = 9;
@@ -445,13 +454,24 @@ impl<T: Transport> GuestSockets<T> {
             }
             "setsockopt" => {
                 let key = (y as u32, z as u32);
-                if !matches!(key, (IPPROTO_TCP, TCP_NODELAY) | (SOL_SOCKET, SO_NOSIGPIPE)) {
+                let tuning = matches!(
+                    key,
+                    (SOL_SOCKET, SO_KEEPALIVE | SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF)
+                        | (IPPROTO_TCP, TCP_KEEPALIVE | TCP_KEEPINTVL | TCP_KEEPCNT)
+                );
+                if !tuning
+                    && !matches!(key, (IPPROTO_TCP, TCP_NODELAY) | (SOL_SOCKET, SO_NOSIGPIPE))
+                {
                     return Err(ENOPROTOOPT);
                 }
                 if u as u32 != 4 {
                     return Err(EINVAL);
                 }
                 checked_output(mem, t, 4)?;
+                if tuning {
+                    mem.read_u32(t).map_err(|_| EFAULT)?;
+                    return Ok(0);
+                }
                 let enabled = mem.read_u32(t).map_err(|_| EFAULT)? != 0;
                 match key {
                     (IPPROTO_TCP, TCP_NODELAY) => {
@@ -803,6 +823,31 @@ mod tests {
             StubOutcome::Return(1)
         );
         assert_eq!(mem.read_bytes(0x1086, 2).unwrap(), [32, 0]);
+    }
+
+    #[test]
+    fn guest_tcp_accepts_curl_keepalive_and_buffer_tuning() {
+        let (mut reg, mut mem, _) = setup();
+        call(&mut reg, &mut mem, "socket", &[2, 1, 0]);
+        mem.write_u32(0x1080, 1).unwrap();
+        for (level, opt) in [(0xffff, 0x8), (0xffff, 0x1002), (6, 0x10), (6, 0x101)] {
+            assert_eq!(
+                call(&mut reg, &mut mem, "setsockopt", &[100, level, opt, 0x1080, 4]),
+                StubOutcome::Return(0)
+            );
+        }
+        assert_eq!(
+            call(&mut reg, &mut mem, "setsockopt", &[100, 0xffff, 0x8, 0x1080, 2]),
+            err(22)
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "setsockopt", &[100, 0xffff, 0x8, 0, 4]),
+            err(14)
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "setsockopt", &[100, 0xffff, 0x1234, 0x1080, 4]),
+            err(42)
+        );
     }
 
     #[test]

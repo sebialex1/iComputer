@@ -139,6 +139,14 @@ impl GuestMemory {
         let n = self.mapped.partition_point(|&(s, _)| s <= addr);
         n > 0 && end <= self.prefix_end[n - 1]
     }
+    /// End of the mapped region containing `addr` with the greatest end, if any.
+    /// Max end over regions with start <= addr; it contains addr iff it exceeds it.
+    #[inline]
+    fn mapped_end(&self, addr: u64) -> Option<u64> {
+        let n = self.mapped.partition_point(|&(s, _)| s <= addr);
+        let end = *self.prefix_end.get(n.checked_sub(1)?)?;
+        (addr < end).then_some(end)
+    }
     /// Single-page fast write: one mapping check, one page lookup, no Vec.
     #[inline]
     fn write_small<const N: usize>(&mut self, addr: u64, bytes: [u8; N]) -> MemResult<()> {
@@ -235,7 +243,7 @@ impl GuestMemory {
             let n = (4096 - off).min(remain);
             match self.pages.get(&page) {
                 Some(p) => out.extend_from_slice(&p[off..off + n]),
-                None => out.extend(std::iter::repeat(0u8).take(n)),
+                None => out.resize(out.len() + n, 0),
             }
             cur += n as u64;
             remain -= n;
@@ -454,11 +462,7 @@ impl GuestMemory {
                 // A short mapped prefix may contain the terminator. Report an
                 // unmapped byte only after consuming every mapped byte before it.
                 let end = self
-                    .mapped
-                    .iter()
-                    .filter(|&&(start, end)| start <= cur && cur < end)
-                    .map(|&(_, end)| end)
-                    .max()
+                    .mapped_end(cur)
                     .ok_or(MemoryError::Unmapped { addr: cur, len: 1 })?;
                 (end - cur).min(page_limit)
             };
@@ -488,11 +492,7 @@ impl GuestMemory {
             // overlapping mappings are allowed, and a NUL in this span must
             // succeed even if a later byte would fault.
             let end = self
-                .mapped
-                .iter()
-                .filter(|&&(start, end)| start <= cur && cur < end)
-                .map(|&(_, end)| end)
-                .max()
+                .mapped_end(cur)
                 .ok_or(MemoryError::Unmapped { addr: cur, len: 1 })?;
             let off = (cur % PAGE_SIZE) as usize;
             let n = (end - cur)
@@ -503,7 +503,11 @@ impl GuestMemory {
                 break;
             };
             let bytes = &page[off..off + n];
-            let nul = bytes.iter().position(|&b| b == 0);
+            let nul = if self.fast_string_paths && bytes.len() >= 16 {
+                memchr::memchr(0, bytes)
+            } else {
+                bytes.iter().position(|&b| b == 0)
+            };
             let take = nul.unwrap_or(n);
             if out.is_empty() && (nul.is_some() || n == max) {
                 return Ok(String::from_utf8_lossy(&bytes[..take]).into_owned());
@@ -826,5 +830,68 @@ mod fastpath_tests {
         m.reservation = Some((0x3000, 8));
         m.write_u8(0x3004, 1).unwrap();
         assert!(m.reservation.is_none());
+    }
+}
+
+#[cfg(test)]
+mod memory_fastpath_bench {
+    use super::*;
+    use std::time::Instant;
+    fn time<F: FnMut()>(name: &str, iters: u32, mut f: F) {
+        f();
+        let t = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        let ns = t.elapsed().as_nanos() as f64 / f64::from(iters);
+        println!("BENCH {name}: {ns:.0} ns/iter");
+    }
+    /// Run: cargo test -p wineglass-runtime --offline --locked memory_fastpath_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn guest_memory_microbench() {
+        let mut m = GuestMemory::new();
+        // Many mapped fragments make linear region scans visible.
+        for i in 0..200u64 {
+            m.map_region(0x1000_0000 + i * 0x10_0000, 0x8_0000);
+        }
+        m.map_region(0x2000, 0x40000);
+        let big = vec![0xa5u8; 64 * 1024];
+        m.write_bytes(0x2000, &big).unwrap();
+        let mut s = vec![b'x'; 300];
+        s.push(0);
+        m.write_bytes(0x5000, &s).unwrap();
+        let mut sink = 0usize;
+        time("read_cstring_300B", 20000, || {
+            sink += m.read_cstring(0x5000, 4096).unwrap().len();
+        });
+        time("find_nul_300B", 20000, || {
+            sink += m.find_nul(0x5000, 4096).unwrap().unwrap_or(0) as usize;
+        });
+        time("read_cstring_20KB_multipage", 2000, || {
+            m.write_bytes(0x9000, &vec![b'y'; 20000]).unwrap();
+            m.write_bytes(0x9000 + 20000, &[0]).unwrap();
+            sink += m.read_cstring(0x9000, 1 << 20).unwrap().len();
+        });
+        time("read_bytes_64KB", 2000, || {
+            sink += m.read_bytes(0x2000, 65536).unwrap().len();
+        });
+        time("write_bytes_64KB", 2000, || {
+            m.write_bytes(0x2000, &big).unwrap();
+        });
+        time("move_bytes_16KB", 2000, || {
+            m.move_bytes(0x2100, 0x2000, 16384).unwrap();
+        });
+        time("read_u64_x1000", 2000, || {
+            for i in 0..1000u64 {
+                sink = sink.wrapping_add(m.read_u64(0x2000 + i * 8).unwrap() as usize);
+            }
+        });
+        time("write_u32_x1000", 2000, || {
+            for i in 0..1000u64 {
+                m.write_u32(0x2000 + i * 4, i as u32).unwrap();
+            }
+        });
+        println!("sink {sink}");
     }
 }

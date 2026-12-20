@@ -5,6 +5,9 @@ use super::{stub_handler, GuestMemory, StubOutcome, StubRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[path = "guest_tcp_ca_bundle.rs"]
+pub mod ca_bundle;
+
 const ENXIO: u32 = 6;
 const EACCES: u32 = 13;
 const ENOTTY: u32 = 25;
@@ -79,6 +82,22 @@ pub(super) fn install(reg: &mut StubRegistry) {
         }),
     );
     add("if_indextoname", stub_handler(|_, _, _| StubOutcome::Return(0)));
+    // OpenSSL's OPENSSL_issetugid() gates getenv(OPENSSL_CONF/SSL_CERT_*);
+    // the guest is never setuid.
+    add("issetugid", stub_handler(|_, _, _| StubOutcome::Return(0)));
+    // Signal masks: single mediated process, nothing is ever blocked.
+    // int sigprocmask(int, const sigset_t *, sigset_t *); old set = empty.
+    for name in ["sigprocmask", "pthread_sigmask"] {
+        add(
+            name,
+            stub_handler(|a, mem: &mut GuestMemory, _| {
+                if a.args[2] != 0 && mem.write_u32(a.args[2], 0).is_err() {
+                    return fail(14);
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+    }
     // const char *gai_strerror(int): static guest strings, cached per code.
     let cache: Arc<Mutex<HashMap<i32, u64>>> = Arc::default();
     add(
@@ -153,6 +172,18 @@ mod tests {
             "nodename nor servname provided, or not known"
         );
         assert_eq!(call(&mut reg, &mut mem, "gai_strerror", args), StubOutcome::Return(ptr));
+    }
+
+    #[test]
+    fn openssl_probes_are_benign() {
+        let (mut reg, mut mem) = setup();
+        assert_eq!(call(&mut reg, &mut mem, "issetugid", [0; 8]), StubOutcome::Return(0));
+        mem.write_u32(0x1000, 0xffff).unwrap();
+        let mut args = [0; 8];
+        args[2] = 0x1000;
+        assert_eq!(call(&mut reg, &mut mem, "sigprocmask", args), StubOutcome::Return(0));
+        assert_eq!(mem.read_u32(0x1000).unwrap(), 0);
+        assert_eq!(call(&mut reg, &mut mem, "pthread_sigmask", [0; 8]), StubOutcome::Return(0));
     }
 
     #[test]
