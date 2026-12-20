@@ -502,6 +502,7 @@ fn run_live(
     // count is reported, so surface it when it grows, at most every few seconds.
     let mut audio_underruns = 0u64;
     let mut audio_report = Instant::now();
+    let mut last_slow_callback_log: Option<Instant> = None;
 
     // The Android surface is already up when the guest starts, so this is the
     // platform's equivalent of the CLI's first focused-and-presented window.
@@ -571,12 +572,16 @@ fn run_live(
                         }
                     }
                 }
-                if elapsed > Duration::from_millis(40) {
+                if elapsed > Duration::from_millis(40)
+                    && last_slow_callback_log
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+                {
                     wlog!(
                         log,
                         "slow guest display callback {:.1} ms",
                         elapsed.as_secs_f64() * 1000.0
                     );
+                    last_slow_callback_log = Some(Instant::now());
                 }
             }
         }

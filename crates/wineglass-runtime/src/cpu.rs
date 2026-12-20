@@ -387,12 +387,15 @@ impl Machine {
             guest_callbacks: stub_callbacks::GuestCallbacks::default(),
             tlv: tlv::ThreadLocals::default(),
             next_thread_slice: 2048,
+            // These paths have differential coverage against the scalar
+            // implementations. They are the default interpreter paths; set the
+            // corresponding variable to "0" to force the reference path.
             fast_pair_probe: std::env::var_os("WINEGLASS_FAST_PAIR_PROBE").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+                != Some(std::ffi::OsStr::new("0")),
             fast_instruction_slice: std::env::var_os("WINEGLASS_FAST_INSTRUCTION_SLICE").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+                != Some(std::ffi::OsStr::new("0")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+                != Some(std::ffi::OsStr::new("0")),
         }
     }
 

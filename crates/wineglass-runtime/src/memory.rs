@@ -46,8 +46,10 @@ pub struct GuestMemory {
 impl GuestMemory {
     pub fn new() -> Self {
         Self {
+            // memchr is observationally identical here; opt out with "0" only
+            // when bisecting a suspected string-path incompatibility.
             fast_string_paths: std::env::var_os("WINEGLASS_FAST_STRING_PATHS").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+                != Some(std::ffi::OsStr::new("0")),
             ..Self::default()
         }
     }

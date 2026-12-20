@@ -145,6 +145,7 @@ pub struct StubRegistry {
     handlers: HashMap<String, StubHandler>,
     data_words: HashMap<String, u32>,
     pub(crate) on_main_thread: bool,
+    worker_call_trace_enabled: bool,
     thread_startup_trace_remaining: u8,
     guest_network_trace: guest_network_trace::Trace,
     pub log: StubLog,
@@ -167,6 +168,8 @@ impl StubRegistry {
             handlers: HashMap::new(),
             data_words: HashMap::new(),
             on_main_thread: true,
+            worker_call_trace_enabled: std::env::var_os("WINEGLASS_WORKER_CALL_TRACE")
+                .is_some_and(|value| value == "1"),
             thread_startup_trace_remaining: if std::env::var_os("WINEGLASS_TRACE_THREAD_STARTUP")
                 .is_some_and(|value| value == "1")
             {
@@ -296,7 +299,7 @@ impl StubRegistry {
         self.log.record(name, args, call_site);
         let handler = Self::get_handler(&self.handlers, name);
         first_call_trace(name, handler.is_some());
-        if !self.on_main_thread {
+        if self.worker_call_trace_enabled && !self.on_main_thread {
             worker_call_trace(name, args, call_site, handler.is_some());
         }
         let handler = handler?;
