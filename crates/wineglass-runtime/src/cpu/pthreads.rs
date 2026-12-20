@@ -619,6 +619,22 @@ impl Machine {
             }
             _ => return Err(ExecError::Pthread("unimplemented pthread operation")),
         };
+        if matches!(
+            op,
+            "pthread_create"
+                | "pthread_cond_wait"
+                | "pthread_cond_signal"
+                | "pthread_cond_broadcast"
+        ) {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 400 {
+                eprintln!(
+                    "[wineglass:threadop] {op} thread={active} a={a:#x} b={b:#x} c={c:#x} status={status} parked={}",
+                    self.threads.waiting(active)
+                );
+            }
+        }
         if self.stubs.thread_startup_trace_enabled()
             && (op.starts_with("semaphore_") || matches!(op, "pthread_create" | "pthread_detach"))
         {
