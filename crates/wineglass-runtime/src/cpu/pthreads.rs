@@ -1,13 +1,16 @@
 //! Cooperative guest pthreads. CPU contexts and stacks are private; guest memory and
 //! imports are shared. Blocking operations park the current context instead of blocking
 //! the host/UI thread. This is not a host pthread or real-time scheduling implementation.
+mod dispatch;
 mod guest_wait;
 mod mach_semaphore;
 mod sleep;
+mod sync_extra;
 
 use super::{CpuState, ExecError, Machine, EXIT_SENTINEL};
 use crate::stubs::{pthread_attrs, StubOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use sync_extra::CondDeadline;
 
 const MAIN: u64 = 1;
 const EAGAIN: u64 = 35;
@@ -17,6 +20,7 @@ const EINVAL: u64 = 22;
 const EPERM: u64 = 1;
 const ESRCH: u64 = 3;
 const ENOTSUP: u64 = 45;
+const ETIMEDOUT: u64 = 60;
 const DESTROYED_MUTEX_SIGNATURE: u64 = 0x0000_dead_6d75_7478;
 const MAX_THREADS: usize = 64;
 const MAX_TLS_KEYS: u64 = 128;
@@ -41,6 +45,21 @@ enum Wait {
     Condition {
         condition: u64,
         mutex: u64,
+        deadline: Option<std::time::Instant>,
+    },
+    DispatchSemaphore {
+        addr: u64,
+        deadline: Option<std::time::Instant>,
+    },
+    DispatchGroup {
+        addr: u64,
+        deadline: Option<std::time::Instant>,
+    },
+    /// Parked in dispatch_sync until the queued job finishes.
+    DispatchSync,
+    RwLock {
+        addr: u64,
+        write: bool,
     },
     Join {
         thread: u64,
@@ -96,6 +115,7 @@ struct Worker {
     exiting: Option<u64>,
     tls_pass: u8,
     tls_seen: BTreeSet<u64>,
+    job: Option<dispatch::Job>,
 }
 
 mod wait_queue {
@@ -165,6 +185,8 @@ pub(super) struct Threads {
     values: BTreeMap<(u64, u64), u64>,
     libcpp_key: Option<u64>,
     main_status: Option<u64>,
+    dispatch: dispatch::Dispatch,
+    rwlocks: BTreeMap<u64, sync_extra::RwState>,
 }
 
 impl Default for Threads {
@@ -187,6 +209,8 @@ impl Default for Threads {
             values: BTreeMap::new(),
             libcpp_key: None,
             main_status: None,
+            dispatch: dispatch::Dispatch::default(),
+            rwlocks: BTreeMap::new(),
         }
     }
 }
@@ -253,7 +277,11 @@ impl Threads {
 
     fn resume(&mut self, id: u64, status: Option<u64>) {
         if id == MAIN {
-            self.main_status = status;
+            // A None resume must not discard a status (e.g. ETIMEDOUT) that
+            // was recorded while the thread was still queued for a mutex.
+            if status.is_some() {
+                self.main_status = status;
+            }
         } else if let Some(worker) = self.workers.get_mut(&id) {
             if let (Some(cpu), Some(status)) = (&mut worker.cpu, status) {
                 cpu.x[0] = status;
@@ -371,6 +399,7 @@ impl Machine {
             _ => op,
         };
         let active = self.threads.active;
+        let mut tail: Option<(u64, u64, u64)> = None;
         let status = match op {
             "semaphore_create" | "semaphore_destroy" | "semaphore_signal" | "semaphore_wait" => {
                 self.mach_semaphore_call(op, a, b, c, d)
@@ -568,8 +597,6 @@ impl Machine {
                 // Default process-private attributes only.
                 if a == 0 || !self.memory.is_mapped(a, 48) {
                     EINVAL
-                } else if b != 0 {
-                    ENOTSUP
                 } else if self.threads.has_condition_waiter(a) {
                     EBUSY
                 } else {
@@ -596,7 +623,33 @@ impl Machine {
                     EINVAL
                 }
             }
-            "pthread_cond_wait" => {
+            "pthread_cond_wait" | "pthread_cond_timedwait" | "pthread_cond_timedwait_relative_np" => {
+                let timed = op != "pthread_cond_wait";
+                let deadline = if timed {
+                    match self.cond_deadline(op, c) {
+                        Ok(deadline) => deadline,
+                        Err(status) => {
+                            self.cpu.x[0] = status;
+                            self.cpu.pc = return_pc;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    CondDeadline::Forever
+                };
+                let deadline = match deadline {
+                    CondDeadline::Forever => None,
+                    CondDeadline::At(instant) => Some(instant),
+                    CondDeadline::Elapsed => {
+                        // Already timed out: report it without blocking, as
+                        // long as the caller really owns the mutex.
+                        let owned = self.pthread_get_lock(b)
+                            && self.threads.locks[&b].owner == active;
+                        self.cpu.x[0] = if owned { ETIMEDOUT } else { EINVAL };
+                        self.cpu.pc = return_pc;
+                        return Ok(());
+                    }
+                };
                 if !self.pthread_get_condition(a) || !self.pthread_get_lock(b) {
                     EINVAL
                 } else {
@@ -605,6 +658,7 @@ impl Machine {
                         self.threads.park(Wait::Condition {
                             condition: a,
                             mutex: b,
+                            deadline,
                         });
                         self.threads.unlock(b)
                     } else if lock.owner == 0 && lock.kind == 0 {
@@ -614,6 +668,7 @@ impl Machine {
                         self.threads.park(Wait::Condition {
                             condition: a,
                             mutex: b,
+                            deadline,
                         });
                         0
                     } else {
@@ -621,8 +676,24 @@ impl Machine {
                     }
                 }
             }
-            _ => return Err(ExecError::Pthread("unimplemented pthread operation")),
+            _ => match self.extra_call(op, args)? {
+                sync_extra::Extra::Status(status) => status,
+                sync_extra::Extra::Tail { func, x0, x1 } => {
+                    tail = Some((func, x0, x1));
+                    0
+                }
+                sync_extra::Extra::Unknown => {
+                    return Err(ExecError::Pthread("unimplemented pthread operation"))
+                }
+            },
         };
+        if let Some((func, x0, x1)) = tail {
+            self.cpu.x[0] = x0;
+            self.cpu.x[1] = x1;
+            self.cpu.x[30] = return_pc;
+            self.cpu.pc = func;
+            return Ok(());
+        }
         if matches!(
             op,
             "pthread_create"
@@ -690,12 +761,22 @@ impl Machine {
         }
         // Darwin static normal initializer. Accept the old runtime's zero-filled
         // representation too, but bind it to a real mutex the first time.
-        if matches!(self.memory.read_u64(addr), Ok(0 | 0x32aa_aba7)) {
-            self.threads.locks.insert(addr, Lock::default());
-            true
-        } else {
-            false
-        }
+        // Error-checking/recursive/first-fit static initialisers carry
+        // their own signatures (0x32AAABA1/2/3).
+        let kind = match self.memory.read_u64(addr) {
+            Ok(0 | 0x32aa_aba7 | 0x32aa_aba3) => 0,
+            Ok(0x32aa_aba1) => 1,
+            Ok(0x32aa_aba2) => 2,
+            _ => return false,
+        };
+        self.threads.locks.insert(
+            addr,
+            Lock {
+                kind,
+                ..Lock::default()
+            },
+        );
+        true
     }
 
     fn pthread_create(&mut self, out: u64, attr: u64, entry: u64, argument: u64) -> u64 {
@@ -744,6 +825,7 @@ impl Machine {
                 exiting: None,
                 tls_pass: 0,
                 tls_seen: BTreeSet::new(),
+                job: None,
             },
         );
         self.threads.ready.push_back(id);
@@ -918,6 +1000,7 @@ impl Machine {
         if let Some(address) = self.threads.errno_slots.remove(&id) {
             self.memory.release_scratch(address);
         }
+        let job = self.threads.workers.get_mut(&id).and_then(|w| w.job.take());
         let worker = self.threads.workers.get_mut(&id).unwrap();
         worker.result = Some(value);
         self.memory.release_scratch(worker.stack);
@@ -941,13 +1024,19 @@ impl Machine {
                 self.threads.resume(joining, Some(0));
             }
         }
+        if let Some(job) = job {
+            self.dispatch_job_done(job);
+        }
         Ok(())
     }
 
     fn abandon_faulted_worker(&mut self, mut id: u64) {
         // A fault has no successful exit value. No guest destructors run
         // on the bad context, and non-robust mutex ownership isn't faked.
-        while let Some(worker) = self.threads.workers.remove(&id) {
+        while let Some(mut worker) = self.threads.workers.remove(&id) {
+            if let Some(job) = worker.job.take() {
+                self.dispatch_job_done(job);
+            }
             self.threads.ready.retain(|&other| other != id);
             self.threads.blocked.discard_thread(id);
             self.threads.stub_waits.remove(&id);

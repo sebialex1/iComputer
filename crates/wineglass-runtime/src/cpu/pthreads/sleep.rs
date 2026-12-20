@@ -12,10 +12,12 @@ impl Threads {
                 Wait::Sleep(deadline) => Some(deadline),
                 _ => None,
             })
+            .chain(self.next_wait_deadline())
             .min()
     }
 
     fn wake_sleepers(&mut self, now: Instant) {
+        self.expire_waits(now);
         let mut i = 0;
         while i < self.blocked.len() {
             if matches!(self.blocked[i].1, Wait::Sleep(deadline) if deadline <= now) {
@@ -50,6 +52,7 @@ impl Machine {
             let now = Instant::now();
             if deadline <= now {
                 self.threads.wake_sleepers(now);
+                self.dispatch_fire_timers(now);
                 break;
             }
             if !self.threads.main_waiting() || !self.threads.ready.is_empty() {

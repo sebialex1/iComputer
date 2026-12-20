@@ -127,7 +127,83 @@ fn basename(mem: &mut GuestMemory, path: u64) -> u64 {
     path + start as u64
 }
 
+mod sysinfo;
+
+/// Operations implemented by the cooperative scheduler (cpu/pthreads/*).
+const SCHEDULER_OPS: &[&str] = &[
+    "pthread_cond_timedwait",
+    "pthread_cond_timedwait_relative_np",
+    "pthread_main_np",
+    "pthread_getname_np",
+    "pthread_once",
+    "pthread_rwlock_init",
+    "pthread_rwlock_destroy",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_tryrdlock",
+    "pthread_rwlock_wrlock",
+    "pthread_rwlock_trywrlock",
+    "pthread_rwlock_unlock",
+    "os_unfair_lock_lock",
+    "os_unfair_lock_trylock",
+    "os_unfair_lock_unlock",
+    "dispatch_queue_create",
+    "dispatch_queue_create_with_target",
+    "dispatch_queue_attr_make_with_qos_class",
+    "dispatch_queue_attr_make_initially_inactive",
+    "dispatch_get_main_queue",
+    "dispatch_get_global_queue",
+    "dispatch_queue_get_label",
+    "dispatch_retain",
+    "dispatch_release",
+    "dispatch_suspend",
+    "dispatch_resume",
+    "dispatch_activate",
+    "dispatch_set_target_queue",
+    "dispatch_async",
+    "dispatch_async_f",
+    "dispatch_barrier_async",
+    "dispatch_barrier_async_f",
+    "dispatch_after",
+    "dispatch_after_f",
+    "dispatch_sync",
+    "dispatch_sync_f",
+    "dispatch_barrier_sync",
+    "dispatch_barrier_sync_f",
+    "dispatch_once",
+    "dispatch_apply",
+    "dispatch_apply_f",
+    "dispatch_group_create",
+    "dispatch_group_enter",
+    "dispatch_group_leave",
+    "dispatch_group_wait",
+    "dispatch_group_async",
+    "dispatch_group_async_f",
+    "dispatch_group_notify",
+    "dispatch_group_notify_f",
+    "dispatch_semaphore_create",
+    "dispatch_semaphore_wait",
+    "dispatch_semaphore_signal",
+];
+
 pub(super) fn install(reg: &mut StubRegistry) {
+    for name in SCHEDULER_OPS {
+        reg.register(name, stub_handler(|_, _, _| StubOutcome::Pthread));
+    }
+    sysinfo::install(reg);
+    // Attribute objects only need to exist; the scheduler ignores them.
+    for name in ["pthread_condattr_init", "pthread_condattr_destroy", "pthread_condattr_setpshared", "pthread_mutexattr_setpshared", "pthread_mutexattr_setprotocol", "sched_yield", "os_unfair_lock_assert_owner", "os_unfair_lock_assert_not_owner"] {
+        reg.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
+    }
+    reg.register(
+        "pthread_mutexattr_gettype",
+        stub_handler(|a, mem, _| {
+            let ok = a.args[0] != 0 && a.args[1] != 0;
+            match (ok, mem.read_u32(a.args[0])) {
+                (true, Ok(kind)) if kind <= 2 && mem.write_u32(a.args[1], kind).is_ok() => StubOutcome::Return(0),
+                _ => StubOutcome::Return(22),
+            }
+        }),
+    );
     for (name, v) in [
         ("getpid", PID),
         ("getuid", UID),
