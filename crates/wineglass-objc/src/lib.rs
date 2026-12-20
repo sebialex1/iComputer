@@ -2,6 +2,8 @@
 //! (`objc_allocateClassPair` / `class_addMethod` / `objc_registerClassPair`),
 //! object allocation, and IMP lookup for real `objc_msgSend` dispatch.
 
+pub mod missing;
+
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

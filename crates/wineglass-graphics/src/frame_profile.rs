@@ -129,6 +129,8 @@ pub(super) struct HostProfiler {
     skipped_sequences: u64,
     gap: Samples,
     publication_age: Samples,
+    acquire: Samples,
+    present_call: Samples,
 }
 
 impl HostProfiler {
@@ -144,7 +146,19 @@ impl HostProfiler {
             skipped_sequences: 0,
             gap: Samples::default(),
             publication_age: Samples::default(),
+            acquire: Samples::default(),
+            present_call: Samples::default(),
         }
+    }
+
+    /// CPU time blocked in surface acquire (FIFO back-pressure shows here).
+    pub(super) fn acquired(&mut self, blocked: Duration) {
+        self.acquire.record(blocked);
+    }
+
+    /// CPU time spent inside queue submit + present.
+    pub(super) fn present_call(&mut self, took: Duration) {
+        self.present_call.record(took);
     }
 
     /// Record after a successful host app surface submit/present call, not
@@ -172,12 +186,15 @@ impl HostProfiler {
         }
         self.start = now;
         if self.submissions == 0 {
+            self.acquire.summarize();
+            self.present_call.summarize();
             return None;
         }
         let line = format!(
-            "[wineglass:frame-stutter] host app submission interval_ms={:.0} new_guest_frames={} skipped_guest_sequences={} gap=[{}] publication_age=[{}]",
+            "[wineglass:frame-stutter] host app submission interval_ms={:.0} new_guest_frames={} skipped_guest_sequences={} gap=[{}] publication_age=[{}] acquire=[{}] present_call=[{}]",
             ms(span), self.submissions, self.skipped_sequences,
             self.gap.summarize(), self.publication_age.summarize(),
+            self.acquire.summarize(), self.present_call.summarize(),
         );
         self.submissions = 0;
         self.skipped_sequences = 0;
@@ -220,6 +237,8 @@ mod tests {
         let mut p = HostProfiler::new(base);
         let at = base + Duration::from_millis(12);
         p.submitted(at, 2, base);
+        p.acquired(Duration::from_millis(9));
+        p.present_call(Duration::from_millis(2));
         p.submitted(at + Duration::from_millis(50), 2, base);
         p.submitted(
             at + Duration::from_millis(30),
@@ -231,6 +250,8 @@ mod tests {
         assert!(report.contains("new_guest_frames=2 skipped_guest_sequences=2"));
         assert!(report.contains("gap=[n=1 sampled=1 p95_ms=30.00 worst_ms=30.00]"));
         assert!(report.contains("publication_age=[n=2 sampled=2 p95_ms=12.00 worst_ms=12.00]"));
+        assert!(report.contains("acquire=[n=1 sampled=1 p95_ms=9.00"));
+        assert!(report.contains("present_call=[n=1 sampled=1 p95_ms=2.00"));
         assert!(p.report(base + REPORT_EVERY + REPORT_EVERY).is_none());
     }
 

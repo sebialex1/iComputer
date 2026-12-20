@@ -2354,6 +2354,10 @@ pub fn run_shell_with_guest_lifecycle(
                         desired_maximum_frame_latency: 2,
                     };
                     surface.configure(&device, &config);
+                    eprintln!(
+                        "[wineglass:graphics] surface present_mode={:?} max_frame_latency={} available={:?}",
+                        config.present_mode, config.desired_maximum_frame_latency, caps.present_modes
+                    );
                     let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
                     let device=Arc::new(device);
                     let queue=Arc::new(queue);
@@ -2518,7 +2522,11 @@ pub fn run_shell_with_guest_lifecycle(
                             );
                             let buffers = trace_elapsed(phase_start);
                             let acquire_started = Instant::now();
-                            let frame = match g.surface.get_current_texture() {
+                            let frame_result = g.surface.get_current_texture();
+                            if let Some(profiler) = &mut frame_profiler {
+                                profiler.acquired(acquire_started.elapsed());
+                            }
+                            let frame = match frame_result {
                                 Ok(f) => f,
                                 Err(wgpu::SurfaceError::Lost)
                                 | Err(wgpu::SurfaceError::Outdated) => {
@@ -2555,8 +2563,12 @@ pub fn run_shell_with_guest_lifecycle(
                                 g.renderer
                                     .render(&mut pass, &clipped, &screen_descriptor);
                             }
+                            let present_started = Instant::now();
                             g.queue.submit(std::iter::once(encoder.finish()));
                             frame.present();
+                            if let Some(profiler) = &mut frame_profiler {
+                                profiler.present_call(present_started.elapsed());
+                            }
                             let presented = trace_start(trace_host_timing);
                             if let (Some(profiler), Some(sample)) =
                                 (&mut frame_profiler, guest_stats.latest)
