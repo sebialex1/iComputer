@@ -271,11 +271,20 @@ impl LauncherUi {
         }
     }
 
+    /// Surfaces a host-side failure (a launch that could not start, storage
+    /// trouble) in the same notice bar the import flow uses, so the reason is
+    /// visible in the app instead of only in the log.
+    pub fn failed(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        wlog!(self.data.log, "notice: {message}");
+        self.notice = Some(message);
+    }
+
     /// Called when the host returns from a guest so the library re-scans.
     pub fn reloaded(&mut self) {
         if self.prefs.rescan_on_resume {
             wlog!(self.data.log, "resume: rescanning the library");
-            self.rescan();
+            let _ = self.rescan();
         } else {
             wlog!(self.data.log, "resume: rescan skipped, the setting is off");
         }
@@ -298,8 +307,11 @@ impl LauncherUi {
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "The app".into());
                 wlog!(self.data.log, "import: picker delivered {}", path.display());
-                self.rescan();
-                self.notice = Some(format!("{name} is in the library. Tap it to launch."));
+                // A scan that reported problems already put the first one in the
+                // notice bar, and that is more useful than a cheerful hello.
+                if self.rescan() {
+                    self.notice = Some(format!("{name} is in the library. Tap it to launch."));
+                }
             }
             crate::intent::PickOutcome::Cancelled => {
                 wlog!(self.data.log, "import: picker cancelled");
@@ -312,7 +324,9 @@ impl LauncherUi {
         }
     }
 
-    fn rescan(&mut self) {
+    /// Rebuilds the library list. Returns whether the scan was clean, so a
+    /// caller can decide between a success message and the reported problem.
+    fn rescan(&mut self) -> bool {
         let (entries, warnings) =
             library::scan(&self.apps, &self.import, &mut self.cache, &self.data.log);
         for warning in &warnings {
@@ -330,6 +344,7 @@ impl LauncherUi {
             entries.len()
         );
         self.entries = entries;
+        warnings.is_empty()
     }
 
     // ---------------------------------------------------------------- library
@@ -863,6 +878,11 @@ impl LauncherUi {
         let width = (screen.width() - 16.0).clamp(260.0, 480.0);
         let content_width = width - 2.0 * theme::SIDE;
         let max_height = (screen.height() - 48.0).max(220.0);
+        // Frame padding, the gap above the actions and the action row are fixed
+        // heights, so the details scroll gets exactly what is left. Deriving it
+        // instead of picking a constant keeps the action row on screen when the
+        // display is short.
+        let details_max = (max_height - 2.0 * theme::SIDE - 16.0 - theme::TAP).max(96.0);
         egui::Area::new(egui::Id::new("app-sheet"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
@@ -876,7 +896,7 @@ impl LauncherUi {
                         ui.set_width(content_width);
                         ScrollArea::vertical()
                             .id_source("app-details")
-                            .max_height((max_height - 100.0).max(112.0))
+                            .max_height(details_max)
                             .auto_shrink([false, true])
                             .drag_to_scroll(true)
                             .show(ui, |ui| {

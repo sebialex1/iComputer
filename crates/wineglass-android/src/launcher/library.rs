@@ -36,6 +36,9 @@ pub(crate) struct AppInfo {
     pub bytes: u64,
     pub modified: Option<SystemTime>,
     pub icon: Option<DecodedIcon>,
+    /// Why no icon could be read, when an icon entry existed but failed. This
+    /// is how a damaged archive shows up: the metadata reads, the icon does not.
+    pub icon_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -170,12 +173,28 @@ pub(crate) fn read_ipa(path: &Path) -> Result<AppInfo> {
         })
         .collect();
     candidates.sort_by_key(|(named, _)| !*named);
-    let icon = candidates
-        .into_iter()
-        .take(24)
-        .filter_map(|(_, key)| read_limited(&mut archive, &key, ICON_LIMIT).ok())
-        .filter_map(|data| decode_png(&data).ok())
-        .max_by_key(|icon| icon.width * icon.height);
+    let mut icon: Option<DecodedIcon> = None;
+    let mut icon_error: Option<String> = None;
+    for (_, key) in candidates.into_iter().take(24) {
+        let leaf = key.rsplit('/').next().unwrap_or(&key).to_string();
+        let decoded = read_limited(&mut archive, &key, ICON_LIMIT)
+            .and_then(|data| decode_png(&data).map_err(|error| error));
+        match decoded {
+            Ok(decoded) => {
+                let bigger = icon
+                    .as_ref()
+                    .is_none_or(|best| decoded.width * decoded.height > best.width * best.height);
+                if bigger {
+                    icon = Some(decoded);
+                }
+            }
+            Err(error) => {
+                if icon_error.is_none() {
+                    icon_error = Some(format!("{leaf}: {error}"));
+                }
+            }
+        }
+    }
     Ok(AppInfo {
         name,
         id,
@@ -183,6 +202,7 @@ pub(crate) fn read_ipa(path: &Path) -> Result<AppInfo> {
         bytes,
         modified,
         icon,
+        icon_error,
     })
 }
 
@@ -308,6 +328,12 @@ pub(crate) fn scan(
                 }
             },
         };
+        if let Some(error) = &info.icon_error {
+            warnings.push(format!(
+                "{}: icon unreadable, the archive may be damaged ({error})",
+                canonical.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
         entries.push(Entry {
             path: canonical,
             group,

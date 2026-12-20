@@ -77,6 +77,10 @@ pub mod intent {
     }
 }
 
+#[path = "../../src/touch.rs"]
+#[allow(dead_code)]
+mod touch;
+
 #[path = "../../src/launcher_ui.rs"]
 #[allow(dead_code, unused_imports)]
 pub mod launcher_ui;
@@ -86,6 +90,7 @@ mod ui_tests {
         appdata,
         launcher_ui::{Action, LauncherUi},
         logfile,
+        touch,
     };
     use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
     use serde_json::Value;
@@ -261,7 +266,13 @@ mod ui_tests {
 
     impl Harness {
         fn new(data: appdata::Data) -> Self {
-            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT));
+            Self::sized(data, WIDTH, HEIGHT)
+        }
+
+        /// A harness on an arbitrary logical display size, so layout can be
+        /// checked on short screens the fixed test size would never expose.
+        fn sized(data: appdata::Data, width: f32, height: f32) -> Self {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height));
             let launcher = LauncherUi::new(data);
             let mut harness = Self {
                 launcher,
@@ -286,7 +297,14 @@ mod ui_tests {
             };
             let (ctx, output, action) =
                 self.launcher
-                    .frame(raw, [(WIDTH * PPP) as u32, (HEIGHT * PPP) as u32], PPP);
+                    .frame(
+                        raw,
+                        [
+                            (self.screen.width() * PPP) as u32,
+                            (self.screen.height() * PPP) as u32,
+                        ],
+                        PPP,
+                    );
             if let Some(action) = action {
                 self.actions.push(match action {
                     Action::Launch(path) => HostAction::Launch(path),
@@ -330,12 +348,48 @@ mod ui_tests {
             self.release(pos);
         }
 
+        /// Feed one finger sample through the same gesture arbitration the
+        /// Android host uses, so drags exercise the real tap/scroll decision.
+        fn touch_sample(&mut self, gesture: &mut touch::Gesture, sample: touch::Sample) {
+            let pos = match sample {
+                touch::Sample::Down(x, y)
+                | touch::Sample::Move(x, y)
+                | touch::Sample::Up(x, y) => egui::pos2(x, y),
+            };
+            let mut events = vec![Event::PointerMoved(pos)];
+            for effect in gesture.feed(sample).into_iter().flatten() {
+                match effect {
+                    touch::Effect::Press => events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    }),
+                    touch::Effect::Release => events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    }),
+                    touch::Effect::Cancel => events.push(Event::PointerGone),
+                    touch::Effect::Scroll { dy } => events.push(Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: Default::default(),
+                    }),
+                }
+            }
+            self.frame(events);
+        }
+
         fn drag(&mut self, from: Pos2, to: Pos2) {
-            self.press(from);
+            let mut gesture = touch::Gesture::default();
+            self.touch_sample(&mut gesture, touch::Sample::Down(from.x, from.y));
             for step in 1..=8 {
                 let t = step as f32 / 8.0;
                 let pos = from.lerp(to, t);
-                self.frame(vec![Event::PointerMoved(pos)]);
+                self.touch_sample(&mut gesture, touch::Sample::Move(pos.x, pos.y));
+                let pos = pos;
                 if std::env::var_os("DEBUG_DRAG").is_some() {
                     let marker = self.text("Imported apps").first().map(|text| text.center());
                     let ctx = self.ctx.as_ref().unwrap();
@@ -348,7 +402,7 @@ mod ui_tests {
                     eprintln!("drag {step}: pos={pos:?}, Imported apps={marker:?}, down={down}, dragging={dragging}, dragged_id={:?}", ctx.dragged_id());
                 }
             }
-            self.release(to);
+            self.touch_sample(&mut gesture, touch::Sample::Up(to.x, to.y));
         }
 
         fn long_press(&mut self, pos: Pos2) {
@@ -472,7 +526,6 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "egui 0.28 drag ownership does not move the launcher scroll area; see BLOCKERS.md"]
     fn touch_drag_scrolls_settings() {
         let fixture = Fixture::new();
         fixture.seed_all_apps_hidden();
@@ -501,6 +554,25 @@ mod ui_tests {
         assert!(ui.has_text("Block Drop"), "launch must not hide the app");
         let settings = fixture.settings();
         assert!(settings["last_opened"][fixture.app_path().to_str().unwrap()].is_u64());
+    }
+
+    #[test]
+    fn app_sheet_actions_fit_short_screens() {
+        // The action row must stay on screen on every portrait size, including
+        // displays far shorter than the default test canvas.
+        for (width, height) in [(390.0, 844.0), (360.0, 753.0), (360.0, 600.0), (360.0, 420.0)] {
+            let fixture = Fixture::new();
+            let mut ui = Harness::sized(fixture.data(), width, height);
+            ui.open_sheet();
+            let open = ui.visible("Open");
+            let hide = ui.visible("Hide app");
+            let header = ui.visible("Source");
+            eprintln!("{width}x{height}: Source {header:?}, Open {open:?}, Hide app {hide:?}");
+            assert!(
+                open.y >= header.y,
+                "actions painted above the sheet content at {width}x{height}"
+            );
+        }
     }
 
     #[test]

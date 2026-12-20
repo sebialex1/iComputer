@@ -12,6 +12,7 @@ mod launcher_ui;
 mod logfile;
 mod platform;
 mod renderer;
+mod touch;
 
 use android_activity::AndroidApp;
 

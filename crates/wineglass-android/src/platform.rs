@@ -35,10 +35,9 @@ enum Lifecycle {
     Input,
 }
 
-#[derive(Default)]
-struct TouchState {
-    pressed: bool,
-}
+/// A finger both taps and scrolls, so the press is arbitrated before egui sees
+/// it; see `touch.rs` for why egui's own drag-to-scroll cannot do this.
+type TouchState = crate::touch::Gesture;
 
 pub struct Host {
     app: AndroidApp,
@@ -262,31 +261,41 @@ impl Host {
     }
 
     fn apply_touch(&mut self, phase: TouchPhase, x: f32, y: f32) {
+        use crate::touch::{Effect, Sample};
+
         let scale = self.pixels_per_point;
         let at = Pos2::new(x / scale, y / scale);
+        // Always report the position first: egui routes wheel deltas to whatever
+        // sits under the pointer.
         self.pending.push(Event::PointerMoved(at));
-        match phase {
-            TouchPhase::Down => {
-                self.touch.pressed = true;
-                self.pending.push(Event::PointerButton {
+        let sample = match phase {
+            TouchPhase::Down => Sample::Down(at.x, at.y),
+            TouchPhase::Move => Sample::Move(at.x, at.y),
+            TouchPhase::Up => Sample::Up(at.x, at.y),
+        };
+        for effect in self.touch.feed(sample).into_iter().flatten() {
+            match effect {
+                Effect::Press => self.pending.push(Event::PointerButton {
                     pos: at,
                     button: PointerButton::Primary,
                     pressed: true,
                     modifiers: Default::default(),
-                });
+                }),
+                Effect::Release => self.pending.push(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }),
+                // Drops the press without a click, so the widget under the
+                // finger is not activated by the end of a scroll.
+                Effect::Cancel => self.pending.push(Event::PointerGone),
+                Effect::Scroll { dy } => self.pending.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, dy),
+                    modifiers: Default::default(),
+                }),
             }
-            TouchPhase::Up => {
-                if self.touch.pressed {
-                    self.touch.pressed = false;
-                    self.pending.push(Event::PointerButton {
-                        pos: at,
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    });
-                }
-            }
-            TouchPhase::Move => {}
         }
         self.dirty = true;
     }
@@ -423,7 +432,13 @@ impl Host {
                 self.guest = Some(GuestView { shell, session });
                 self.dirty = true;
             }
-            Err(error) => wlog!(self.log, "launch failed: {error}"),
+            Err(error) => {
+                wlog!(self.log, "launch failed: {error}");
+                let reason = launch_failure_reason(&error);
+                self.launcher
+                    .failed(format!("Could not launch {name}: {reason}"));
+                self.dirty = true;
+            }
         }
     }
 
@@ -455,4 +470,26 @@ fn unix_seconds() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
+}
+
+/// Turns a bundle error into one sentence a player can act on.
+///
+/// The underlying errors are precise but long, and the most common one is a
+/// truncated or corrupt IPA, where "re-download the file" is the only advice
+/// that helps.
+fn launch_failure_reason(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("deflate")
+        || lower.contains("crc")
+        || lower.contains("zip")
+        || lower.contains("invalid ipa")
+        || lower.contains("not a readable ipa")
+    {
+        return "the IPA is damaged, so its files cannot be read. Download a fresh copy and import it again.".into();
+    }
+    if lower.contains("expected exactly one app") {
+        return "the IPA holds more than one app.".into();
+    }
+    // Keep the last clause of chained context: it names the actual failure.
+    error.rsplit(": ").next().unwrap_or(error).to_string()
 }
