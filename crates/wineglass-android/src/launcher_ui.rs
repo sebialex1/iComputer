@@ -45,12 +45,10 @@ mod prefs;
 #[path = "launcher/theme.rs"]
 mod theme;
 
-/// Build identity. The commit comes from the build environment when the
-/// packaging build supplies it; there is no build script in this crate to
-/// generate one, so the row says so instead of inventing a hash.
+/// Build identity supplied by build.rs from the source revision.
 const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
     Some(commit) => commit,
-    None => "not embedded",
+    None => "unavailable",
 };
 
 /// Something only the host can do, returned from [`LauncherUi::frame`].
@@ -104,10 +102,6 @@ pub struct LauncherUi {
     /// measured from this rather than `ui.available_width()`, because a scroll
     /// area can hand out an unbounded width.
     width: f32,
-    /// Logical height and density of the window, also taken from the frame
-    /// input, so the About section can state the real display it runs on.
-    height: f32,
-    density: f32,
     /// Kept across frames: egui memory holds scroll offsets and texture
     /// bookkeeping, and recreating it would reset both every frame.
     ctx: Context,
@@ -147,8 +141,6 @@ impl LauncherUi {
             prefs,
             settings_file,
             width: 360.0,
-            height: 780.0,
-            density: 3.0,
             entries: Vec::new(),
             cache: BTreeMap::new(),
             icons: icons::IconCache::default(),
@@ -185,12 +177,10 @@ impl LauncherUi {
         let screen_rect = raw.screen_rect;
         if let Some(rect) = screen_rect {
             self.width = rect.width();
-            self.height = rect.height();
         } else if size[0] > 0 && pixels_per_point > 0.0 {
             self.width = size[0] as f32 / pixels_per_point;
-            self.height = size[1] as f32 / pixels_per_point;
         }
-        self.density = pixels_per_point;
+        let _ = pixels_per_point;
         let time = raw.time;
         let mut input = Some(raw);
         let mut output: Option<FullOutput> = None;
@@ -350,10 +340,10 @@ impl LauncherUi {
         let mut import = false;
         let mut settings = false;
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add_space(theme::SIDE);
-            ui.label(RichText::new("Library").size(29.0).color(p.text));
+            ui.label(RichText::new("Library").size(28.0).color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(theme::SIDE - 8.0);
                 if theme::icon_button(ui, theme::Glyph::Gear, &p, "Settings").clicked() {
@@ -365,7 +355,7 @@ impl LauncherUi {
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(12.0);
         self.notice_bar(ui, &p);
 
         let items = self.visible_items();
@@ -373,10 +363,10 @@ impl LauncherUi {
         let empty = groups.is_empty();
 
         ScrollArea::vertical()
+            .id_source("library-scroll")
             .auto_shrink([false, false])
             .drag_to_scroll(true)
             .show(ui, |ui| {
-                ui.add_space(8.0);
                 if empty {
                     self.empty_state(ui, &p);
                 }
@@ -386,12 +376,10 @@ impl LauncherUi {
                     }
                     ui.horizontal(|ui| {
                         ui.add_space(theme::SIDE + 2.0);
-                        let (glyph, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                        theme::Glyph::Folder.paint(ui.painter(), glyph, p.faint);
                         ui.label(
-                            RichText::new(group.to_uppercase())
-                                .size(11.0)
-                                .color(p.faint),
+                            RichText::new(display_folder_name(group))
+                                .size(15.0)
+                                .color(p.text),
                         );
                     });
                     ui.add_space(8.0);
@@ -466,7 +454,8 @@ impl LauncherUi {
         let icon_side = (self.prefs.icon_size as f32)
             .min(cell_width - 18.0)
             .clamp(40.0, 80.0);
-        let height = icon_side + 30.0;
+        // A consistent tile rhythm: icon, 8 dp breathing room, one label line.
+        let height = icon_side + 28.0;
         let (rect, response) = ui.allocate_exact_size(vec2(cell_width, height), Sense::click());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item.name));
@@ -478,7 +467,7 @@ impl LauncherUi {
             .icons
             .texture(ui.ctx(), &item.path, item.info.icon.as_ref());
         let icon_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + 2.0 + icon_side / 2.0),
+            pos2(rect.center().x, rect.top() + icon_side / 2.0),
             Vec2::splat(icon_side),
         );
         theme::app_icon(ui, icon_rect, texture.as_ref(), &item.name, p);
@@ -587,6 +576,7 @@ impl LauncherUi {
         let mut restore = None;
 
         ScrollArea::vertical()
+            .id_source("settings-scroll")
             .auto_shrink([false, false])
             .drag_to_scroll(true)
             .show(ui, |ui| {
@@ -613,8 +603,8 @@ impl LauncherUi {
 
                 theme::section(ui, &p, "Folders");
                 theme::card(ui, &p, |ui| {
-                    theme::value_row(ui, &p, true, "Imported apps", &short_path(&self.apps));
-                    theme::value_row(ui, &p, false, "Drop folder", &short_path(&self.import));
+                    theme::value_row(ui, &p, true, "Imported apps", "Apps");
+                    theme::value_row(ui, &p, false, "Drop folder", "Inbox");
                     if theme::tap_row(ui, &p, false, "Import from drop folder", None).clicked() {
                         import_drop = true;
                     }
@@ -686,7 +676,7 @@ impl LauncherUi {
 
                 theme::section(ui, &p, "Logs");
                 theme::card(ui, &p, |ui| {
-                    if theme::tap_row(ui, &p, true, "View log", None).clicked() {
+                    if theme::tap_row(ui, &p, true, "Launcher log", None).clicked() {
                         open_logs = true;
                     }
                 });
@@ -700,16 +690,6 @@ impl LauncherUi {
                 theme::card(ui, &p, |ui| {
                     theme::value_row(ui, &p, true, "Wineglass Android", env!("CARGO_PKG_VERSION"));
                     theme::value_row(ui, &p, false, "Commit", COMMIT);
-                    theme::value_row(
-                        ui,
-                        &p,
-                        false,
-                        "Display",
-                        &format!(
-                            "{:.0} x {:.0} dp @ {:.2}x",
-                            self.width, self.height, self.density
-                        ),
-                    );
                 });
                 ui.add_space(28.0);
             });
@@ -779,6 +759,7 @@ impl LauncherUi {
 
         let text = self.log_text.clone().unwrap_or_else(|| "Loading…".into());
         ScrollArea::vertical()
+            .id_source("log-scroll")
             .auto_shrink([false, false])
             .drag_to_scroll(true)
             .stick_to_bottom(true)
@@ -866,7 +847,6 @@ impl LauncherUi {
         let mut close = false;
         let mut open = false;
         let mut hide = false;
-        let mut clear = false;
 
         egui::Area::new(egui::Id::new("app-sheet-scrim"))
             .order(Order::Foreground)
@@ -880,41 +860,35 @@ impl LauncherUi {
                 }
             });
 
-        let width = (screen.width() - 48.0).clamp(260.0, 400.0);
-        let max_height = (screen.height() - 80.0).max(240.0);
+        let width = (screen.width() - 16.0).clamp(260.0, 480.0);
+        let content_width = width - 2.0 * theme::SIDE;
+        let max_height = (screen.height() - 48.0).max(220.0);
         egui::Area::new(egui::Id::new("app-sheet"))
             .order(Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(p.sheet)
                     .stroke(Stroke::new(1.0_f32, p.edge))
                     .rounding(Rounding::same(theme::CARD))
-                    .inner_margin(Margin::same(18.0))
+                    .inner_margin(Margin::same(theme::SIDE))
                     .show(ui, |ui| {
-                        ui.set_width(width);
+                        ui.set_width(content_width);
                         ScrollArea::vertical()
-                            .max_height(max_height)
+                            .id_source("app-details")
+                            .max_height((max_height - 100.0).max(112.0))
                             .auto_shrink([false, true])
                             .drag_to_scroll(true)
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                        if theme::icon_button(ui, theme::Glyph::Close, &p, "Close")
-                                            .clicked()
-                                        {
-                                            close = true;
-                                        }
-                                    });
-                                });
+                                ui.set_width(content_width);
                                 ui.horizontal(|ui| {
                                     let (rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(74.0), Sense::hover());
+                                        ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
                                     let texture =
                                         self.icons.texture(ctx, &path, info.icon.as_ref());
                                     theme::app_icon(ui, rect, texture.as_ref(), &info.name, &p);
-                                    ui.add_space(14.0);
-                                    let room = (width - 74.0 - 14.0 - 12.0).max(80.0);
+                                    ui.add_space(12.0);
+                                    let room = (content_width - 56.0 - 68.0).max(80.0);
                                     ui.vertical(|ui| {
                                         ui.add_space(2.0);
                                         ui.label(
@@ -927,7 +901,7 @@ impl LauncherUi {
                                             .size(19.0)
                                             .color(p.text),
                                         );
-                                        ui.add_space(2.0);
+                                        ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(theme::elide_to(
                                                 ui,
@@ -946,15 +920,21 @@ impl LauncherUi {
                                             );
                                         }
                                     });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::icon_button(ui, theme::Glyph::Close, &p, "Close")
+                                            .clicked()
+                                        {
+                                            close = true;
+                                        }
+                                    });
                                 });
-                                ui.add_space(10.0);
-                                theme::value_row(ui, &p, false, "Source", &group);
+                                ui.add_space(12.0);
                                 theme::value_row(
                                     ui,
                                     &p,
                                     false,
-                                    "File",
-                                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                                    "Source",
+                                    &display_folder_name(&group),
                                 );
                                 theme::value_row(
                                     ui,
@@ -970,43 +950,38 @@ impl LauncherUi {
                                     "Last opened",
                                     &library::opened_label(opened),
                                 );
-                                ui.add_space(16.0);
-                                if theme::wide_button(ui, "Open", &p, true).clicked() {
-                                    open = true;
-                                }
-                                ui.add_space(8.0);
-                                if theme::wide_button(ui, "Hide app", &p, false).clicked() {
-                                    hide = true;
-                                }
-                                ui.add_space(6.0);
-                                let clear_response = theme::text_action(ui, "Clear data", p.faint);
-                                if clear_response.clicked() {
-                                    clear = true;
-                                }
-                                if let Some(note) = &self.sheet_notice {
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(note).size(11.5).color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
                             });
+                        ui.add_space(16.0);
+                        // Actions are outside the details scroll: they remain
+                        // visible and reachable on any portrait display.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let half = (content_width - 12.0) / 2.0;
+                            ui.allocate_ui_with_layout(
+                                vec2(half, theme::TAP),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    if theme::wide_button(ui, "Open", &p, true).clicked() {
+                                        open = true;
+                                    }
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(half, theme::TAP),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    if theme::outlined_button(ui, "Hide app", &p).clicked() {
+                                        hide = true;
+                                    }
+                                },
+                            );
+                        });
                     });
             });
 
         if close {
             self.detail = None;
             self.sheet_notice = None;
-        }
-        if clear {
-            wlog!(
-                self.data.log,
-                "clear data for {}: per-app data storage is not implemented in this build",
-                info.name
-            );
-            self.sheet_notice = Some("Clear data is not available in this build. Logged.".into());
         }
         if hide {
             self.prefs.hide(&path);
@@ -1052,21 +1027,16 @@ impl LauncherUi {
 
 /// Groups consecutive items by source folder. The scan already sorts by group,
 /// so this preserves its order while collecting each folder's apps.
-/// The last two components of a folder path. The absolute path inside the
-/// app's sandbox is noise on a phone, and printing it leaks storage layout.
-fn short_path(path: &Path) -> String {
-    let mut parts: Vec<String> = path
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let parts = parts.split_off(parts.len().saturating_sub(2));
-    if parts.is_empty() {
-        return String::from("app storage");
+fn display_folder_name(name: &str) -> String {
+    let leaf = Path::new(name)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if leaf.is_empty() {
+        "Imported apps".into()
+    } else {
+        leaf.into_owned()
     }
-    parts.join("/")
 }
 
 /// A quiet line of explanation, aligned with the card content it belongs to.
@@ -1100,8 +1070,8 @@ fn style(prefs: &prefs::Preferences) -> egui::Style {
     visuals.widgets.inactive.bg_fill = p.glass;
     visuals.widgets.inactive.weak_bg_fill = p.glass;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.ink);
+    visuals.selection.bg_fill = p.glass_strong;
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.text);
     style.visuals = visuals;
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 8.0);

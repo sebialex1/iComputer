@@ -3,8 +3,8 @@
 //! Near-black background, white and neutral gray type, hairline gray edges.
 //! There is no gradient, no glow and no colour in the chrome: the only colour on
 //! screen comes from the app icons, so any icon set sits on it without clashing.
-//! A single accent colour is allowed, and only for the one primary action,
-//! importing an IPA.
+//! No accent colours: importing is a white primary action and legacy accent
+//! preferences are deliberately ignored to keep all chrome neutral.
 //!
 //! Everything here is measured in logical points on the 4/8/12/16/24/32 scale.
 //! The host divides touch coordinates by `pixels_per_point` before handing them
@@ -20,32 +20,7 @@ pub(crate) const SIDE: f32 = 16.0;
 /// Smallest touch target the launcher ever allocates.
 pub(crate) const TAP: f32 = 44.0;
 /// Rounding for panels and sheets.
-pub(crate) const CARD: f32 = 16.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Accent {
-    pub name: &'static str,
-    pub rgb: (u8, u8, u8),
-}
-
-pub(crate) const ACCENTS: [Accent; 4] = [
-    Accent {
-        name: "Glacier",
-        rgb: (108, 176, 255),
-    },
-    Accent {
-        name: "Mint",
-        rgb: (104, 214, 178),
-    },
-    Accent {
-        name: "Lilac",
-        rgb: (170, 152, 255),
-    },
-    Accent {
-        name: "Amber",
-        rgb: (255, 194, 120),
-    },
-];
+pub(crate) const CARD: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -58,16 +33,13 @@ pub(crate) struct Palette {
     pub sheet: Color32,
     pub edge: Color32,
     pub hairline: Color32,
-    pub accent: Color32,
     pub ink: Color32,
 }
 
 impl Palette {
     pub(crate) fn new(accent: usize, opaque: bool) -> Self {
         let rgb = Color32::from_rgb;
-        let a = ACCENTS[accent.min(ACCENTS.len() - 1)].rgb;
-        let accent = rgb(a.0, a.1, a.2);
-        // Everything here is an opaque neutral. Translucent white over a sRGB
+        let _ = accent;
         // target composites in linear space and lands far lighter than the
         // alpha suggests, which is what made the first pass look grey.
         let (glass, glass_strong) = if opaque {
@@ -86,7 +58,6 @@ impl Palette {
             sheet,
             edge: rgb(46, 46, 46),
             hairline: rgb(33, 33, 33),
-            accent,
             ink: rgb(10, 10, 10),
         }
     }
@@ -108,7 +79,7 @@ fn mix(a: Color32, b: Color32, percent: u8) -> Color32 {
 pub(crate) fn wide_button(ui: &mut Ui, text: &str, p: &Palette, primary: bool) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), TAP + 4.0), Sense::click());
-    paint_button(ui, rect, 16.0, p, primary, &response);
+    paint_button(ui, rect, CARD, p, primary, &response);
     let color = if primary { p.ink } else { p.text };
     ui.painter().text(
         rect.center(),
@@ -116,6 +87,21 @@ pub(crate) fn wide_button(ui: &mut Ui, text: &str, p: &Palette, primary: bool) -
         text,
         FontId::proportional(16.0),
         color,
+    );
+    response
+}
+
+/// A quiet button beside a primary action.
+pub(crate) fn outlined_button(ui: &mut Ui, text: &str, p: &Palette) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAP), Sense::click());
+    ui.painter()
+        .rect(rect, CARD, p.glass, Stroke::new(1.0_f32, p.edge));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(15.0),
+        p.text,
     );
     response
 }
@@ -132,7 +118,7 @@ pub(crate) fn pill(ui: &mut Ui, text: &str, p: &Palette, primary: bool) -> Respo
     // The visible chrome is shorter than the touch target so the pill sits on
     // the same optical line as the square icon buttons beside it.
     let chrome = Rect::from_center_size(rect.center(), vec2(rect.width(), 32.0));
-    paint_button(ui, chrome, 14.0, p, primary, &response);
+    paint_button(ui, chrome, CARD, p, primary, &response);
     let color = if primary { p.ink } else { p.text };
     ui.painter()
         .text(chrome.center(), Align2::CENTER_CENTER, text, font, color);
@@ -217,25 +203,6 @@ pub(crate) fn tap_row(
     response
 }
 
-/// A borderless full-width tap target for a destructive or secondary action.
-pub(crate) fn text_action(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAP), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
-    let color = if response.is_pointer_button_down_on() {
-        Color32::WHITE
-    } else {
-        color
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(14.0),
-        color,
-    );
-    response
-}
-
 /// A read-only label/value row, used by the app information sheet.
 pub(crate) fn value_row(ui: &mut Ui, p: &Palette, first: bool, label: &str, value: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -256,7 +223,7 @@ pub(crate) fn value_row(ui: &mut Ui, p: &Palette, first: bool, label: &str, valu
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
-        p.text,
+        p.muted,
     );
 }
 
@@ -347,7 +314,7 @@ pub(crate) fn section(ui: &mut Ui, p: &Palette, title: &str) {
     // between the header and its card.
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
     ui.painter().text(
-        pos2(rect.left() + SIDE + 2.0, rect.center().y),
+        pos2(rect.left() + SIDE, rect.center().y),
         Align2::LEFT_CENTER,
         title.to_uppercase(),
         FontId::proportional(13.0),
@@ -359,8 +326,8 @@ pub(crate) fn section(ui: &mut Ui, p: &Palette, title: &str) {
 pub(crate) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::none()
         .fill(p.glass)
-        .rounding(Rounding::same(16.0))
-        .outer_margin(Margin::symmetric(SIDE - 4.0, 0.0))
+        .rounding(Rounding::same(CARD))
+        .outer_margin(Margin::symmetric(SIDE, 0.0))
         .inner_margin(Margin::symmetric(16.0, 0.0))
         .show(ui, add)
         .inner
@@ -404,7 +371,6 @@ pub(crate) enum Glyph {
     Back,
     Close,
     Chevron,
-    Folder,
 }
 
 impl Glyph {
@@ -457,17 +423,6 @@ impl Glyph {
             Self::Chevron => {
                 line(&[[6.4, 4.2], [10.2, 8.], [6.4, 11.8]]);
             }
-            Self::Folder => {
-                line(&[
-                    [1.9, 4.4],
-                    [6.1, 4.4],
-                    [7.6, 5.9],
-                    [14.1, 5.9],
-                    [14.1, 12.6],
-                    [1.9, 12.6],
-                    [1.9, 4.4],
-                ]);
-            }
         }
     }
 }
@@ -477,8 +432,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_clamps_the_accent_index() {
+    fn palette_keeps_all_chrome_neutral() {
         let p = Palette::new(99, false);
-        assert_eq!(p.accent, Color32::from_rgb(255, 194, 120));
+        assert_eq!(p.base, Color32::from_rgb(10, 10, 10));
+        assert_eq!(p.text.g(), p.text.b());
+        assert_eq!(p.glass.g(), p.glass.b());
     }
 }

@@ -1,0 +1,121 @@
+=== 1 app(s) per scenario ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_library_1.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 65280/2962440 (2.2%)
+bright pixels: 32986 (1.11%)
+
+=== settings_top ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_settings_top.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 1649400/2962440 (55.7%)
+bright pixels: 37351 (1.26%)
+log file 142 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+
+=== settings_bottom ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_settings_bottom.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 1662434/2962440 (56.1%)
+bright pixels: 37126 (1.25%)
+log file 142 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+
+=== logs ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_logs.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 32689/2962440 (1.1%)
+bright pixels: 14870 (0.50%)
+log file 142 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+
+=== logs_copy ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+action: copy 142 chars
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_logs_copy.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 36976/2962440 (1.2%)
+bright pixels: 16368 (0.55%)
+log file 199 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+log copy: handing 142 characters to the clipboard bridge
+
+=== logs_clear ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_logs_clear.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 18436/2962440 (0.6%)
+bright pixels: 8431 (0.28%)
+log file 35 bytes, last lines:
+log cleared from the in-app viewer
+
+=== app_sheet ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_app_sheet.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 1420140/2962440 (47.9%)
+bright pixels: 111765 (3.77%)
+log file 142 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+
+=== app_sheet_open ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+action: launch /tmp/wineglass-launcher-preview/fixture-4/apps/app-0.ipa
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_app_sheet_open.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 175028/2962440 (5.9%)
+bright pixels: 51227 (1.73%)
+log file 142 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+
+=== app_sheet_hide ===
+screen_rect after frame: [[0.0 0.0] - [390.0 844.0]]
+pixels_per_point: 3
+adapter: "NVIDIA GeForce RTX 2060"
+png: /home/mxxme/iComputer/crates/wineglass-android/harness/../../../docs/android-port-handoff/agents/preview_app_sheet_hide.png
+size: 1170x2532 (logical 390x844, ppp 3)
+non-dark pixels: 138018/2962440 (4.7%)
+bright pixels: 44609 (1.51%)
+log file 220 bytes, last lines:
+wineglass android starting
+library scanned: preview bundles
+library scanned: 4 bundle(s) from 1 source folder(s)
+library: rescanned, 4 app(s)
+hid app Block Drop (/tmp/wineglass-launcher-preview/fixture-4/apps/app-0.ipa)

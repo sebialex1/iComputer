@@ -1,68 +1,118 @@
 # Blockers
 
-Exact errors, what was tried, what remains. No vague "stuck" claims.
+## Open
+
+### Touch drag does not scroll the launcher pages in the focused harness
+
+- The reproducible test is `touch_drag_scrolls_settings` in
+  `crates/wineglass-android/harness/src/ui_tests.rs`. It is currently marked
+  ignored, not passing.
+- With four fixture-hidden apps, opening Settings by its real gear response
+  succeeds. A press followed by incremental upward pointer moves leaves the
+  section marker at `y=550.1666` before and after the drag; its last failing
+  assertion requires the marker to move at least 100 dp.
+- During the isolated trace, egui reported `is_decidedly_dragging=true`, while
+  `ctx.dragged_id()` did not acquire the scroll area. An explicitly targeted
+  egui wheel event does scroll, proving the page has overflow and can paint its
+  bottom sections. This has **not** been proven on Android touch hardware and
+  does not establish whether the defect is only in input replay or shared egui
+  interaction logic.
+- Owner: `launcher_ui`. Next isolate a minimal egui 0.28 replay and inspect
+  `ScrollArea` hit registration across the launcher's settling passes. Correct
+  the real input behavior, un-ignore the test, and only then switch the PNG
+  capture from wheel to touch drag. Do not add a separate cosmetic scrollbar or
+  delete the test to hide this blocker.
+
+### No Android device or ARM64 emulator proof
+
+This workstation has the Android NDK, but no attached device, AVD, system image
+or `adb` target. It is an x86_64 host and cannot execute the arm64 guest library
+natively. A preview PNG must never be described as a device screenshot.
+
+**Proof and plan:** obtain an ARM64 phone with `adb`, install the signed CI APK,
+open Logs and verify activity startup before testing import, touch, guest audio
+and app actions. Capture those observations with `device_*` PNGs. The previous
+CI artifact proves packaging of that older commit only; it is not a device test
+and additional verification is required for the current UI commit.
+
+### Per-app data deletion has no storage contract
+
+There is no guest per-app data root or removal API. The old `Clear data` button
+only logged a notice, saying it had not performed deletion.
+
+**Change:** the fake control is removed. No data erasure is claimed.
+
+**Owner and plan:** `guest_runtime` owns defining a bundle-ID-scoped data
+location and lifecycle semantics, including stopping a running session before
+deletion. Add size enumeration and a narrow host action. `launcher_ui` may then
+add confirmation, real byte counts and deletion. The control must never remove
+the imported IPA.
+
+### Runtime settings are omitted, not faked
+
+The UI has no host contract or implemented behavior to honestly offer these
+controls:
+
+- Display scale, fit, rotation and status bar: `platform.rs` and the guest
+  surface geometry need explicit mode preferences. Owner: host/platform.
+- Audio enable state or volume: the current guest audio bridge has no
+  persistent launcher-facing control or verified playback behavior. Owner:
+  `guest_runtime`, through `wineglass-host/src/audio_aaudio.rs` and session
+  lifecycle.
+- Input: touch translation is owned by `platform.rs`; no guest calibration or
+  controller mapping contract exists. Owner: host/platform.
+- Performance or frame cap: guest execution budgets and the host presentation
+  loop need a bounded, persistent control. Owner: `guest_runtime`/platform.
+- Compatibility diagnostics and automatic missing-API stubs: the loader needs
+  a validated diagnostic/export policy. A toggle cannot invent missing stubs.
+  Owner: `guest_runtime` and framework stub owners.
+- Storage cache/data sizes and deletion: no guest storage accounting or
+  deletion contract exists; see the per-app data blocker above. Owner:
+  `guest_runtime` first, then launcher settings.
+
+Implement the persistence and behavior first, then expose a single settings
+row through an explicit host action. Empty or diagnostic-only settings screens
+should not be added.
+
+### Source folder add/remove not available
+
+`intent.rs` offers an IPA picker, not an Android document-tree picker. Adding
+one requires `ACTION_OPEN_DOCUMENT_TREE`, persisted URI permission, an index of
+providers and controlled revocation. Owners: Android intent integration and
+library indexing. Until then, only the real `apps` and `import` roots are shown.
+
+### Android-specific host behavior is unverified
+
+Offscreen tests can verify that the UI emitted `ImportIpa`, `Launch`, `CopyText`
+and `ShareText`. They cannot prove a copy reached the system clipboard, that a
+provider URI imported, or that the Android share sheet opened. These need the
+device test above.
+
+### Visual preview scripts require coordinates appropriate to the layout
+
+Pointer-based PNG scripts must be updated after deliberate layout changes. A
+PNG remaining on the old page is not by itself proof that a control failed.
+Assertions must use the actual final widget coordinates and retained persisted
+state. The reproducible harness is in
+`crates/wineglass-android/harness/`; its README notes this explicitly.
 
 ## Resolved
 
-### `ld.lld: error: unable to find library -laaudio`
+### AAudio API link
 
-- Cause: `cargo-ndk` defaults to `--platform 21`, and `libaaudio.so` ships only
-  from API 26. The AAudio backend cannot link at API 21.
-- Fix: build with `-P 26`. Verified that
-  `$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/26/libaaudio.so`
-  exists, and that the 21 directory does not provide it.
-- Consequence: the APK `minSdkVersion` must be 26, matching the Rust target.
+Build with API 26 (`cargo ndk -t arm64-v8a -P 26`); Android's `libaaudio.so`
+is unavailable at cargo-ndk's API 21 default. The manifest minimum matches.
 
-### Local `--release` link killed under memory pressure
+### Local release link memory
 
-- Symptom: `cargo ndk -t arm64-v8a -P 26 build --release --locked` exited 143 with
-  no release `.so` produced. `free -g` afterwards showed 7 GB total, ~1 GB
-  available, no rustc running; several streams were compiling at once.
-- Decision: do not fight for a local release link. Release is built in GitHub
-  Actions, which is also where the deliverable APK comes from. Debug link green
-  is the local gate.
+Do not build the release APK on this 8 GB workstation. Local verification uses
+at most two Rust jobs and a debug check/link. The release APK belongs in GitHub
+Actions.
 
-## Open
+### Commit identity for About
 
-### No Android device and no arm64 emulator on this host
-
-- Evidence: `adb devices` lists no devices. The host is x86_64, so an ARM64
-  system image would run only under full CPU emulation, and modern Android
-  x86_64 system images do not provide ARM translation (libhoudini was dropped
-  after early API levels), so the arm64 `.so` would not load.
-- Effect: install-on-phone, real touch, real audio and a real on-device
-  screenshot cannot be produced from this environment.
-- What is being done instead: build the APK in CI, verify its structure with
-  `aapt2`/`apksigner`, verify the launcher visually from an offscreen desktop
-  render of the same UI code, and state plainly in the final report which claims
-  are unverified. Never claim a device test that did not happen.
-
-### Install and runtime behaviour on a real phone are unverified
-
-- No ARM64 device is attached and this x86_64 host cannot load an arm64 library,
-  so nothing after "the APK is correctly built and signed" has been observed:
-  activity start, Vulkan surface creation, launcher rendering on a phone, IPA
-  import through the picker, guest rendering, touch into a guest, and AAudio.
-- The final report must say this plainly. The APK and artifact are proven; the
-  runtime is not.
-
-### Honest stubs and omissions in the launcher
-
-- Per-app "Clear data" only logs and shows a notice; deleting guest data needs a
-  host API that does not exist yet.
-- The About screen cannot show a commit SHA: the crate has no `build.rs` and no
-  compile-time SHA plumbing. It uses `option_env!("WINEGLASS_COMMIT")`, so CI or
-  a build script can supply one later without hardcoding a stale hash.
-- The runtime settings panel (display scale/fit/rotation, audio, input,
-  performance, compatibility, storage) is not shipped, because no launcher-scoped
-  control can reach the renderer or guest without new host actions. Listed with a
-  plan per control in the launcher stream's report rather than faked.
-- "Add folder" and "Remove folder" are not shipped: `intent.rs` exposes only a
-  file picker, and the pair was dropped rather than shipping half of it.
-
-### Device test is unverified for the Java SAF path
-
-- The Java compiles against `android-34/android.jar`, the JNI symbols are in the
-  built `.so`, and names and signatures match on both sides, but a provider
-  returning a `Uri` and the copy landing in the import folder can only be
-  confirmed on a device.
+`crates/wineglass-android/build.rs` supplies a 12-character SHA via Cargo's
+build environment, using an explicit `WINEGLASS_COMMIT` override when provided.
+The desktop-only preview harness must supply `WINEGLASS_COMMIT=preview` because
+it intentionally compiles the UI module outside the Android crate's Cargo
+package. Without any identity it says `unavailable`, not `not embedded`.

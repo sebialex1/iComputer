@@ -1,64 +1,67 @@
 # Launcher UI (Android)
 
-Owner: launcher UI. Files I own, and the only ones I touched:
+## Current files
 
 - `crates/wineglass-android/src/launcher_ui.rs`
 - `crates/wineglass-android/src/launcher/{theme,icons,library,prefs,logview}.rs`
+- `crates/wineglass-android/build.rs`
+- `crates/wineglass-android/harness/`
+- The handoff status, blockers, evidence and `preview_*` PNGs
 
-Nothing is committed or pushed.
+No desktop launcher, guest runtime, host platform or APK packaging source was
+changed by this polish session.
 
-## Ported from the desktop launcher, file by file
+## Port boundary and why UI layout could not be copied verbatim
 
-The desktop launcher in `crates/wineglass-launcher/src/` is not a dependency and
-was not modified; its code was adapted into the Android crate.
+The desktop structure and existing library/icon/prefs logic are retained:
 
-| Desktop file | Android file | What was ported, what changed |
+| Desktop source | Android source | Ported behavior |
 | --- | --- | --- |
-| `library.rs` (332 lines) | `launcher/library.rs` (447) | The IPA pipeline is a direct port: zip open, `Info.plist` read through `plist`, `CFBundleIconFiles`/`CFBundleIcons` name collection, `read_ipa`, `AppInfo`/`AppIcon`, CgBI (Apple PNG) decode, plus `size_label`/`opened_label`/`elide`. Android additions: scan merges the imported-apps root with the drop folder, groups by source folder, and skips a drop-folder file whose name already exists in the library so `import_from_drop` cannot produce duplicates. |
-| `icons.rs` (278) | `launcher/icons.rs` (209) | The desktop texture-cache idea ported to a plain `egui::Context` cache keyed by path, with LRU-ish retention so hidden apps release textures. Desktop's theme/size coupling dropped. |
-| `log_tail.rs` (227) | `launcher/logview.rs` (118) | Tail read from the end of the log with a line-boundary trim, plus the ANSI/OSC stripping state machine, ported almost verbatim; the desktop console window and its filters were not ported because the Android viewer is a single read-only page. |
-| `prefs.rs` (152) | `launcher/prefs.rs` (118) | Hidden bundles and last-opened timestamps, atomic save through a temp file and rename, size-capped load. Android adds `rescan_on_resume`, `icon_size`, `columns`. |
-| `ui.rs` (1118) | `launcher_ui.rs` (1110) | Layout ideas only: grouped grid by source folder, icon-over-label cells, uppercase group label, per-app sheet. The file itself is a rewrite; see below. |
-| — | `launcher/theme.rs` (484) | New. The desktop launcher has no theme module (styling is inline in `ui.rs`); Android needs one design system for the monochrome pass and shared row/toggle/pill widgets. |
+| `library.rs` | `launcher/library.rs` | IPA zip/plist reading, icon candidate handling, CgBI decoding, display labels; scoped-source grouping/import added. |
+| `icons.rs` | `launcher/icons.rs` | PNG decoding and an egui texture cache keyed by bundle path. |
+| `log_tail.rs` | `launcher/logview.rs` | Real file tail, escaped-terminal cleanup and reusable read-only view model. |
+| `prefs.rs` | `launcher/prefs.rs` | Hidden paths, last-opened and atomic JSON persistence; actual Android appearance options added. |
+| `ui.rs` | `launcher_ui.rs` | Grouped icon-over-label grid, source sections and app-details interactions. |
 
-## Why `ui.rs` was rewritten instead of ported
+A direct desktop `ui.rs` dependency is a platform blocker, not merely aesthetic:
+it owns an eframe desktop window, keyboard focus/search, hover/right-click menus,
+`rfd::FileDialog`, `explorer.exe`/`xdg-open` and screenshot capture. Android
+supplies touch input and a host-owned Vulkan surface. Its host contract is
+`frame(raw, size, ppp) -> (Context, FullOutput, Option<Action>)`. The unpainted
+window plumbing, keyboard/hover paths and OS file dialogs therefore cannot be
+reused; the library behavior and touch-appropriate interaction model are.
 
-Not preference: the desktop file cannot compile or behave on Android. Concrete
-blockers, with the lines they come from in `crates/wineglass-launcher/src/ui.rs`:
+## Current design
 
-1. Keyboard and focus. The desktop library has a search `TextEdit` (line 519),
-   `Key::Enter` to open (631), Enter-to-commit and `Key::Escape` to close
-   (769, 799). Android has no keyboard and no focus ring; the launcher receives
-   `egui::RawInput` with touch events only. A search box would be a dead field.
-2. Hover and context menus. `res.hovered()` (606) and `res.context_menu(...)`
-   (639) drive desktop affordances. Touch has no hover, and a long-press menu is
-   the correct replacement, which is what the app sheet is.
-3. Desktop shell. Import uses `rfd::FileDialog` (1050) and "open file location"
-   spawns `explorer.exe`/`xdg-open` (738-742). There is no shell and no `rfd` on
-   Android; the SAF picker is `crate::intent::pick_ipa` and the launcher can only
-   ask for it by returning `Action::ImportIpa`.
-4. Desktop debugging. `capture_screen`/`capture_menu` (181-197) exist to take
-   screenshots of the desktop window; meaningless on device.
-5. Different host contract. Desktop `ui.rs` owns an eframe app and its window;
-   Android's contract is one function, `frame(raw, size, ppp) -> (Context,
-   FullOutput, Option<Action>)`, with the host owning the surface and the clock.
-   Everything about window creation, `request_repaint`, and eframe plumbing has
-   no counterpart.
+- Neutral `rgb(10,10,10)` backdrop, near-black cards, hairline dividers and
+  white/gray text. No chrome gradients, glow, colored switches, badges, counts
+  or labels implemented as emoji. Legacy accent preferences are ignored.
+- 16 dp content margins, 16 dp card padding, 52 dp setting rows, 8 dp section
+  header/card gap and 24 dp between groups. Minimum target height 44 dp.
+- Consistent 12 dp corner family: compact white Import is rectangular, not a
+  stadium-shaped pill. The Settings gear remains a single 44 dp target.
+- Four portrait columns by default (five supported), 64 dp icons, centered
+  one-line measured-pixel ellipsis, 12 dp row spacing and 24 dp only between
+  folders. Sparse folders no longer have a large trailing gap.
+- Folder captions are simple local names. Settings exposes the meaningful
+  scoped-storage labels `Apps` and `Inbox`; never a `/home` or test fixture path.
+- Settings only has functional launcher state: appearance, import from the
+  drop folder, rescan-on-resume, hidden-app restore, real log actions and About.
+  Unsupported runtime settings are deliberately omitted with an owner plan.
+- The app sheet is bottom-anchored. It has a 56 dp icon, bundle id/version,
+  source, size and last-opened. Open and Hide sit together outside the details
+  scroll. No redundant file-name row, no fake Clear data.
 
-What survived as behaviour: grid grouped by folder with the folder name above
-it, icon-above-label cells with elided names, per-app sheet with bundle id,
-version, size, last opened, and hide/restore.
-
-## Public surface (final signatures)
+## Host interface
 
 ```rust
-pub struct LauncherUi;
 pub enum Action {
     Launch(std::path::PathBuf),
     ImportIpa,
     CopyText(String),
     ShareText(String),
 }
+
 impl LauncherUi {
     pub fn new(data: crate::appdata::Data) -> Self;
     pub fn frame(&mut self, raw: egui::RawInput, size: [u32; 2], pixels_per_point: f32)
@@ -68,78 +71,55 @@ impl LauncherUi {
 }
 ```
 
-The host dispatches on all four `Action` variants, opens the picker for
-`ImportIpa`, and reports the result back through `pick_finished`.
+There is intentionally no fake `ClearAppData` or runtime preference action.
+Host clipboard/share/picker behavior is not proven by UI-side action emission.
 
-## Functional, verified by rendering and by log output
+## Build identity
 
-- Library scan of real `.ipa` files, real icons decoded from the bundles
-  (including CgBI PNGs), grouped by source folder, left-aligned 4-column grid
-  (5 columns optional), 64 dp icons by default, measured-pixel label eliding.
-- Launch: tap emits `Action::Launch(path)` and records the open time.
-- Import: `Import` emits `Action::ImportIpa`; `pick_finished` reports
-  imported/cancelled/failed; drop-folder import is a real copy plus rescan.
-- App sheet: real bundle id, version, size, source, last opened; hide app;
-  restore from settings.
-- Settings: icon size and grid columns (apply next frame, persist), rescan on
-  resume (gates the real rescan, logged), import from drop folder, view log.
-- Log viewer: reads the log tail, strips terminal escapes, Copy and Share emit
-  `CopyText`/`ShareText`, Clear truncates the file and reloads (verified: 218
-  bytes to 35 bytes in the harness run).
-- Monochrome Unslop chrome: flat `rgb(10,10,10)` background, neutral greys, no
-  gradients or tint, colour only from app icons, one white primary action.
+`build.rs` uses `WINEGLASS_COMMIT` when provided, otherwise `git rev-parse
+--short=12 HEAD`, and exports `cargo:rustc-env=WINEGLASS_COMMIT`. The
+independent preview harness intentionally sets `WINEGLASS_COMMIT=preview`.
+Without an identity, `unavailable` is explicit; there is no hardcoded stale SHA.
 
-## Stubbed, and honest about it
+## Reproduction and verification
 
-- `Clear data` in the app sheet writes `wlog!` and shows a notice; per-app guest
-  data deletion needs a host API.
-- Clipboard and share sheet are `Action`s; device behaviour is unverified here.
-- Commit in About prints `not embedded` until a build script supplies
-  `WINEGLASS_COMMIT` (see `BLOCKERS.md`).
-- Runtime settings (display scale/fit/rotation, audio, input, performance,
-  compatibility, storage) are not shipped, because no launcher-scoped control can
-  reach the renderer or guest. Full list and plan in `BLOCKERS.md` item 3.
+From `crates/wineglass-android`:
 
-## Commands run, and results
-
-Iteration check (the required verification command):
-
-```
-cd /home/mxxme/iComputer/crates/wineglass-android
-ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 cargo ndk -t arm64-v8a -P 26 check --locked
+```sh
+ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
+  cargo ndk -t arm64-v8a -P 26 check --locked
+ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
+  cargo ndk -t arm64-v8a -P 26 build --locked
+CARGO_BUILD_JOBS=2 cargo test --offline --locked --manifest-path harness/Cargo.toml
+# Optional reduced output:
+CARGO_BUILD_JOBS=2 cargo test --offline --locked --manifest-path harness/Cargo.toml \
+  --test launcher_ui ui_tests:: -- --test-threads=1
 ```
 
-Result: exit 0, `Finished dev profile [unoptimized + debuginfo] target(s)`,
-warnings only from `wineglass-host`, `wineglass-frameworks`, and the
-pre-existing `appdata.rs`/`logfile.rs`/`renderer.rs` items. Zero warnings from
-`launcher_ui.rs` or `launcher/*`.
+Results and exact scope are in `../EVIDENCE.md`: gates pass, 8 logic tests pass,
+three UI flows pass, one touch-drag regression is ignored pending its blocker.
+The harness unit suite repeats the same 8 module tests when nested under the
+full launcher; don't count them as 16 independent behaviors.
 
-Linked artifact:
+To recreate screenshots from the crate directory:
 
+```sh
+WINEGLASS_COMMIT=preview \
+WINEGLASS_OUTPUT_DIR=../../docs/android-port-handoff/agents \
+CARGO_BUILD_JOBS=2 cargo run --offline --locked --manifest-path harness/Cargo.toml
 ```
-ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 cargo ndk -t arm64-v8a -P 26 build --locked
-```
 
-Result: exit 0, produced
-`target/aarch64-linux-android/debug/libwineglass_android.so`.
+Harness source modules are relative to `../src`, not a user-home checkout path.
+The fixtures are generated metadata/ipa zip files with generated RGB icons under
+the system temporary directory. No downloaded IPA is read or copied. Host
+activity, log and JNI types are the only stubs. The wheel in settings capture
+is explicitly a desktop input event, not a substitute for phone touch testing.
 
-Logic harness `/tmp/launcher_logic` (desktop, `cargo test --offline`):
-`test result: ok. 8 passed; 0 failed` covering icons, library, logview, prefs and
-theme.
+## Remaining next step
 
-Screenshots: see `EVIDENCE.md`. They are `preview_*` PNGs rendered offscreen from
-the same egui code at 1170x2532, clearly labelled as previews rather than device
-evidence, for the reason in `BLOCKERS.md` item 1.
-
-## Design decisions
-
-- Spacing on a 4/8/12/16/24 scale: 16 dp side margins, 24 dp between section
-  groups, 8 dp section header to card, 52 dp rows, 44 dp minimum touch target.
-- Grid measured from `raw.screen_rect`, never `ui.available_width()` inside a
-  `ScrollArea`, which reports an unbounded width; that was the original
-  right-aligned single-column bug.
-- Labels elided against measured pixels, so a long name truncates with an
-  ellipsis instead of being clipped by the screen edge.
-- Glass treatment reduced to flat surfaces: backdrop `rgb(10,10,10)`, card
-  `rgb(21,21,21)`, hairline dividers `rgb(33,33,33)`, radius 16. Translucent
-  white was removed after it composited in linear space and looked grey.
+Restore and solve the ignored `touch_drag_scrolls_settings` test: it currently
+observes the Settings section marker at the same y coordinate before and after
+the pointer drag. Do not remove the blocker by deleting the test. Once resolved,
+rerun all harness tests, capture the scrolled page using the corrected drag and
+run the Android check/link. Device installation/JNI/audio/property testing then
+requires an ARM64 phone; CI owns the release APK.

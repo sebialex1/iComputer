@@ -1,99 +1,87 @@
 # Status
 
-Updated after every meaningful step. Newest entry first.
+Updated after every meaningful step. Newest first.
 
-## 2026-12-20 — session 1 (final state)
+## 2026-12-20 — launcher polish session
 
-### Done and evidenced
+### Completed on `android-port`
 
-- `android-port` pushed with the full port: launcher, guest runtime, AAudio sink,
-  SAF import, packaging and CI. Head commit `009f968`.
-- Android workflow succeeded on that commit:
-  https://github.com/sebialex1/iComputer/actions/runs/50640525912
-- Artifact `Wineglass-Android-arm64` (id 17370744986) downloaded and verified:
-  signed APK, `sdkVersion 26`, `targetSdkVersion 34`, package
-  `io.github.sebialex1.wineglass`, contains `lib/arm64-v8a/libwineglass_android.so`
-  and `classes.dex`.
-- Desktop CI succeeded: https://github.com/sebialex1/iComputer/actions/runs/50640525867
-- Local `cargo test --locked --workspace`: exit 0, 24 suites ok.
-- Launcher renders verified from real code and real IPAs; previews in
-  `agents/preview_*.png`, including the in-app log viewer.
+- Kept the adapted desktop library/index/icon/prefs architecture; no new
+  launcher framework or app-specific rendering branches.
+- Library: quieter hierarchy, 64 dp default icons, centred single-line elided
+  labels, 12 dp row spacing and 24 dp only between folder sections. The header
+  retains a white Import action and a single Settings gear.
+- Shared UI: neutral monochrome chrome, consistent 12 dp corner family, 16 dp
+  content margins, 52 dp settings rows, hairline dividers and touch targets of
+  at least 44 dp. Legacy accent preferences cannot tint chrome.
+- App info: compact bottom sheet with bundle id/version, source, size and last
+  opened. Open and Hide sit side by side outside the details scroll. The fake
+  Clear data control was removed; no deletion API exists.
+- Settings uses `Apps`/`Inbox` display names rather than exposing desktop or
+  sandbox paths. The decorative folder glyph was removed from folder captions.
+- About uses `build.rs` to embed the source's 12-character commit SHA. The
+  desktop preview supplies `WINEGLASS_COMMIT=preview`, rather than pretending
+  it was built as an Android revision.
+- A reproducible host harness is now under
+  `crates/wineglass-android/harness/`, with synthetic generated fixtures,
+  synthetic RGB app icons and real egui input/action tests. It neither reads nor
+  copies a downloaded IPA.
 
-### Still unverified (not done)
+### Verified in this session
 
-- Install and run on a physical ARM64 device: no device and no usable emulator
-  here. This covers the Vulkan surface at runtime, touch into a guest, AAudio
-  playback, and the Java picker/clipboard/share callbacks.
-- A guest app rendering in the APK with screenshot proof. Cannot be produced
-  without the device above.
-- Commit SHA in the About screen, runtime settings panel, and per-app data
-  deletion are honest stubs or omissions; see `BLOCKERS.md`.
+- `ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 cargo ndk -t arm64-v8a
+  -P 26 check --locked`: pass.
+- The equivalent debug `build --locked`: pass; built
+  `target/aarch64-linux-android/debug/libwineglass_android.so`.
+- Launcher warning check: no warnings from `launcher_ui.rs` or `launcher/*`.
+  Other existing host/appdata/logfile/renderer warnings remain outside this
+  launcher work.
+- `cargo test --offline --locked`: the 8-module logic suite passes. The mixed
+  UI suite reports 11 passed, 1 ignored, 0 failed. It includes four launcher
+  flow tests, of which three pass and one touch-drag regression test is
+  deliberately ignored pending the blocker below.
+- Open emits the real `Launch(path)` action and records last-opened state; Hide
+  removes the tile, persists, and can be restored from Settings and Back.
+  Settings/log navigation and Clear are proven with egui pointer events plus a
+  wheel event in the harness. Clear leaves the 35-byte confirmation log line.
+- Full `preview_*` PNGs regenerated at 1170x2532 / ppp 3. See `EVIDENCE.md`.
 
-### Exact next command for whoever resumes
+### Still open — do not overclaim
 
-Install the CI artifact on an ARM64 phone and watch the in-app log viewer:
+- No Android device/emulator proof, no JNI SAF/clipboard/share proof, no new
+  APK artifact or CI run for this UI commit.
+- Touch dragging does not acquire egui scroll ownership in the focused harness.
+  This is explicitly tracked in `BLOCKERS.md`; it is not fixed by the current
+  visual pass or by capturing a wheel-scrolled Settings screenshot.
+- Runtime display/audio/input/performance/compatibility/storage controls are
+  omitted until their runtime owners supply real contracts. No fake controls.
 
-```sh
-adb install -r wineglass-android-arm64-debug.apk
-adb logcat -s wineglass:V
-```
+### Exact next step if interrupted
 
-Then open Logs in the launcher and confirm the startup lines appear.
+Run the focused known-red regression against `touch_drag_scrolls_settings`
+with `--ignored --nocapture`. Inspect why an egui `ScrollArea` receives
+`is_decidedly_dragging=true` without acquiring `dragged_id`, using a minimal
+same-version egui replay if necessary. Keep this test enabled (not ignored)
+only once real pointer-move input scrolls the actual `LauncherUi`. Then refresh
+Settings bottom capture with the corrected touch sequence.
 
-## 2026-12-20 — session 1 (earlier entries)
+After that, push this branch if not already pushed, let GitHub Actions build the
+release APK, and perform the first ARM64 phone test. Capture `device_*`
+screenshots; do not merge preview images with device claims.
 
-### Done
+## Earlier integration state
 
-- Cloned the repo, verified HEAD `a164890`, created `android-port` from `main`.
-- Created the Android host crate skeleton and the `EmbeddedShell` bridge in
-  `wineglass-graphics`. Commit `9fdf601`. Desktop tests pass.
-- Fixed host-layer defects: egui now receives the device pixel ratio through
-  `ViewportInfo::native_pixels_per_point` (without it every phone drew UI at 1x),
-  and egui repaint requests now re-arm the frame loop (otherwise glass
-  animations froze between touches).
-- Root-caused and fixed the API-level link failure: cargo-ndk defaults to API 21
-  and `-laaudio` needs 26. Build with `-P 26`.
-- Implemented SAF picker, clipboard and share at the JNI layer, including a Java
-  `WineglassActivity extends NativeActivity` with `onActivityResult`. JNI symbols
-  verified present in the built `.so` with `llvm-nm`.
-- Added a pollable picker outcome (`intent::PickOutcome`, `intent::take_pick`) so
-  the launcher can react to an asynchronous pick without blocking.
-- Pushed `android-port` to GitHub.
-
-- Wired the launcher's new host actions: `ImportIpa` calls `intent::pick_ipa`,
-  `CopyText` and `ShareText` call the clipboard and share bridges, each logging
-  the outcome, and the frame loop polls `intent::take_pick()` so the
-  asynchronous picker result reaches `LauncherUi::pick_finished`. This closed the
-  release-build `E0004` non-exhaustive-match error the guest stream reported.
-- Whole-crate debug link green with `-P 26` (146 MB `.so`). Local release linking
-  is delegated to CI after being killed under memory pressure.
-
-### In progress
-
-- `launcher_ui` stream: redesigned liquid-glass launcher, library, icons, log
-  viewer, settings. Owns `src/launcher_ui.rs` and `src/launcher/`.
-- `guest_runtime` stream: in-process guest execution and AAudio. Owns
-  `src/guest.rs`, `src/audio.rs`, `wineglass-host/src/audio_aaudio.rs`, audio
-  bridge routing.
-- `android_build` stream: APK packaging script and the GitHub Actions workflow.
-  Owns `.github/workflows/android.yml`, `scripts/`, `packaging/`, `docs/ANDROID.md`.
-
-### Not started
-
-- Manifest switch to `android:hasCode="true"` with
-  `io.github.sebialex1.wineglass.WineglassActivity` (required for the Java SAF
-  path; `android_build` owns it).
-- Launcher wiring of import/copy/share actions through the host.
-- CI run and artifact verification.
-- Any device test.
-
-### Exact next command
-
-```sh
-cd /home/mxxme/iComputer/crates/wineglass-android
-ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
-  cargo ndk -t arm64-v8a -P 26 check --locked
-```
-
-If interrupted here: this is where work stopped. Re-read `BLOCKERS.md` before
-changing build flags.
+- `android-port` was initially split from `main` at `a164890`. The host crate is
+  outside the desktop workspace and targets `aarch64-linux-android`, API 26.
+- Host activity/lifecycle, Vulkan surface, touch bridge, egui paint, interpreter
+  integration, AAudio, SAF and Java shims compile; runtime behavior on a phone
+  is unverified.
+- Prior commit `009f968` produced a signed arm64 CI APK (artifact id
+  17370744986), package `io.github.sebialex1.wineglass`, SDK 26/target 34.
+  Those packaging results do not certify this UI change.
+- Local release linking previously exceeded the 8 GB host's resources. Keep
+  release builds and APK packaging in GitHub Actions with two local build jobs
+  maximum.
+- The desktop launcher in `crates/wineglass-launcher/src/` was adapted rather
+  than modified. The exact UI port boundary and the desktop-only incompatibilities
+  are recorded in `agents/launcher_ui.md`.

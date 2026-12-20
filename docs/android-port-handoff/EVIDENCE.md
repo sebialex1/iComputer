@@ -1,184 +1,111 @@
 # Evidence
 
-## CI: both workflows green on the final code (commit 009f968)
+## Scope and before/after images
 
-- Android workflow run (success):
-  https://github.com/sebialex1/iComputer/actions/runs/50640525912
-- Desktop CI run (success, includes the formatting and test gates):
-  https://github.com/sebialex1/iComputer/actions/runs/50640525867
-- Artifact: name `Wineglass-Android-arm64`, artifact id 17370744986,
-  5,958,881 bytes, not expired.
+The current launcher-polish PNGs below are **desktop previews, not device
+captures**. They are rendered from the checkout's real `launcher_ui.rs` and
+`launcher/` modules at 1170x2532, ppp 3 (390x844 logical dp), through egui-wgpu,
+reporting an NVIDIA GeForce RTX 2060 adapter. Only Android activity/log/JNI
+boundaries are stubbed.
 
-## Artifact verified by the orchestrator after download
+Before images are the same `preview_*` paths in commit `77aeee7`; after images
+are the current working versions. No file is labelled `device_*`.
 
-Downloaded the artifact from the run above and inspected it:
+Current harness fixtures are synthetic zip/IPA test files with synthetic icons;
+nothing in these images is a claim about a real installed app or measured app
+performance. Where nine tiles are needed in three folders, four test bundles
+are deliberately repeated. No IPA, Apple binary or secret is committed.
 
-```
-unzip -l Wineglass-Android-arm64.zip
-  16716262  wineglass-android-arm64-debug.apk
+## Current screenshots
 
-apksigner verify --print-certs wineglass-android-arm64-debug.apk
-  Signer #1 certificate DN: CN=Wineglass Debug, O=Wineglass, C=US
-  (verify passed)
-
-aapt2 dump badging wineglass-android-arm64-debug.apk
-  package: name='io.github.sebialex1.wineglass' versionCode='1' versionName='0.1.0'
-  sdkVersion:'26'
-  targetSdkVersion:'34'
-  application-label:'Wineglass'
-
-unzip -l wineglass-android-arm64-debug.apk
-  16699520  lib/arm64-v8a/libwineglass_android.so
-      9212  classes.dex
-```
-
-So the artifact contains an installable, signed arm64 APK with the runtime
-library and the Java shim, built entirely in CI.
-
-## Desktop test gate (local, on the integrated tree)
-
-```
-cargo test --locked --workspace
-```
-Result: exit 0, 24 suites reporting `test result: ok`, zero failures. The same
-gate passes in the desktop CI run listed above.
-
-## Launcher render previews
-
-Rendered offscreen from the real launcher code at 1170x2532, ppp 3.0, with real
-IPA bundles read from this machine. These are previews of the UI, NOT device
-screenshots; see BLOCKERS.md.
-
-| File | Shows |
+| File | Verified visual state |
 | --- | --- |
-| `agents/preview_library_9.png` | Library, three source folders, real icons (Block Drop, Delta, Geometry Dash, WHITE ALBUM 2), left-aligned 4-column grid, elided labels |
-| `agents/preview_library_1.png`, `preview_library_4.png` | Same library with fewer bundles |
-| `agents/preview_settings_top.png`, `preview_settings_bottom.png` | Appearance (icon size, grid), Folders, Logs, About |
-| `agents/preview_log_viewer.png` | In-app log viewer with Copy, Share, Refresh, Clear and real log lines |
-| `agents/preview_log_copy.png`, `preview_log_clear.png` | Copy notice, cleared state |
-| `agents/preview_app_info.png` | App sheet with real bundle id, version and size |
+| `agents/preview_library_1.png` | One app, a single folder section and a calm left-aligned 4-column grid. |
+| `agents/preview_library_4.png` | Four centred 64 dp fixture icons, short centred labels, compact Import and aligned Settings gear. |
+| `agents/preview_library_9.png` | Nine tiles in three folders; 12 dp row rhythm and 24 dp only between groups, no desktop folder path. |
+| `agents/preview_settings_top.png` | Appearance, Folders (`Apps`/`Inbox` display names), Logs, About heading; 16 dp outer margins, 16 dp card padding, 52 dp rows. |
+| `agents/preview_settings_bottom.png` | Wheel-scrolled settings bottom with About version and `preview` identity. Wheel capture is not a claim of working touch drag. |
+| `agents/preview_logs.png` | Launcher log reached via the UI, real tail, Copy/Share/Refresh/Clear. |
+| `agents/preview_logs_copy.png` | Copy notice; report records `action: copy 142 chars`. |
+| `agents/preview_logs_clear.png` | Cleared log view; report records 35 bytes containing the confirmation line. |
+| `agents/preview_app_sheet.png` | Visible, compact bottom sheet: real fixture bundle id/version, source, size, last opened, and Open/Hide side by side without scrolling. |
+| `agents/preview_app_sheet_open.png` | End state after Open dismisses the sheet. Report records `action: launch <fixture path>`. |
+| `agents/preview_app_sheet_hide.png` | End state after Hide removes one tile. Report records the hidden app and its fixture path. |
 
-Note: only four distinct IPA bundles exist on this machine, so the 9-tile shot
-reuses them across three folders via hard links, as disclosed by the launcher
-stream.
+`agents/preview_evidence.log` records the final harness's screen geometry,
+emitted actions and log sizes. Fixed-coordinate proof is supplemented by tests
+which find actual painted text positions.
 
+## Launcher interaction tests
 
-Facts with commands and outputs. Newest first. No claim here without an artefact
-or a command that produced it.
+In `crates/wineglass-android`:
 
-## Branch
-
-- `android-port` pushed: https://github.com/sebialex1/iComputer/tree/android-port
-- Base: `main` at `a164890`.
-- Commit `9fdf601` — Android host crate skeleton and embedded shell hook.
-
-## Desktop regression
-
-```
-cd /home/mxxme/iComputer && cargo test --locked --workspace
-```
-Result: exit 0. All reported suites finished `test result: ok`, no failures.
-
-## Signed APK built locally (structure verified)
-
-`scripts/build-apk.sh` produced
-`crates/wineglass-android/target/apk/wineglass-android-arm64-debug.apk`
-(146,125,286 bytes) with aapt2, d8, zipalign and apksigner — no Gradle.
-
-Verified independently by the orchestrator:
-
-```
-aapt2 dump badging wineglass-android-arm64-debug.apk
-  package: name='io.github.sebialex1.wineglass' versionCode='1' versionName='0.1.0'
-  sdkVersion:'26'
-  targetSdkVersion:'34'
-  application-label:'Wineglass'
-  launchable-activity: name='io.github.sebialex1.wineglass.WineglassActivity'
-
-apksigner verify --print-certs ...
-  Signer #1 certificate DN: CN=Wineglass Debug, O=Wineglass, C=US
-  (verify passed, no errors)
-
-unzip -l ...
-  146108320  lib/arm64-v8a/libwineglass_android.so
-       9212  classes.dex
-     2480  AndroidManifest.xml
+```sh
+CARGO_BUILD_JOBS=2 cargo test --offline --locked --manifest-path harness/Cargo.toml
 ```
 
-Note: this APK was built at 16:31, before the 16:38 host fix that wired the
-import/clipboard/share actions into `platform.rs`, so it proves the packaging
-pipeline and APK structure, not the final code. The final artifact comes from CI.
+Results:
 
-## Android debug link (whole crate, after wiring import/clipboard/share)
+- 8-module logic suite: **8 passed, 0 failed**.
+- `launcher_ui` integration suite: **11 passed, 1 ignored, 0 failed**. The UI
+  crate also includes the module's tests, so its 12 total tests comprise eight
+  module tests and four UI-flow tests. The eight logic tests also run through
+  the harness lib target; they are not 16 distinct behaviors.
+- Open: found the visible action in the painted output, received
+  `Launch(canonical IPA path)`, dismissed the sheet and persisted last-opened.
+- Hide: removed and persisted the hidden app; recreating `LauncherUi` preserved
+  hiding; Settings → Restore → Back returned the tile.
+- Settings/log navigation and Clear: pass with real pointer events and an
+  explicitly targeted egui wheel event.
+- Touch drag: one deliberately ignored regression. Its unresolved reason and
+  exact last failing assertion are in `BLOCKERS.md`; it must not be described
+  as passing or as device tested.
 
+Long-press tests advance real wall-clock time because current long-press
+handling uses `Instant::now()`, not egui's logical input time.
+
+## Android compile and link gate
+
+Run in `crates/wineglass-android`:
+
+```sh
+ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
+  cargo ndk -t arm64-v8a -P 26 check --locked
 ```
-cd crates/wineglass-android
+
+Result: exit 0, `Finished dev profile [unoptimized + debuginfo] target(s)` in
+2.56s on the cached final gate.
+
+```sh
 ANDROID_NDK_HOME=/opt/android-ndk CARGO_BUILD_JOBS=2 \
   cargo ndk -t arm64-v8a -P 26 build --locked
 ```
-Result: exit 0. Produced
-`crates/wineglass-android/target/aarch64-linux-android/debug/libwineglass_android.so`
-at 16:38, 146,687,376 bytes. Warnings only (pre-existing unused imports in
-`wineglass-host`, dead-code seams); no errors.
 
-Caveat recorded from the `guest_runtime` stream and confirmed here: a green
-`cargo check` can come from a stale fingerprint while `build` fails on the same
-tree, so only the `build` result counts as proof the crate compiles and links.
+Result: exit 0, linked
+`target/aarch64-linux-android/debug/libwineglass_android.so`, final cached
+link 5.53s. No warnings originated in `launcher_ui.rs` or `launcher/*`.
+Host/framework/appdata/logfile/renderer warnings were existing non-launcher
+warnings. Report outputs are retained locally outside the repository during
+this run; the commands above are the reproducers.
 
-Local `--release` linking was attempted and was killed under memory pressure on
-this 8 GB machine (no release `.so` produced, no rustc alive afterwards, only
-~1 GB RAM available). Release compilation is deliberately delegated to GitHub
-Actions, per instruction not to build release APKs locally.
+## Not evidenced here
 
-## Android cross-compile
+- Device launch, Vulkan surface lifecycle, physical touch, AAudio, SAF import,
+  Android clipboard/share, or actual guest app operation.
+- Touch drag scrolling; wheel-based settings/log coverage is deliberately
+  labelled precisely.
+- A new CI release APK after this UI change. Prior packaging evidence is below
+  for the older commit only.
 
-`cargo ndk -t arm64-v8a -P 26 check --locked` (CARGO_BUILD_JOBS=2) — exit 0 after
-the AAudio platform fix: `Finished dev profile ... in 2m 28s`, warnings only
-(unused `clear_color`, unused `Path` imports, dead-code seams not yet wired).
-This is the fast local iteration command; full local release builds are
-deliberately left to CI on the 8 GB machine.
+## Earlier CI packaging result (older commit 009f968)
 
+The Android workflow succeeded at
+https://github.com/sebialex1/iComputer/actions/runs/50640525912, with artifact
+`Wineglass-Android-arm64` (id 17370744986). Its downloaded debug APK passed
+`apksigner verify --print-certs`; `aapt2 dump badging` reported package
+`io.github.sebialex1.wineglass`, version 0.1.0, minSdk 26, targetSdk 34 and
+a launchable `WineglassActivity`. The APK contained
+`lib/arm64-v8a/libwineglass_android.so` and `classes.dex`.
 
-Earlier successful link, before the AAudio change (debug profile):
-
-```
-cargo ndk -t arm64-v8a build
-```
-produced `crates/wineglass-android/target/aarch64-linux-android/debug/libwineglass_android.so`.
-
-Symbol check on that `.so`:
-
-```
-llvm-nm -D --defined-only .../libwineglass_android.so | grep -Ei "ANativeActivity_onCreate|android_main|Java_"
-000000000162aa8c T ANativeActivity_onCreate
-0000000000811d94 T Java_io_github_sebialex1_wineglass_WineglassActivity_nativePickError
-0000000000811f9c T Java_io_github_sebialex1_wineglass_WineglassActivity_nativePickResult
-00000000008122ec T Java_io_github_sebialex1_wineglass_WineglassActivity_nativeShareError
-00000000008124f4 T Java_io_github_sebialex1_wineglass_WineglassActivity_nativeShareResult
-0000000000810550 T android_main
-```
-
-## AAudio link failure (resolved)
-
-```
-ld.lld: error: unable to find library -laaudio
-clang: error: linker command failed with exit code 1
-```
-Cause: cargo-ndk default platform 21, `libaaudio.so` only present from API 26.
-`.../sysroot/usr/lib/aarch64-linux-android/26/libaaudio.so` exists. Fix: `-P 26`.
-
-## Java SAF shim
-
-```
-javac -source 8 -target 8 -cp <sdk>/platforms/android-34/android.jar \
-  -d /tmp/wg-javac crates/wineglass-android/packaging/java/io/github/sebialex1/wineglass/WineglassActivity.java
-```
-Result: exit 0. `javap -s` confirms the class extends `android.app.NativeActivity`
-and the native descriptors match the Rust exports.
-
-## Not yet available
-
-- GitHub Actions run link: none yet, the workflow has not been pushed.
-- APK artifact: none yet.
-- Launcher screenshot: pending.
-- On-device install, touch, audio: impossible here, see `BLOCKERS.md`.
+This proves the older packaging pipeline only. It is not device verification or
+proof of the current UI commit.
