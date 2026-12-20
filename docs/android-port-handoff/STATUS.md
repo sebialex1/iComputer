@@ -246,3 +246,7 @@ Geometry Dash client receives, and (3) the Android surface lifecycle black
 screen plus viewport centering/aspect. No files from those tasks are integrated
 yet. Next command after their changes land:
 `cd /home/mxxme/iComputer && CARGO_BUILD_JOBS=2 cargo test --offline --locked --workspace`
+
+## 2026-12-20 21:40 networking diagnosis
+- The 0x1001136b0 thread is the cocos texture loader, not HTTP. HTTP is a 4-thread std::thread pool (CCHttpClient::send 0x100240f7c -> enqueue 0x100240c18 -> notify_one). Device log shows ~15 notify_one wakes (pool tasks run) but no getaddrinfo/socket/open import is ever called, so the worker stops inside guest curl/OpenSSL before DNS.
+- Added [wineglass:workercall] trace for non-main thread imports (cap 4000). Next: push, wait for CI, install APK, open Featured, read `adb logcat -d -s RustStdoutStderr | grep workercall`.

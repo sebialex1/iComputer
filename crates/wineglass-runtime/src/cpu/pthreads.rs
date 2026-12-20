@@ -628,7 +628,7 @@ impl Machine {
         ) {
             use std::sync::atomic::{AtomicU32, Ordering};
             static SEEN: AtomicU32 = AtomicU32::new(0);
-            if SEEN.fetch_add(1, Ordering::Relaxed) < 400 {
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 1500 {
                 eprintln!(
                     "[wineglass:threadop] {op} thread={active} a={a:#x} b={b:#x} c={c:#x} status={status} parked={}",
                     self.threads.waiting(active)

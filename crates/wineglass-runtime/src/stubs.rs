@@ -280,6 +280,9 @@ impl StubRegistry {
         self.log.record(name, args, call_site);
         let handler = Self::get_handler(&self.handlers, name);
         first_call_trace(name, handler.is_some());
+        if !self.on_main_thread {
+            worker_call_trace(name, args, call_site, handler.is_some());
+        }
         let handler = handler?;
         let stub_args = StubArgs {
             name,
@@ -2520,4 +2523,20 @@ fn first_call_trace(name: &str, handled: bool) {
         "[wineglass:firstcall] {name} {}",
         if handled { "handled" } else { "NO-HANDLER" }
     );
+}
+
+/// Capped trace of every import a non-main guest thread calls, so a stalled
+/// worker (HTTP pool, loaders) shows exactly where it stops.
+fn worker_call_trace(name: &str, args: [u64; 8], call_site: u64, handled: bool) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 4000 {
+        eprintln!(
+            "[wineglass:workercall] {name} a0={:#x} a1={:#x} a2={:#x} site={call_site:#x}{}",
+            args[0],
+            args[1],
+            args[2],
+            if handled { "" } else { " NO-HANDLER" }
+        );
+    }
 }
