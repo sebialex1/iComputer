@@ -260,6 +260,34 @@ fn log_line(message: &str) {
     }
 }
 
+/// The device's default language tag, `Locale.getDefault().toLanguageTag()`.
+///
+/// The launcher uses this to pick which launcher-string translation to show when
+/// the user has not chosen one, which is the "follow the system" default. A failed
+/// JNI call yields `None` rather than an error: no locale simply means the source
+/// language, which is what the launcher showed before this existed.
+pub fn system_locale(app: &AndroidApp) -> Option<String> {
+    let mut tag = None;
+    let _ = with_activity(app, "locale", |env, _activity| {
+        let Ok(value) = env.call_static_method(
+            "java/util/Locale",
+            "getDefault",
+            "()Ljava/util/Locale;",
+            &[],
+        ) else {
+            return Ok(());
+        };
+        let locale = value.l()?;
+        let text = env.call_method(&locale, "toLanguageTag", "()Ljava/lang/String;", &[])?;
+        let text: JString = text.l()?.into();
+        if let Ok(value) = java_string(env, &text) {
+            tag = Some(value);
+        }
+        Ok(())
+    });
+    tag
+}
+
 /// Reads a Java string into Rust without failing on odd encodings.
 fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<String, String> {
     match env.get_string(value) {

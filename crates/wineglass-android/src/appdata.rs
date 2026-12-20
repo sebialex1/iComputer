@@ -55,6 +55,9 @@ pub struct Data {
     pub paths: Paths,
     pub log: Log,
     pub wake: Arc<AtomicBool>,
+    /// The device's language tag, read once from the platform at startup so the
+    /// launcher can choose a translation without a JNI call per frame.
+    pub locale: Option<String>,
 }
 
 impl Data {
@@ -64,7 +67,13 @@ impl Data {
         wineglass_host::diag::rotate_if_larger(&paths.log_file(), LOG_MAX_BYTES);
         let log = Log::open(paths.log_file());
         init_diagnostics(&paths, &log);
-        Self { paths, log, wake }
+        let locale = crate::intent::system_locale(app);
+        Self {
+            paths,
+            log,
+            wake,
+            locale,
+        }
     }
 
     pub fn external_root(&self) -> Option<&Path> {

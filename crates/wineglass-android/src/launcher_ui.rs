@@ -44,11 +44,14 @@ mod logview;
 mod prefs;
 #[path = "launcher/theme.rs"]
 mod theme;
-
-/// The question the Remove action asks before it deletes anything, shown in the
-/// sheet until the second tap.
-const REMOVE_CONFIRM: &str =
-    "Deleting the imported copy cannot be undone. Tap Remove again to confirm.";
+/// Durable record of imports that failed, so a rejected file is still named
+/// after the activity is recreated instead of vanishing with the notice bar.
+#[path = "launcher/error_surface_for_failed_import.rs"]
+mod import_failures;
+/// Launcher chrome text: the catalogue of every string this file shows, the
+/// locale it resolves against, and the persisted choice of language.
+#[path = "launcher/localisation_scaffolding_for_launcher_strings.rs"]
+mod strings;
 
 /// Build identity supplied by build.rs from the source revision.
 const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
@@ -127,11 +130,28 @@ pub struct LauncherUi {
     styled: Option<(usize, bool)>,
     pressed: Option<(PathBuf, Instant)>,
     pending: Option<Action>,
+    /// Failures the last scans reported, kept on disk so the notice survives a
+    /// restart and repeated failures of one file merge instead of repeating.
+    failures: import_failures::ImportFailureLog,
+    failures_file: PathBuf,
+    /// Translations for the text below, and the locale they resolve against.
+    catalogue: strings::Catalogue,
+    locale: strings::Locale,
 }
 
 impl LauncherUi {
     pub fn new(data: Data) -> Self {
         let settings_file = data.paths.files.join("launcher.json");
+        let failures_file = data.paths.files.join("import-failures.tsv");
+        let (catalogue, string_warnings) = strings::load_catalogue(&data.paths.files);
+        for warning in &string_warnings {
+            wlog!(data.log, "strings: {warning}");
+        }
+        let (preferred, preference_warning) = strings::load_preference(&data.paths.files);
+        if let Some(warning) = &preference_warning {
+            wlog!(data.log, "strings: {warning}");
+        }
+        let locale = resolve_locale(&catalogue, preferred, data.locale.as_deref());
         let prefs = match prefs::Preferences::load(&settings_file) {
             Ok(prefs) => prefs,
             Err(error) => {
@@ -159,9 +179,62 @@ impl LauncherUi {
             styled: None,
             pressed: None,
             pending: None,
+            failures: import_failures::ImportFailureLog::new(),
+            failures_file,
+            catalogue,
+            locale,
         };
+        let failures = launcher.load_failures();
+        launcher.failures = failures;
+        // A failure from a previous run is still news, so it shows until the
+        // user acts on it; a scan that finds something newer says that instead.
+        launcher.notice = launcher.failures.notice();
         launcher.rescan();
         launcher
+    }
+
+    /// Reads the persisted failure record, treating a missing or unreadable file
+    /// as "nothing recorded yet" rather than losing the launcher over it.
+    fn load_failures(&self) -> import_failures::ImportFailureLog {
+        match import_failures::ImportFailureLog::load(&self.failures_file) {
+            Ok(log) => log,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                import_failures::ImportFailureLog::new()
+            }
+            Err(error) => {
+                wlog!(
+                    self.data.log,
+                    "import failures unreadable: {error} (starting a new record)"
+                );
+                import_failures::ImportFailureLog::new()
+            }
+        }
+    }
+
+    /// Writes the failure record, reporting a failure to write it to the log
+    /// rather than the notice bar: losing the record is not the user's problem.
+    fn save_failures(&self) {
+        if let Err(error) = self.failures.save(&self.failures_file) {
+            wlog!(self.data.log, "import failures not saved: {error}");
+        }
+    }
+
+    /// The launcher's text for `key`, in the locale the user gets.
+    ///
+    /// The source catalogue is the launcher's own English, so a missing
+    /// translation falls back to exactly the string this file used to hold.
+    fn t<'a>(&'a self, key: &'a str) -> &'a str {
+        self.catalogue
+            .text(&self.locale, key)
+            .map(|(text, _)| text)
+            .or_else(|| strings::source_text(key))
+            .unwrap_or(key)
+    }
+
+    /// [`t`](Self::t) with the call site's arguments filled into its `{0}`,
+    /// `{1}` slots, so a translated string keeps its own word order.
+    fn tf(&self, key: &str, args: &[&str]) -> String {
+        strings::format(self.t(key), args)
     }
 
     /// Draws one launcher frame. Returns the context to paint with, the frame
@@ -235,7 +308,7 @@ impl LauncherUi {
             if prefs_was != self.prefs {
                 if let Err(error) = self.prefs.save(&self.settings_file) {
                     wlog!(self.data.log, "launcher settings: {error:#}");
-                    self.notice = Some("Settings could not be saved — see the log.".into());
+                    self.notice = Some(self.t("settings.save_failed").into());
                 }
             }
             let pass_output = ctx.end_frame();
@@ -363,7 +436,7 @@ impl LauncherUi {
                 let name = path
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "The app".into());
+                    .unwrap_or_else(|| self.t("app.fallback_name").to_owned());
                 wlog!(self.data.log, "import: picker delivered {}", path.display());
                 // Only a scan that found a problem says anything; a successful
                 // import is visible as the new tile.
@@ -376,7 +449,7 @@ impl LauncherUi {
             }
             crate::intent::PickOutcome::Failed(error) => {
                 wlog!(self.data.log, "import: picker failed: {error}");
-                self.notice = Some(format!("Import failed: {error}"));
+                self.notice = Some(self.tf("import.failed", &[&format!("{error}")]));
             }
             crate::intent::PickOutcome::Folder {
                 imported,
@@ -414,6 +487,37 @@ impl LauncherUi {
         for warning in &warnings {
             wlog!(self.data.log, "library: {warning}");
         }
+        // A bundle the scan could not read is an import that failed with a name
+        // attached, so it goes into the durable record: the notice bar alone
+        // forgets it on the next frame that clears, and an activity restart used
+        // to lose it entirely.
+        let mut recorded = false;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        for warning in &warnings {
+            if let Some(path) = warning.strip_prefix("unreadable bundle: ") {
+                let name = Path::new(path)
+                    .file_name()
+                    .map(|leaf| leaf.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_owned());
+                // A rescan is not a retry: the same file being unreadable again
+                // on the next scan is the same failure, so recording it once
+                // keeps the count meaning "times the import was attempted"
+                // instead of "times the launcher looked".
+                if !self.failures.entries().iter().any(|known| known.name == name
+                    && known.reason == "unreadable bundle")
+                {
+                    self.failures.record(&name, "unreadable bundle", now);
+                    recorded = true;
+                }
+            }
+        }
+        if recorded {
+            wlog!(self.data.log, "{}", self.failures.log_line());
+            self.save_failures();
+        }
         if let Some(first) = warnings.first() {
             self.notice = Some(first.clone());
         }
@@ -443,7 +547,7 @@ impl LauncherUi {
             ui.label(RichText::new("Library").size(28.0).color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(theme::SIDE - 8.0);
-                if theme::icon_button(ui, theme::Glyph::Gear, &p, "Settings").clicked() {
+                if theme::icon_button(ui, theme::Glyph::Gear, &p, self.t("settings.title")).clicked() {
                     settings = true;
                 }
                 ui.add_space(8.0);
@@ -479,7 +583,7 @@ impl LauncherUi {
                     ui.horizontal(|ui| {
                         ui.add_space(theme::SIDE + 2.0);
                         ui.label(
-                            RichText::new(display_folder_name(group))
+                            RichText::new(display_folder_name(group, self.t("apps.imported")))
                                 .size(15.0)
                                 .color(p.text),
                         );
@@ -517,6 +621,13 @@ impl LauncherUi {
             wlog!(self.data.log, "import: opening the system document picker");
             self.pending = Some(Action::ImportIpa);
             self.notice = None;
+            // Starting another import is the user acknowledging what failed last
+            // time; the notice bar has no dismiss control of its own. The record
+            // stays on disk, so the file is still named if it fails again.
+            if !self.failures.is_acknowledged() {
+                self.failures.acknowledge();
+                self.save_failures();
+            }
         }
         if settings {
             self.page = Page::Settings;
@@ -627,7 +738,7 @@ impl LauncherUi {
             ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("No apps yet. Tap Import to add an .ipa file.")
+                        RichText::new(self.t("apps.empty"))
                             .size(13.0)
                             .color(p.muted),
                     )
@@ -640,7 +751,8 @@ impl LauncherUi {
     // --------------------------------------------------------------- settings
 
     fn settings_page(&mut self, ui: &mut Ui, p: theme::Palette) {
-        if self.back_header(ui, &p, "Settings") {
+        let title = self.t("settings.title").to_owned();
+        if self.back_header(ui, &p, &title) {
             self.page = Page::Library;
             return;
         }
@@ -662,7 +774,7 @@ impl LauncherUi {
                 theme::section(ui, &p, "Appearance");
                 theme::card(ui, &p, |ui| {
                     let icon = format!("{} dp", self.prefs.icon_size);
-                    if theme::tap_row(ui, &p, true, "Icon size", Some(&icon), false).clicked() {
+                    if theme::tap_row(ui, &p, true, self.t("settings.icon_size"), Some(&icon), false).clicked() {
                         self.prefs.icon_size = match self.prefs.icon_size {
                             48 => 56,
                             56 => 64,
@@ -695,7 +807,7 @@ impl LauncherUi {
                         pick_folder = true;
                     }
                     let mut rescan = self.prefs.rescan_on_resume;
-                    if theme::toggle_row(ui, &p, false, "Check for new IPAs on resume", &mut rescan)
+                    if theme::toggle_row(ui, &p, false, self.t("settings.rescan"), &mut rescan)
                     {
                         self.prefs.rescan_on_resume = rescan;
                     }
@@ -720,7 +832,7 @@ impl LauncherUi {
                     })
                     .collect();
                 if !hidden.is_empty() {
-                    theme::section(ui, &p, "Hidden apps");
+                    theme::section(ui, &p, self.t("settings.hidden"));
                     theme::card(ui, &p, |ui| {
                         for (index, (path, name)) in hidden.iter().enumerate() {
                             let (rect, _) = ui.allocate_exact_size(
@@ -763,7 +875,7 @@ impl LauncherUi {
 
                 theme::section(ui, &p, "Logs");
                 theme::card(ui, &p, |ui| {
-                    if theme::tap_row(ui, &p, true, "Launcher log", None, true).clicked() {
+                    if theme::tap_row(ui, &p, true, self.t("settings.log"), None, true).clicked() {
                         open_logs = true;
                     }
                 });
@@ -830,9 +942,9 @@ impl LauncherUi {
         ui.horizontal(|ui| {
             ui.add_space(theme::SIDE + 2.0);
             ui.label(
-                RichText::new(format!(
-                    "Showing the last {} KB of the log",
-                    logview::TAIL_LIMIT / 1024
+                RichText::new(self.tf(
+                    "log.tail",
+                    &[&(logview::TAIL_LIMIT / 1024).to_string()],
                 ))
                 .size(11.0)
                 .color(p.faint),
@@ -904,7 +1016,7 @@ impl LauncherUi {
                 }
                 Err(error) => {
                     wlog!(self.data.log, "log clear: {error}");
-                    self.log_notice = Some(format!("Could not clear the log: {error}"));
+                    self.log_notice = Some(self.tf("log.clear_failed", &[&format!("{error}")]));
                 }
             }
         }
@@ -914,12 +1026,15 @@ impl LauncherUi {
         let path = self.data.paths.log_file();
         match logview::read_tail(&path, logview::TAIL_LIMIT) {
             Ok(text) if text.trim().is_empty() => {
-                self.log_text = Some("The log is empty.".into());
+                self.log_text = Some(self.t("log.empty").into());
             }
             Ok(text) => self.log_text = Some(text),
             Err(error) => {
                 wlog!(self.data.log, "log viewer: {error}");
-                self.log_text = Some(format!("Could not read {}: {error}", path.display()));
+                self.log_text = Some(self.tf(
+                        "log.read_failed",
+                        &[&path.display().to_string(), &format!("{error}")],
+                    ));
             }
         }
     }
@@ -1053,7 +1168,7 @@ impl LauncherUi {
                                     &p,
                                     false,
                                     "Source",
-                                    &display_folder_name(&group),
+                                    &display_folder_name(&group, self.t("apps.imported")),
                                 );
                                 theme::value_row(
                                     ui,
@@ -1066,7 +1181,7 @@ impl LauncherUi {
                                     ui,
                                     &p,
                                     false,
-                                    "Last opened",
+                                    self.t("common.last_opened"),
                                     &library::opened_label(opened),
                                 );
                             });
@@ -1091,7 +1206,7 @@ impl LauncherUi {
                                 vec2(half, theme::TAP),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    if theme::outlined_button(ui, "Hide app", &p).clicked() {
+                                    if theme::outlined_button(ui, self.t("detail.hide"), &p).clicked() {
                                         hide = true;
                                     }
                                 },
@@ -1114,7 +1229,7 @@ impl LauncherUi {
             self.sheet_notice = None;
         }
         if remove {
-            if self.sheet_notice.as_deref() == Some(REMOVE_CONFIRM) {
+            if self.sheet_notice.as_deref() == Some(self.t("remove.confirm")) {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
                         wlog!(
@@ -1137,7 +1252,7 @@ impl LauncherUi {
                             info.name,
                             path.display()
                         );
-                        let message = format!("Could not remove {}: {error}", info.name);
+                        let message = self.tf("remove.failed", &[&info.name, &format!("{error}")]);
                         self.sheet_notice = Some(message.clone());
                         self.notice = Some(message);
                     }
@@ -1148,7 +1263,7 @@ impl LauncherUi {
                     "remove: waiting for confirmation on {}",
                     info.name
                 );
-                self.sheet_notice = Some(REMOVE_CONFIRM.into());
+                self.sheet_notice = Some(self.t("remove.confirm").into());
             }
         }
         if hide {
@@ -1193,15 +1308,36 @@ impl LauncherUi {
     }
 }
 
+/// Picks the locale the launcher's text resolves against: the language the user
+/// chose, else the device's, matched against the translations actually installed
+/// by RFC 4647 lookup, and the source language when nothing matches.
+fn resolve_locale(
+    catalogue: &strings::Catalogue,
+    preferred: Option<strings::Locale>,
+    system: Option<&str>,
+) -> strings::Locale {
+    let source = strings::Locale::parse(strings::SOURCE_LOCALE).expect("the source tag parses");
+    let mut available = catalogue.translated_locales();
+    if !available.iter().any(|locale| *locale == source) {
+        available.push(source.clone());
+    }
+    preferred
+        .or_else(|| system.and_then(strings::Locale::parse))
+        .as_ref()
+        .and_then(|range| strings::lookup(range, &available))
+        .cloned()
+        .unwrap_or(source)
+}
+
 /// Groups consecutive items by source folder. The scan already sorts by group,
 /// so this preserves its order while collecting each folder's apps.
-fn display_folder_name(name: &str) -> String {
+fn display_folder_name(name: &str, fallback: &str) -> String {
     let leaf = Path::new(name)
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
     if leaf.is_empty() {
-        "Imported apps".into()
+        fallback.to_owned()
     } else {
         leaf.into_owned()
     }
