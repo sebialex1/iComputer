@@ -31,6 +31,7 @@ mod foundation_format;
 mod foundation_http;
 mod foundation_nsblockoperation;
 mod foundation_nscache;
+mod foundation_nscharacterset;
 mod foundation_nscondition;
 mod foundation_nscountedset;
 mod foundation_nsformatter_base;
@@ -2037,6 +2038,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nscharacterset::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     {
                         let FrameworkState {
                             objc,
@@ -2614,6 +2620,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
                 if let Some(result) = foundation_nsindexset::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nscharacterset::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
@@ -5561,6 +5572,7 @@ pub fn reset_session_module_state() {
     foundation_nsshadow::reset();
     foundation_nssortdescriptor::reset();
     foundation_nsmeasurement::reset();
+    foundation_nscharacterset::reset();
 }
 
 /// Bind an optional surface-compatible Vulkan producer only to the live guest worker.

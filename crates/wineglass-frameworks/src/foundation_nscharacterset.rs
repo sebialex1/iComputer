@@ -4087,6 +4087,12 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
+pub(super) fn reset() {
+    let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.sets.clear();
+    reg.standards.clear();
+}
+
 fn missing_log() -> &'static Mutex<MissingApiLog> {
     static LOG: OnceLock<Mutex<MissingApiLog>> = OnceLock::new();
     LOG.get_or_init(|| Mutex::new(MissingApiLog::new()))
@@ -4359,6 +4365,18 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = GUARD
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Handle counters restart per FrameworkState, so a previous test's
+        // registry entries would alias this test's fresh handles.
+        reset();
+        guard
+    }
+
     fn args(a2: u64, a3: u64) -> StubArgs<'static> {
         StubArgs {
             name: "objc_msgSend",
@@ -4398,6 +4416,7 @@ mod tests {
 
     #[test]
     fn standard_factories_answer_shared_immutable_objects() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let whitespace = factory(&mut g, "whitespaceCharacterSet");
         assert_ne!(whitespace, 0);
@@ -4421,6 +4440,7 @@ mod tests {
 
     #[test]
     fn characters_in_string_builds_exactly_those_scalars() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let source = 0x7000;
         g.strings.insert(source, "aé\n".to_string());
@@ -4441,6 +4461,7 @@ mod tests {
 
     #[test]
     fn range_factory_and_inverted_set() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         let set = returned(class_message(
@@ -4468,6 +4489,7 @@ mod tests {
 
     #[test]
     fn mutable_set_edits_change_its_membership_in_place() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         let set = returned(class_message(
@@ -4534,6 +4556,7 @@ mod tests {
 
     #[test]
     fn form_union_and_intersection_with_another_set() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         let digits = factory(&mut g, "decimalDigitCharacterSet");
@@ -4576,6 +4599,7 @@ mod tests {
 
     #[test]
     fn superset_and_plane_queries_answer_from_the_documented_sets() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         let alphanumeric = factory(&mut g, "alphanumericCharacterSet");
@@ -4636,6 +4660,7 @@ mod tests {
 
     #[test]
     fn long_character_member_answers_out_of_plane_scalars() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let digits = factory(&mut g, "decimalDigitCharacterSet");
         let mut mem = GuestMemory::new();
@@ -4674,6 +4699,7 @@ mod tests {
 
     #[test]
     fn equality_compares_membership_not_identity() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         let a = factory(&mut g, "punctuationCharacterSet");
@@ -4685,7 +4711,7 @@ mod tests {
                 &mut g,
                 a,
                 "isEqual:",
-                &args(other, 0),
+                &args(b, 0),
                 &mut mem
             )),
             0
@@ -4704,6 +4730,7 @@ mod tests {
 
     #[test]
     fn unsupported_selectors_log_a_ranked_missing_api_line() {
+        let _guard = test_guard();
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();
         assert_eq!(
