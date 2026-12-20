@@ -159,6 +159,72 @@ pub(super) fn viewport_position(
     [px / width, (height - py) / height]
 }
 
+// Clip in homogeneous coordinates before dividing by w. The retained
+// renderer interpolates UVs affinely within each resulting triangle.
+fn clipped_triangle(
+    tri: [super::lines::Endpoint; 3],
+    viewport: [f32; 4],
+    size: (f32, f32),
+) -> Vec<Vertex> {
+    use super::lines::Endpoint;
+    let mut polygon = tri.to_vec();
+    for axis in 0..3 {
+        for sign in [-1., 1.] {
+            let distance = |v: &Endpoint| v.xyzw[3] + sign * v.xyzw[axis];
+            if polygon.iter().all(|v| distance(v) >= 0.) {
+                continue;
+            }
+            if polygon.iter().all(|v| distance(v) < 0.) {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(polygon.len() + 1);
+            let mut prev = *polygon.last().unwrap();
+            for next in polygon {
+                let (a, b) = (distance(&prev), distance(&next));
+                if (a >= 0.) != (b >= 0.) {
+                    let t = a / (a - b);
+                    let mix = |x: f32, y: f32| x * (1. - t) + y * t;
+                    out.push(Endpoint {
+                        xyzw: std::array::from_fn(|i| mix(prev.xyzw[i], next.xyzw[i])),
+                        uv: std::array::from_fn(|i| mix(prev.uv[i], next.uv[i])),
+                        color: std::array::from_fn(|i| {
+                            mix(prev.color[i] as f32, next.color[i] as f32).round() as u8
+                        }),
+                    });
+                }
+                if b >= 0. {
+                    out.push(next);
+                }
+                prev = next;
+            }
+            polygon = out;
+            if polygon.len() < 3 {
+                return Vec::new();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 2..polygon.len() {
+        let face = [polygon[0], polygon[i - 1], polygon[i]];
+        if face.iter().any(|v| v.xyzw[3] <= 1e-6) {
+            continue;
+        }
+        for v in face {
+            let [x, y, _, w] = v.xyzw;
+            let pos = viewport_position([x / w, y / w], viewport, size);
+            if !pos.iter().all(|x| x.is_finite() && x.abs() <= 65536.) {
+                return Vec::new();
+            }
+            out.push(Vertex {
+                pos,
+                uv: v.uv,
+                color: v.color,
+            });
+        }
+    }
+    out
+}
+
 fn draw(
     ctx: &mut Context,
     op: &str,
@@ -354,10 +420,24 @@ fn draw(
                 continue;
             }
             if z_clip.iter().any(|&z| z != 0) {
-                return Err(DrawFailure::new(
-                    OP,
-                    "partially depth-clipped triangles are not supported",
-                ));
+                let clipped = clipped_triangle(
+                    [fetch(index[0])?, fetch(index[1])?, fetch(index[2])?],
+                    viewport_pixels,
+                    (width, height),
+                );
+                let retained = if target.is_none() {
+                    ctx.back_vertices
+                } else {
+                    0
+                };
+                if retained + output.len() + clipped.len() > MAX_FRAME_VERTICES {
+                    return Err(DrawFailure::new(
+                        OOM,
+                        "clipping exceeded frame vertex budget",
+                    ));
+                }
+                output.extend(clipped);
+                continue;
             }
             output.extend(batch);
         }
@@ -591,6 +671,32 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clips_across_near_plane_before_perspective_divide() {
+        let point = |xyzw| super::super::lines::Endpoint {
+            xyzw,
+            uv: [0.; 2],
+            color: [255; 4],
+        };
+        let viewport = [0., 0., 640., 480.];
+        let size = (640., 480.);
+        let behind = point([0., 0.5, -2., 1.]);
+        assert!(clipped_triangle([behind; 3], viewport, size).is_empty());
+        let vertices = clipped_triangle(
+            [
+                behind,
+                point([-0.5, -0.5, 0., 1.]),
+                point([1., -1., 0., 2.]),
+            ],
+            viewport,
+            size,
+        );
+        assert_eq!(vertices.len(), 6);
+        for vertex in vertices {
+            assert!(vertex.pos.into_iter().all(|v| (0.0..=1.0).contains(&v)));
+        }
+    }
+
     use super::*;
 
     fn corners(ctx: &Context, logical: (f32, f32), viewport: [f32; 4]) -> [[f32; 2]; 2] {
