@@ -1,6 +1,6 @@
 # iComputer
 
-**iComputer is an experimental iOS compatibility and translation layer for desktop computers, codenamed Wineglass.** Its launcher opens supported ARM64 iPhoneOS apps in native windows. iComputer interprets app instructions, implements selected iOS APIs, and draws through Vulkan without booting iOS.
+**iComputer(codenamed Wineglass) is an experimental iOS compatibility and translation layer for desktop computers.** Its launcher opens supported ARM64 iPhoneOS apps in native windows. iComputer interprets app instructions, implements selected iOS APIs, and draws through Vulkan without booting iOS.
 
 [Planned downloads](#planned-downloads) · [Quickstart](#quickstart) · [Compatibility](docs/COMPATIBILITY.md) · [Build from source](#build-from-source)
 
