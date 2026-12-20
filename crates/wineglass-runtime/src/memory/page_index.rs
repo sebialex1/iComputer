@@ -28,10 +28,8 @@ impl PageIndex {
     #[inline]
     fn indices(base: u64) -> (usize, usize) {
         debug_assert_eq!(base % PAGE_SIZE, 0);
-        (
-            (base / LEAF_LEN) as usize,
-            (base / PAGE_SIZE) as usize % PAGES_PER_LEAF,
-        )
+        // 4 KiB pages, 256 pages (1 MiB) per leaf: shifts, not divisions.
+        ((base >> 20) as usize, ((base >> 12) & 0xff) as usize)
     }
 
     #[inline]
@@ -41,6 +39,52 @@ impl PageIndex {
             return self.dense.as_ref()?.get(i)?.as_ref()?.pages[j].as_ref();
         }
         self.high.get(base)
+    }
+
+    /// Fill `dst` with guest bytes starting at `addr`; unallocated pages in a
+    /// mapped range read as zero. Dense runs resolve their 1 MiB leaf once and
+    /// walk page slots directly, instead of recomputing leaf/slot indices (and
+    /// the directory walk) for every page of a multi-page read.
+    pub(super) fn copy_to(&self, mut addr: u64, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let page = addr & !(PAGE_SIZE - 1);
+            let off = (addr - page) as usize;
+            if page < DENSE_END {
+                let (leaf_index, mut slot) = Self::indices(page);
+                let leaf_start = leaf_index as u64 * LEAF_LEN;
+                let run = dst.len().min((LEAF_LEN - (addr - leaf_start)) as usize);
+                let (head, tail) = dst.split_at_mut(run);
+                let leaf = self
+                    .dense
+                    .as_ref()
+                    .and_then(|d| d.get(leaf_index))
+                    .and_then(|l| l.as_deref());
+                let mut written = 0usize;
+                let mut off = off;
+                while written < head.len() {
+                    let take = (PAGE_SIZE as usize - off).min(head.len() - written);
+                    match leaf.and_then(|l| l.pages[slot].as_ref()) {
+                        Some(p) => {
+                            head[written..written + take].copy_from_slice(&p[off..off + take])
+                        }
+                        None => head[written..written + take].fill(0),
+                    }
+                    written += take;
+                    off = 0;
+                    slot += 1;
+                }
+                dst = tail;
+                addr += run as u64;
+                continue;
+            }
+            let take = (PAGE_SIZE as usize - off).min(dst.len());
+            match self.high.get(&page) {
+                Some(p) => dst[..take].copy_from_slice(&p[off..off + take]),
+                None => dst[..take].fill(0),
+            }
+            addr += take as u64;
+            dst = &mut dst[take..];
+        }
     }
 
     #[inline]

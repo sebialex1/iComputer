@@ -24,6 +24,7 @@ mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
 mod inet;
 mod net_extra;
+mod os_mach_timebase_info;
 mod procinfo;
 pub(crate) mod pthread_attrs;
 mod scanf;
@@ -1361,13 +1362,21 @@ impl StubRegistry {
         );
         self.register(
             "mach_timebase_info",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                if a.args[0] != 0 {
-                    let _ = mem.write_u32(a.args[0], 1); // numer = 1
-                    let _ = mem.write_u32(a.args[0] + 4, 1); // denom = 1 (nanoseconds)
-                }
-                StubOutcome::Return(0)
-            }),
+            stub_handler(
+                |a: &StubArgs, mem: &mut GuestMemory, _o| match os_mach_timebase_info::plan(
+                    a.args[0],
+                    os_mach_timebase_info::Timebase::NANOSECOND,
+                ) {
+                    os_mach_timebase_info::Plan::NullOutPointer => {
+                        StubOutcome::Return(os_mach_timebase_info::KERN_INVALID_ADDRESS)
+                    }
+                    os_mach_timebase_info::Plan::Write(bytes) => {
+                        StubOutcome::Return(os_mach_timebase_info::write_outcome(
+                            mem.write_bytes(a.args[0], &bytes).is_ok(),
+                        ))
+                    }
+                },
+            ),
         );
         // ---- Mediated BSD socket stubs (default-deny local/private) ----
         let sockets = std::sync::Arc::new(std::sync::Mutex::new(wineglass_host::SocketTable::new(

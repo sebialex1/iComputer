@@ -239,20 +239,10 @@ impl GuestMemory {
                 len: len as u64,
             });
         }
-        let mut out = Vec::with_capacity(len);
-        let mut cur = addr;
-        let mut remain = len;
-        while remain > 0 {
-            let page = cur & !(PAGE_SIZE - 1);
-            let off = (cur - page) as usize;
-            let n = (4096 - off).min(remain);
-            match self.pages.get(&page) {
-                Some(p) => out.extend_from_slice(&p[off..off + n]),
-                None => out.resize(out.len() + n, 0),
-            }
-            cur += n as u64;
-            remain -= n;
-        }
+        // Pre-size once and copy each page into its final place; holes are
+        // already zero in the fresh allocation.
+        let mut out = vec![0u8; len];
+        self.pages.copy_to(addr, &mut out);
         Ok(out)
     }
 
