@@ -97,6 +97,55 @@ struct Worker {
     tls_seen: BTreeSet<u64>,
 }
 
+mod wait_queue {
+    use super::{VecDeque, Wait, MAIN};
+    use std::ops::Deref;
+
+    #[derive(Default)]
+    pub(super) struct WaitQueue {
+        entries: VecDeque<(u64, Wait)>,
+        // Consulted at guest instruction cadence; update only on mutation.
+        pub(super) main_blocked: bool,
+        pub(super) generation: u64,
+    }
+
+    impl Deref for WaitQueue {
+        type Target = VecDeque<(u64, Wait)>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.entries
+        }
+    }
+
+    impl WaitQueue {
+        pub(super) fn push_back(&mut self, entry: (u64, Wait)) {
+            if entry.0 == MAIN {
+                debug_assert!(!self.main_blocked);
+                self.main_blocked = true;
+            }
+            self.entries.push_back(entry);
+            self.generation = self.generation.wrapping_add(1);
+        }
+
+        pub(super) fn remove(&mut self, index: usize) -> Option<(u64, Wait)> {
+            let entry = self.entries.remove(index)?;
+            self.generation = self.generation.wrapping_add(1);
+            if entry.0 == MAIN {
+                self.main_blocked = false;
+            }
+            Some(entry)
+        }
+
+        pub(super) fn discard_thread(&mut self, id: u64) {
+            self.entries.retain(|&(thread, _)| thread != id);
+            self.generation = self.generation.wrapping_add(1);
+            if id == MAIN {
+                self.main_blocked = false;
+            }
+        }
+    }
+}
+
 pub(super) struct Threads {
     active: u64,
     next_id: u64,
@@ -104,7 +153,7 @@ pub(super) struct Threads {
     ready: VecDeque<u64>,
     stub_waits: BTreeMap<u64, guest_wait::ActiveWait>,
     priority_burst: u8,
-    blocked: VecDeque<(u64, Wait)>,
+    blocked: wait_queue::WaitQueue,
     semaphores: mach_semaphore::Semaphores,
     locks: BTreeMap<u64, Lock>,
     destroyed_locks: BTreeSet<u64>,
@@ -126,7 +175,7 @@ impl Default for Threads {
             ready: VecDeque::new(),
             stub_waits: BTreeMap::new(),
             priority_burst: 0,
-            blocked: VecDeque::new(),
+            blocked: wait_queue::WaitQueue::default(),
             semaphores: mach_semaphore::Semaphores::default(),
             locks: BTreeMap::new(),
             destroyed_locks: BTreeSet::new(),
@@ -169,7 +218,7 @@ impl Threads {
     }
 
     pub(super) fn main_waiting(&self) -> bool {
-        self.waiting(MAIN)
+        self.blocked.main_blocked
     }
 
     pub(super) fn on_main_thread(&self) -> bool {
@@ -181,7 +230,7 @@ impl Threads {
     }
 
     pub(super) fn discard_callback_wait(&mut self) {
-        self.blocked.retain(|&(thread, _)| thread != self.active);
+        self.blocked.discard_thread(self.active);
         self.stub_waits.remove(&self.active);
         if self.active == MAIN {
             self.main_status = None;
@@ -189,7 +238,11 @@ impl Threads {
     }
 
     fn waiting(&self, id: u64) -> bool {
-        self.blocked.iter().any(|&(thread, _)| thread == id)
+        if id == MAIN {
+            self.main_waiting()
+        } else {
+            self.blocked.iter().any(|&(thread, _)| thread == id)
+        }
     }
 
     fn park(&mut self, wait: Wait) {
@@ -870,7 +923,7 @@ impl Machine {
         // on the bad context, and non-robust mutex ownership isn't faked.
         while let Some(worker) = self.threads.workers.remove(&id) {
             self.threads.ready.retain(|&other| other != id);
-            self.threads.blocked.retain(|&(other, _)| other != id);
+            self.threads.blocked.discard_thread(id);
             self.threads.stub_waits.remove(&id);
             self.threads.names.remove(&id);
             self.threads.values.retain(|&(thread, _), _| thread != id);
@@ -927,9 +980,17 @@ impl Machine {
             self.threads.active = id;
             let mut finished = None;
             let mut result = Ok(());
+            // A running worker is queried before every instruction to catch
+            // a stub that just blocked it. The answer cannot change without a
+            // wait-queue mutation; unrelated parked threads are common.
+            let mut observed = self.threads.blocked.generation.wrapping_sub(1);
             for _ in 0..SLICE {
-                if self.threads.waiting(id) {
-                    break;
+                let current = self.threads.blocked.generation;
+                if observed != current {
+                    if self.threads.waiting(id) {
+                        break;
+                    }
+                    observed = current;
                 }
                 if self.cpu.pc == EXIT_SENTINEL && !self.active_has_guest_callback() {
                     match self.pthread_next_destructor(id) {
@@ -1001,6 +1062,48 @@ mod tests {
     use super::*;
     use crate::{cpu::CpuState, memory::GuestMemory, stubs::StubRegistry};
 
+    #[test]
+    fn fast_main_wait_state_tracks_removal_and_callback_unwind() {
+        let mut threads = Threads::default();
+        for other in 2..12 {
+            threads.blocked.push_back((other, Wait::Mutex(0x800)));
+        }
+        assert!(!threads.main_waiting());
+        threads.park(Wait::Mutex(0x1000));
+        assert!(threads.main_waiting());
+        threads.blocked.discard_thread(2);
+        assert!(threads.main_waiting());
+        assert_eq!(
+            threads.blocked.remove(threads.blocked.len() - 1).unwrap().0,
+            MAIN
+        );
+        assert!(!threads.main_waiting());
+        threads.park(Wait::Mutex(0x1000));
+        threads.discard_callback_wait();
+        assert!(!threads.main_waiting());
+        assert_eq!(threads.blocked.len(), 9);
+    }
+
+    #[test]
+    fn wait_generation_tracks_parking_waking_and_unwind() {
+        let mut threads = Threads::default();
+        let initial = threads.blocked.generation;
+        threads.active = 2;
+        threads.park(Wait::Mutex(0x1000));
+        assert_ne!(threads.blocked.generation, initial);
+        assert!(threads.waiting(2));
+        let parked = threads.blocked.generation;
+        assert!(threads.blocked.remove(99).is_none());
+        assert_eq!(threads.blocked.generation, parked);
+        assert_eq!(threads.blocked.remove(0).unwrap().0, 2);
+        assert_ne!(threads.blocked.generation, parked);
+        assert!(!threads.waiting(2));
+        threads.park(Wait::Mutex(0x1000));
+        let reparked = threads.blocked.generation;
+        threads.discard_callback_wait();
+        assert_ne!(threads.blocked.generation, reparked);
+        assert!(!threads.waiting(2));
+    }
     fn worker_fault_fixture() -> Machine {
         let mut memory = GuestMemory::new();
         memory.map_region(0x1000, 0x1000);
