@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Cursor, Read},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
     path::Path,
 };
 use wineglass_frameworks::AppContainer;
@@ -62,8 +62,56 @@ fn directory(root: &Path) -> Result<Files> {
     Ok(files)
 }
 
+// ZIP local headers often seek only a few bytes before reading the payload.
+// Keep those seeks inside a bounded buffer instead of discarding read-ahead.
+const ZIP_READ_BUFFER: usize = 64 * 1024;
+struct ArchiveReader<R> {
+    inner: BufReader<R>,
+    position: u64,
+}
+impl<R: Read + Seek> ArchiveReader<R> {
+    fn new(mut reader: R) -> io::Result<Self> {
+        let position = reader.stream_position()?;
+        Ok(Self {
+            inner: BufReader::with_capacity(ZIP_READ_BUFFER, reader),
+            position,
+        })
+    }
+}
+impl<R: Read + Seek> Read for ArchiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+impl<R: Read + Seek> Seek for ArchiveReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+            SeekFrom::End(n) => {
+                self.position = self.inner.seek(SeekFrom::End(n))?;
+                return Ok(self.position);
+            }
+        };
+        let target = target.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let relative = i128::from(target) - i128::from(self.position);
+        if relative.abs() <= self.inner.capacity() as i128 {
+            self.inner.seek_relative(relative as i64)?;
+            self.position = target;
+        } else {
+            self.position = self.inner.seek(SeekFrom::Start(target))?;
+        }
+        Ok(self.position)
+    }
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
+    }
+}
+
 fn archive(reader: impl Read + std::io::Seek) -> Result<Files> {
-    let mut zip = zip::ZipArchive::new(reader).context("invalid IPA zip")?;
+    let mut zip = zip::ZipArchive::new(ArchiveReader::new(reader)?).context("invalid IPA zip")?;
     let mut roots = zip.file_names().filter_map(|n| {
         let mut parts = n.strip_prefix("Payload/")?.split('/');
         let app = parts.next()?;
@@ -200,6 +248,9 @@ fn inspect_resources(
 }
 
 pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
+    let extract_start = std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE")
+        .is_some_and(|value| value == "1")
+        .then(std::time::Instant::now);
     let mut files = match path
         .extension()
         .and_then(|v| v.to_str())
@@ -211,6 +262,8 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
         "app" => directory(path)?,
         _ => return Ok((fs::read(path)?, None)),
     };
+    let extract_elapsed = extract_start.map(|start| start.elapsed());
+    let index_start = extract_elapsed.map(|_| std::time::Instant::now());
     let (id, exe, landscape, hidden) =
         info(files.get("Info.plist").context("missing Info.plist")?)?;
     let bytes = files
@@ -220,6 +273,15 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
     let verbose_assets =
         std::env::var_os("WINEGLASS_VERBOSE_ASSETS").is_some_and(|value| value == "1");
     inspect_resources(&files, verbose_assets, |line| eprintln!("{line}"))?;
+    if let Some((extract, index)) = extract_elapsed.zip(index_start) {
+        let resource_bytes: usize = files.values().map(Vec::len).sum();
+        eprintln!(
+            "[wineglass:resource] bundle resources={}, asset_bytes={resource_bytes}, extract_ms={:.2}, inspect_ms={:.2}",
+            files.len(),
+            extract.as_secs_f64() * 1000.0,
+            index.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     for lib in &main.libraries {
         if let Some(rel) = lib
             .strip_prefix("@rpath/")
@@ -253,7 +315,10 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
         Some(AppContainer {
             id,
             root,
-            files,
+            files: files
+                .into_iter()
+                .map(|(name, bytes)| (name, std::sync::Arc::new(bytes)))
+                .collect(),
             landscape,
             hidden,
         }),
@@ -395,5 +460,90 @@ mod tests {
             .collect();
             assert_eq!(image(&bytes, 2).is_ok(), platform == 2);
         }
+    }
+
+    #[test]
+    fn ipa_reader_reuses_buffer_on_sequential_local_headers() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct CountReads {
+            inner: Cursor<Vec<u8>>,
+            counts: Rc<(Cell<usize>, Cell<usize>)>,
+        }
+
+        impl Read for CountReads {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.counts.0.set(self.counts.0.get() + 1);
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for CountReads {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.counts.1.set(self.counts.1.get() + 1);
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut names = vec!["Payload/Test.app/Info.plist".to_owned()];
+        names.extend((0..512).map(|i| format!("Payload/Test.app/assets/{i:04}.bin")));
+        let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
+        let counts = Rc::new((Cell::new(0), Cell::new(0)));
+        let files = archive(CountReads {
+            inner: ipa(&borrowed),
+            counts: counts.clone(),
+        })
+        .unwrap();
+        assert_eq!(files.len(), names.len());
+        assert_eq!(files["Info.plist"], b"test");
+        assert_eq!(files["assets/0511.bin"], b"test");
+        assert!(counts.0.get() < 64, "underlying reads: {}", counts.0.get());
+        assert!(counts.1.get() < 64, "underlying seeks: {}", counts.1.get());
+    }
+
+    #[test]
+    fn ipa_reader_rejects_corrupted_payload_crc() {
+        let path = "Payload/Test.app/Info.plist";
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                path,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(b"test").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let mut metadata = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let start = metadata.by_name(path).unwrap().data_start();
+        bytes[start as usize] ^= 0xFF;
+        assert!(archive(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn bounded_ipa_reader_preserves_seek_and_cursor_semantics() {
+        let first = ZIP_READ_BUFFER as u64;
+        let mut data = vec![0; ZIP_READ_BUFFER * 3];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let mut reader = ArchiveReader::new(Cursor::new(data.clone())).unwrap();
+        assert_eq!(reader.seek(SeekFrom::Start(first)).unwrap(), first);
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, data[first as usize..first as usize + 8]);
+        assert_eq!(reader.seek(SeekFrom::Current(-4)).unwrap(), first + 4);
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, data[first as usize + 4..first as usize + 12]);
+        assert_eq!(
+            reader.seek(SeekFrom::End(-2)).unwrap(),
+            data.len() as u64 - 2
+        );
+        assert!(reader.read_exact(&mut bytes).is_err());
+        assert_eq!(reader.stream_position().unwrap(), data.len() as u64);
+        assert!(reader
+            .seek(SeekFrom::Current(-(data.len() as i64) - 1))
+            .is_err());
+        assert_eq!(reader.stream_position().unwrap(), data.len() as u64);
     }
 }

@@ -2,31 +2,72 @@
 use super::*;
 
 struct File {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     pos: usize,
     eof: bool,
 }
 
+#[derive(Default)]
+struct OpenFiles {
+    entries: HashMap<u64, File>,
+    logical_bytes: usize,
+}
+
+impl OpenFiles {
+    fn insert(&mut self, id: u64, bytes: Arc<Vec<u8>>) -> bool {
+        if self.entries.len() >= 256 || bytes.len() > 128 * 1024 * 1024 - self.logical_bytes {
+            return false;
+        }
+        // Keep the existing logical quota even when two handles share bytes.
+        self.logical_bytes += bytes.len();
+        self.entries.insert(
+            id,
+            File {
+                bytes,
+                pos: 0,
+                eof: false,
+            },
+        );
+        true
+    }
+
+    fn close(&mut self, id: u64) -> bool {
+        let Some(file) = self.entries.remove(&id) else {
+            return false;
+        };
+        self.logical_bytes -= file.bytes.len();
+        true
+    }
+}
+
 pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
-    let files = Arc::new(Mutex::new(HashMap::<u64, File>::new()));
+    let files = Arc::new(Mutex::new(OpenFiles::default()));
     let open = files.clone();
     let mut next = 0x50000000u64;
+    let trace_paths = std::env::var_os("WINEGLASS_STDIO_TRACE").is_some_and(|value| value == "1");
     reg.register(
         "fopen",
         stub_handler(move |a, mem, _| {
             let path = mem.read_cstring(a.args[0], 4096).unwrap_or_default();
             let mode = mem.read_cstring(a.args[1], 16).unwrap_or_default();
-            let g = state.lock().unwrap();
+            let mut g = state.lock().unwrap();
+            let from_home = path.starts_with("/home/");
+            let kind = if from_home {
+                resource_phase_profile::Kind::HostFopen
+            } else {
+                resource_phase_profile::Kind::BundleFopen
+            };
+            let started = g.resource_phase_profile.start(kind);
             let bytes = g.container.as_ref().and_then(|c| {
                 if !matches!(mode.as_str(), "r" | "rb") {
                     return None;
                 }
-                if path.starts_with("/home/") {
+                if from_home {
                     let p = c.file(&path)?;
                     if p.metadata().ok()?.len() > 64 * 1024 * 1024 {
                         return None;
                     }
-                    return std::fs::read(p).ok();
+                    return std::fs::read(p).ok().map(Arc::new);
                 }
                 c.files
                     .get(
@@ -36,30 +77,24 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     )
                     .cloned()
             });
-            eprintln!(
-                "[wineglass:stdio] fopen({path:?},{mode:?}) {} bytes",
-                bytes.as_ref().map_or(0, Vec::len)
-            );
-            let Some(bytes) = bytes else {
-                return StubOutcome::Return(0);
-            };
-            let mut files = open.lock().unwrap();
-            if files.len() >= 256
-                || files.values().map(|f| f.bytes.len()).sum::<usize>() + bytes.len()
-                    > 128 * 1024 * 1024
+            let len = bytes.as_ref().map_or(0, |bytes| bytes.len());
+            let handle = if bytes.is_some_and(|bytes| open.lock().unwrap().insert(next + 16, bytes))
             {
-                return StubOutcome::Return(0);
+                next += 16;
+                next
+            } else {
+                0
+            };
+            g.resource_phase_profile
+                .record(kind, started, len as u64, 0, handle != 0);
+            drop(g);
+            if trace_paths {
+                eprintln!(
+                    "[wineglass:stdio] fopen({path:?},{mode:?}) {len} bytes, ok={}",
+                    handle != 0
+                );
             }
-            next += 16;
-            files.insert(
-                next,
-                File {
-                    bytes,
-                    pos: 0,
-                    eof: false,
-                },
-            );
-            StubOutcome::Return(next)
+            StubOutcome::Return(handle)
         }),
     );
     for name in [
@@ -78,13 +113,9 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     _ => x,
                 };
                 if name == "fclose" {
-                    return StubOutcome::Return(if files.remove(&id).is_some() {
-                        0
-                    } else {
-                        u64::MAX
-                    });
+                    return StubOutcome::Return(if files.close(id) { 0 } else { u64::MAX });
                 }
-                let Some(f) = files.get_mut(&id) else {
+                let Some(f) = files.entries.get_mut(&id) else {
                     return StubOutcome::Return(0);
                 };
                 let remaining = f.bytes.get(f.pos..).unwrap_or_default();
@@ -149,5 +180,95 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                 })
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeMap, time::Duration};
+
+    fn call(reg: &mut StubRegistry, mem: &mut GuestMemory, name: &str, a: [u64; 8]) -> u64 {
+        match reg.dispatch(name, a, 0, 0, 0, mem) {
+            Some(StubOutcome::Return(value)) => value,
+            result => panic!("unexpected {name} result: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn bundle_open_profiles_aggregate_counts_and_preserves_independent_cursors() {
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let asset = Arc::new(b"abcdef".to_vec());
+        state.lock().unwrap().container = Some(AppContainer {
+            landscape: false,
+            hidden: false,
+            id: "org.example.stream-test".into(),
+            root: "unused".into(),
+            files: BTreeMap::from([("secret-fixture".into(), Arc::clone(&asset))]),
+        });
+        let mut reg = StubRegistry::with_builtins();
+        install(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 4096);
+        mem.write_bytes(0x1000, b"/app/secret-fixture\0").unwrap();
+        mem.write_bytes(0x1100, b"rb\0").unwrap();
+        state.lock().unwrap().begin_resource_phase_profile(true);
+        let mut open_args = [0; 8];
+        open_args[..2].copy_from_slice(&[0x1000, 0x1100]);
+        let a = call(&mut reg, &mut mem, "fopen", open_args);
+        let b = call(&mut reg, &mut mem, "fopen", open_args);
+        assert!(a != 0 && b != 0 && a != b);
+        assert_eq!(Arc::strong_count(&asset), 4);
+        assert_eq!(
+            call(&mut reg, &mut mem, "fread", [0x1200, 1, 2, a, 0, 0, 0, 0]),
+            2
+        );
+        assert_eq!(&mem.read_bytes(0x1200, 2).unwrap(), b"ab");
+        assert_eq!(
+            call(&mut reg, &mut mem, "ftell", [a, 0, 0, 0, 0, 0, 0, 0]),
+            2
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "ftell", [b, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "fclose", [a, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut reg, &mut mem, "fread", [0x1200, 1, 1, b, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(&mem.read_bytes(0x1200, 1).unwrap(), b"a");
+        assert_eq!(Arc::strong_count(&asset), 3);
+        let report = state
+            .lock()
+            .unwrap()
+            .finish_resource_phase_profile(Duration::from_millis(100))
+            .expect("bundle opens are part of the resource profile")
+            .to_string();
+        assert!(report.contains("bundle_fopen=2/2/2,in_bytes=12"));
+        assert!(!report.contains("secret-fixture"));
+    }
+
+    #[test]
+    fn shared_bundle_handles_preserve_both_quotas_and_release_budget() {
+        let bytes = Arc::new(vec![0; 1024 * 1024]);
+        let empty = Arc::new(Vec::new());
+        let mut files = OpenFiles::default();
+        for id in 0..128 {
+            assert!(files.insert(id, Arc::clone(&bytes)));
+        }
+        assert!(!files.insert(128, Arc::clone(&bytes)));
+        assert_eq!(files.logical_bytes, 128 * 1024 * 1024);
+        for id in 128..256 {
+            assert!(files.insert(id, Arc::clone(&empty)));
+        }
+        assert!(!files.insert(256, Arc::clone(&empty)));
+        assert!(!files.close(256));
+        assert!(files.close(0));
+        assert!(files.insert(256, Arc::clone(&bytes)));
+        assert_eq!(files.logical_bytes, 128 * 1024 * 1024);
     }
 }

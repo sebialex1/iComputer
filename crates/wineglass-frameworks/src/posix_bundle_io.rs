@@ -361,7 +361,7 @@ mod tests {
             hidden: false,
             id: "fixture".into(),
             root: "<unused synthetic root>".into(),
-            files: BTreeMap::from([("levels/one.bin".into(), b"abcdef".to_vec())]),
+            files: BTreeMap::from([("levels/one.bin".into(), Arc::new(b"abcdef".to_vec()))]),
         });
         let mut registry = StubRegistry::new();
 

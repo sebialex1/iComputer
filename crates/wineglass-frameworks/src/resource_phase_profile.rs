@@ -16,9 +16,18 @@ pub(crate) enum Kind {
     Plist,
     TextureNull,
     TextureData,
+    BundleFopen,
+    HostFopen,
 }
 
-const LABELS: [&str; 4] = ["image_decode", "plist", "texture_null", "texture_data"];
+const LABELS: [&str; 6] = [
+    "image_decode",
+    "plist",
+    "texture_null",
+    "texture_data",
+    "bundle_fopen",
+    "host_fopen",
+];
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Row {
@@ -174,7 +183,7 @@ mod tests {
             s.container = Some(AppContainer {
                 id: "org.example.profiling".into(),
                 root: "dummy".into(),
-                files: [("not-logged-fixture.plist".into(), xml)]
+                files: [("not-logged-fixture.plist".into(), std::sync::Arc::new(xml))]
                     .into_iter()
                     .collect(),
                 landscape: false,

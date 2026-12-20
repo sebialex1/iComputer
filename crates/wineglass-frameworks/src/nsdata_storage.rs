@@ -4,7 +4,10 @@ use wineglass_host::app_storage;
 
 pub(super) fn read(container: &AppContainer, path: &str) -> Option<Vec<u8>> {
     if let Some(resource) = path.strip_prefix("/app/") {
-        return container.files.get(resource).cloned();
+        return container
+            .files
+            .get(resource)
+            .map(|bytes| bytes.as_ref().clone());
     }
     if app_storage::is_scoped_path(path) {
         // A validation failure must not fall through to a weaker read.
