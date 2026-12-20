@@ -146,6 +146,38 @@ pub(super) fn install(
     reg.register("open", open.clone());
     reg.register("open$NOCANCEL", open);
 
+    let fallback = reg.registered_handler("fstat");
+    let files = descriptors.clone();
+    let fw = state.clone();
+    reg.register(
+        "fstat",
+        stub_handler(move |a, mem, out| {
+            let Some(index) = slot(a.args[0] as i32) else {
+                return if let Some(handler) = &fallback {
+                    handler.lock().unwrap()(a, mem, out)
+                } else {
+                    fail(EBADF)
+                };
+            };
+            let fw = fw.lock().unwrap();
+            let table = files.0.lock().unwrap();
+            let Some(entry) = table[index].as_ref() else {
+                return fail(EBADF);
+            };
+            let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
+                return fail(EBADF);
+            };
+            let mut stat = [0u8; 144];
+            stat[4..6].copy_from_slice(&0o100444u16.to_le_bytes());
+            stat[6..8].copy_from_slice(&1u16.to_le_bytes());
+            stat[96..104].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            if mem.write_bytes(a.args[1], &stat).is_err() {
+                return fail(EFAULT);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+
     // The bundle namespace is intentionally disjoint from TCP and stdio.
     // Preserve both previous read symbols for every non-bundle FD.
     let prior = reg.registered_handler("read");
@@ -332,13 +364,15 @@ mod tests {
             files: BTreeMap::from([("levels/one.bin".into(), b"abcdef".to_vec())]),
         });
         let mut registry = StubRegistry::new();
-        let descriptors = install(&mut registry, Arc::new(Mutex::new(fw)));
+
         let old_calls = Arc::new(AtomicUsize::new(0));
         let count = old_calls.clone();
         let old = stub_handler(move |a, _, _| {
             count.fetch_add(1, Ordering::Relaxed);
             StubOutcome::Return(a.args[0] + 1)
         });
+        registry.register("fstat", old.clone());
+        let descriptors = install(&mut registry, Arc::new(Mutex::new(fw)));
         registry.register("close", descriptors.wrap_close(Some(old)));
         let mut memory = GuestMemory::new();
         memory.map_region(0x1000, 0x1000);
@@ -359,6 +393,34 @@ mod tests {
     ) -> StubOutcome {
         r.dispatch(symbol, [a, b, c, 0, 0, 0, 0, 0], 0, 0, 0, m)
             .unwrap()
+    }
+
+    #[test]
+    fn bundle_fstat_reports_size_and_preserves_other_descriptor_handlers() {
+        let (mut r, mut m, old_calls) = fixture();
+        let fd = FIRST_FD as u64;
+        assert_eq!(
+            call(&mut r, &mut m, "_fstat", 7, 0x1200, 0),
+            StubOutcome::Return(8)
+        );
+        assert_eq!(old_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            call(&mut r, &mut m, "_open", 0x1000, 0, 0),
+            StubOutcome::Return(fd)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_fstat", fd, 0x1200, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_u64(0x1200 + 96).unwrap(), 6);
+        assert_eq!(m.read_bytes(0x1200 + 4, 4).unwrap(), [0x24, 0x81, 1, 0]);
+        assert_eq!(call(&mut r, &mut m, "_fstat", fd, 0x3000, 0), fail(EFAULT));
+        assert_eq!(
+            call(&mut r, &mut m, "_close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "_fstat", fd, 0x1200, 0), fail(EBADF));
+        assert_eq!(old_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
