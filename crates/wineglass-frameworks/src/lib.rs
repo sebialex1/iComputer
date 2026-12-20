@@ -29,6 +29,7 @@ pub use display_profile::DisplayProfile;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
+mod foundation_nslock;
 mod foundation_nsrecursivelock;
 mod gles;
 mod nsdata_storage;
@@ -315,6 +316,7 @@ pub struct FrameworkState {
     pub destructors: Vec<(u64, u64, u64)>,
     pub guest_classes: HashMap<String, u64>,
     display_links: HashMap<u64, display_link::Link>,
+    locks: foundation_nslock::Locks,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -349,6 +351,7 @@ impl FrameworkState {
                     ],
                 );
                 audio_session::register_class(&mut objc);
+                foundation_nslock::register_class(&mut objc);
                 objc
             },
             ..Default::default()
@@ -1928,6 +1931,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
                 if let Some(result) = touch::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) =
+                    foundation_nslock::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
                     return result;
                 }
                 // Built-in UIKit / Foundation instance methods.
