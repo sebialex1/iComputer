@@ -7,6 +7,11 @@ use super::{
     StubRegistry,
 };
 
+#[path = "printf.rs"]
+pub(super) mod printf;
+#[path = "math_extra.rs"]
+pub(super) mod math_extra;
+
 const MAX_TEXT: usize = 4096;
 const FAIL: u64 = u64::MAX;
 

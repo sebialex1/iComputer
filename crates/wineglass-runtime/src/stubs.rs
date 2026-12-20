@@ -9,6 +9,7 @@ mod guest_network_trace;
 mod guest_tcp;
 mod guest_wait;
 mod strdup;
+mod unwind;
 pub use guest_callback::{GuestCallback, GuestCallbackResult, GuestCallbackReturn};
 pub use guest_tcp::{install_guest_tcp, GuestTcp};
 pub use guest_wait::GuestWait;
@@ -357,6 +358,7 @@ impl StubRegistry {
         stdio_extra::install(self);
         inet::install(self);
         net_extra::install(self);
+        net_extra::ca_bundle::install_stat(self);
         procinfo::install(self);
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
@@ -1147,6 +1149,8 @@ impl StubRegistry {
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
         let trace_allocations = std::env::var_os("WINEGLASS_ALLOCATIONS").is_some();
         strdup::install(self, heap.clone());
+        stdio_extra::printf::install(self, heap.clone());
+        stdio_extra::math_extra::install(self);
         libcxx::install(self, heap.clone());
         libcxx_threads::install(self, heap.clone());
         for symbol in ["malloc", "_Znwm", "_Znam"] {
