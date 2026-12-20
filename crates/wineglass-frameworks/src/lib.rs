@@ -29,6 +29,7 @@ pub use display_profile::DisplayProfile;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
+mod foundation_nsrecursivelock;
 mod gles;
 mod nsdata_storage;
 mod objc_property;
@@ -330,6 +331,7 @@ pub struct FrameworkState {
 
 impl FrameworkState {
     pub fn new() -> Self {
+        foundation_nsrecursivelock::reset();
         Self {
             objc: {
                 let mut objc = ObjcRuntime::new();
@@ -1912,6 +1914,18 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
                 if let Some(result) = display_link::instance_message(&mut g, receiver, &sel_name, a) {
                     return result;
+                }
+                if let Some(class) = g.objc.object_class(receiver) {
+                    if let Some(value) = foundation_nsrecursivelock::instance_message(
+                        class,
+                        receiver,
+                        &sel_name,
+                        a.args[2],
+                        a.on_main_thread,
+                        a.call_site,
+                    ) {
+                        return StubOutcome::Return(value);
+                    }
                 }
                 if let Some(result) = touch::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
