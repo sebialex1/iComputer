@@ -1412,6 +1412,26 @@ impl Machine {
             self.load_or_store(addr, width_bytes, opc, rt)?;
             return Ok(());
         }
+        // LDXP/LDAXP and STXP/STLXP for pairs of 64-bit registers.
+        if w & 0xffff_0000 == 0xc87f_0000 || w & 0xffe0_0000 == 0xc820_0000 {
+            let addr = self.cpu.read_sp((w >> 5) & 31);
+            let (lo, hi) = (w & 31, (w >> 10) & 31);
+            if w & (1 << 22) != 0 {
+                let value = self.memory.read_u128(addr)?;
+                self.cpu.write(lo, value as u64);
+                self.cpu.write(hi, (value >> 64) as u64);
+                self.memory.reservation = Some((addr, 16));
+            } else {
+                let ok = self.memory.reservation.take() == Some((addr, 16));
+                if ok {
+                    let value =
+                        u128::from(self.cpu.read(lo)) | (u128::from(self.cpu.read(hi)) << 64);
+                    self.memory.write_bytes(addr, &value.to_le_bytes())?;
+                }
+                self.cpu.write((w >> 16) & 31, (!ok) as u64);
+            }
+            return Ok(());
+        }
         // Exclusive operations in the single-threaded guest memory model.
         if w & 0xffff_f0ff == 0xd503_305f {
             self.memory.reservation = None;
@@ -2730,6 +2750,16 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exclusive_pairs_preserve_and_consume_the_reservation() {
+        let mut m = machine_with_code(&[0xc87f2748, 0xc82a2748, 0xc82a2748, 0xd65f03c0], 0x1000);
+        m.cpu.x[26] = 0x2000;
+        m.memory.write_u64(0x2000, 3).unwrap();
+        m.memory.write_u64(0x2008, 9).unwrap();
+        m.run(8).unwrap();
+        assert_eq!(&m.cpu.x[8..11], &[3, 9, 1]);
+    }
 
     #[test]
     fn vector_conversion_and_widening_have_correct_lanes() {
