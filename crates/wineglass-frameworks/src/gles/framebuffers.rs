@@ -109,6 +109,7 @@ fn format_info(format: u32) -> Option<([u32; 6], usize)> {
         0x8057 => ([5, 5, 5, 1, 0, 0], 2),  // RGB5_A1
         0x8d62 => ([5, 6, 5, 0, 0, 0], 2),  // RGB565
         0x81a5 => ([0, 0, 0, 0, 16, 0], 2), // DEPTH_COMPONENT16
+        0x88f0 => ([0, 0, 0, 0, 24, 8], 4), // DEPTH24_STENCIL8_OES
         0x8d48 => ([0, 0, 0, 0, 0, 8], 1),  // STENCIL_INDEX8
         _ => return None,
     })
@@ -120,7 +121,8 @@ struct Renderbuffer {
     size: [u32; 2],
     format: u32,
     bits: [u32; 6],
-    bytes: Vec<u8>,
+    storage: usize,
+    depth: super::depth::Depth,
     budget: Arc<Mutex<usize>>,
 }
 
@@ -131,7 +133,8 @@ impl Renderbuffer {
             size: [0; 2],
             format: RGBA4,
             bits: [0; 6],
-            bytes: Vec::new(),
+            storage: 0,
+            depth: Default::default(),
             budget,
         }
     }
@@ -141,16 +144,16 @@ impl Renderbuffer {
         if !(0..=MAX_SIZE).contains(&w) || !(0..=MAX_SIZE).contains(&h) {
             return Err(VALUE);
         }
+        // Reserve the actual f32 depth storage in the renderbuffer budget.
+        let stride = if bits[4] != 0 { 4 } else { stride };
         let count = w as usize * h as usize * stride;
         let mut budget = self.budget.lock().unwrap();
-        let used = *budget - self.bytes.len() + count;
+        let used = *budget - self.storage + count;
         if used > MAX_STORAGE {
             return Err(OOM);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(count).map_err(|_| OOM)?;
-        bytes.resize(count, 0);
-        self.bytes = bytes;
+        self.storage = count;
+        self.depth = Default::default();
         self.format = format;
         self.bits = bits;
         self.size = [w as u32, h as u32];
@@ -171,7 +174,7 @@ impl Renderbuffer {
 
 impl Drop for Renderbuffer {
     fn drop(&mut self) {
-        *self.budget.lock().unwrap() -= self.bytes.len();
+        *self.budget.lock().unwrap() -= self.storage;
     }
 }
 
@@ -249,8 +252,11 @@ impl Framebuffer {
             return INCOMPLETE_DIMENSIONS;
         }
         let color_texture = matches!(self.attachments[0], Some(Attachment::Texture(_)))
-            && self.attachments[1].is_none()
-            && self.attachments[2].is_none();
+            && (self.attachments[2].is_none()
+                || matches!(
+                    (&self.attachments[1], &self.attachments[2]),
+                    (Some(Attachment::Renderbuffer(d)),Some(Attachment::Renderbuffer(s))) if Arc::ptr_eq(d,s)
+                ));
         let plain_window = window_color_size.is_some()
             && self.attachments[1].is_none()
             && self.attachments[2].is_none();
@@ -268,9 +274,62 @@ impl Framebuffer {
 
 /// A complete single-color texture framebuffer. The handle is stable across
 /// GL object names and receives an independent snapshot only when needed.
-pub(super) struct ColorTarget(TextureRef);
+pub(super) struct ColorTarget(TextureRef, Option<RenderbufferRef>);
 
 impl ColorTarget {
+    // A fullscreen fog gradient is constant across each scanline.
+    pub(super) fn background(&self, colors: [[f32; 4]; 2]) {
+        let [lo, hi] = super::depth::display_fog(colors);
+        let mut cell = self.0.lock().unwrap();
+        let image = cell.as_mut().unwrap();
+        image.pending = Default::default();
+        let [w, h] = image.pixels.size;
+        let pixels = &mut Arc::make_mut(&mut image.pixels).rgba;
+        for (y, row) in pixels.chunks_exact_mut(4 * w).enumerate() {
+            let t = (y as f32 + 0.5) / h as f32;
+            let color: [u8; 4] = std::array::from_fn(|k| {
+                if k == 3 {
+                    255
+                } else {
+                    ((lo[k] + (hi[k] - lo[k]) * t) * 255.).round() as u8
+                }
+            });
+            for pixel in row.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+    }
+
+    pub(super) fn has_depth(&self) -> bool {
+        self.1.is_some()
+    }
+
+    pub(super) fn clear_depth(&self) {
+        if let Some(depth) = &self.1 {
+            depth.lock().unwrap().depth.reset();
+        }
+    }
+
+    pub(super) fn with_depth(
+        &self,
+        source: Option<&Arc<Texture>>,
+        draw: impl FnOnce(&mut super::depth::Depth, &mut [u8]) -> bool,
+    ) -> bool {
+        let Some(depth) = &self.1 else {
+            return false;
+        };
+        let mut cell = self.0.lock().unwrap();
+        let image = cell.as_mut().unwrap();
+        if source.is_some_and(|s| Arc::ptr_eq(s, &image.pixels)) {
+            return false;
+        }
+        gpu_pending::flush(image);
+        draw(
+            &mut depth.lock().unwrap().depth,
+            &mut Arc::make_mut(&mut image.pixels).rgba,
+        )
+    }
+
     pub(super) fn size(&self) -> [usize; 2] {
         self.0.lock().unwrap().as_ref().unwrap().pixels.size
     }
@@ -438,7 +497,13 @@ impl Framebuffers {
             return Err(0x506);
         }
         match framebuffer.attachments[0].as_ref() {
-            Some(Attachment::Texture(image)) => Ok(Some(ColorTarget(image.clone()))),
+            Some(Attachment::Texture(image)) => Ok(Some(ColorTarget(
+                image.clone(),
+                match &framebuffer.attachments[1] {
+                    Some(Attachment::Renderbuffer(r)) => Some(r.clone()),
+                    _ => None,
+                },
+            ))),
             _ => Err(0x506),
         }
     }
@@ -778,6 +843,84 @@ mod tests {
             Err(0x501)
         );
         assert_eq!(status(&mut ctx, &mut mem), 0x8cdd); // Invalid call kept the image.
+    }
+
+    #[test]
+    fn texture_depth_targets_keep_occlusion_and_use_bottom_up_rows() {
+        use super::super::depth::{render, Pass};
+        use wineglass_graphics::scene::Vertex;
+        let mut ctx = Context::default();
+        let mut mem = GuestMemory::new();
+        ctx.framebuffers.note_texture_2d(3).unwrap();
+        ctx.framebuffers.texture_image_2d(
+            3,
+            0x1908,
+            Arc::new(Texture {
+                size: [4, 4],
+                rgba: vec![0; 64],
+            }),
+        );
+        gl(&mut ctx, &mut mem, "glBindFramebuffer", &[FRAMEBUFFER, 7]).unwrap();
+        gl(
+            &mut ctx,
+            &mut mem,
+            "glFramebufferTexture2D",
+            &[FRAMEBUFFER, 0x8ce0, 0xde1, 3, 0],
+        )
+        .unwrap();
+        gl(&mut ctx, &mut mem, "glBindRenderbuffer", &[RENDERBUFFER, 9]).unwrap();
+        gl(
+            &mut ctx,
+            &mut mem,
+            "glRenderbufferStorage",
+            &[RENDERBUFFER, 0x88f0, 4, 4],
+        )
+        .unwrap();
+        for slot in [0x8d00, 0x8d20] {
+            gl(
+                &mut ctx,
+                &mut mem,
+                "glFramebufferRenderbuffer",
+                &[FRAMEBUFFER, slot, RENDERBUFFER, 9],
+            )
+            .unwrap();
+        }
+        assert_eq!(status(&mut ctx, &mut mem), COMPLETE as u64);
+        let target = ctx.offscreen_target().unwrap().unwrap();
+        target.background([[1., 0., 0., 1.], [0., 0., 1., 1.]]);
+        let gradient = ctx.texture(3).unwrap();
+        assert_eq!(&gradient.rgba[..4], &[223, 0, 32, 255]);
+        assert_eq!(&gradient.rgba[48..52], &[32, 0, 223, 255]);
+        target.clear([0.; 4], None);
+        ctx.caps.insert(0x0b44);
+        ctx.cull_face = 0x0405;
+        let draw = |ctx: &mut Context, z, color| {
+            let tri = [[0., 0.], [0., 1.], [1., 0.]].map(|pos| Vertex {
+                pos,
+                uv: [0.; 2],
+                color,
+            });
+            assert!(render(
+                ctx,
+                &tri,
+                [4, 4],
+                &[[z, 1.]; 3],
+                None,
+                Pass::Opaque,
+                None,
+                [5., 0.05]
+            ));
+        };
+        draw(&mut ctx, 0.2, [255, 0, 0, 255]);
+        draw(&mut ctx, 0.6, [0, 255, 0, 255]);
+        let first = ctx.texture(3).unwrap();
+        assert_eq!(&first.rgba[48..52], &[255, 0, 0, 255]);
+        assert_eq!(&first.rgba[12..16], &[0; 4]);
+        ctx.clear(0x100).unwrap();
+        draw(&mut ctx, 0.6, [0, 255, 0, 255]);
+        assert_eq!(&ctx.texture(3).unwrap().rgba[48..52], &[0, 255, 0, 255]);
+        assert_eq!(&first.rgba[48..52], &[255, 0, 0, 255]);
+        assert!(ctx.back.is_empty());
     }
 
     #[test]

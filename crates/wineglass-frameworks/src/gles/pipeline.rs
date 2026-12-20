@@ -174,6 +174,7 @@ pub(super) enum DrawColor {
 }
 
 pub(super) struct MeshForDraw {
+    pub(super) environment_unit: Option<u32>,
     pub(super) fog_range: [f32; 2],
     pub(super) fog: Option<[[f32; 4]; 2]>,
     pub(super) normal: Option<usize>,
@@ -293,7 +294,13 @@ impl Pipeline {
             use super::depth::Pass;
             // Keep opacity separate from baked light and per-vertex shadow strength.
             let src = &program.source;
-            material = if src.contains("vAlpha") && src.contains(".a * vAlpha") {
+            material = if src.contains("p.y = min(0.0, -p.y)") {
+                Some(if src.contains("vCol.a = 0.2") {
+                    Pass::Reflection
+                } else {
+                    Pass::SpriteReflection
+                })
+            } else if src.contains("vAlpha") && src.contains(".a * vAlpha") {
                 alpha_attribute = slot("aAlpha").ok();
                 Some(if src.contains("vec4(0, 0, 0,") {
                     Pass::Shadow
@@ -331,7 +338,7 @@ impl Pipeline {
             };
             normal = slot("aNormal").ok();
             depth_pass = !program.source.contains("gl_FragColor");
-            if program.source.contains("vFog") {
+            if program.source.contains("vFog") || material == Some(Pass::Reflection) {
                 let read = |key| match program.uniform(key) {
                     Some(UniformValue::Floats(v)) => v.as_slice().try_into().ok(),
                     _ => None,
@@ -488,6 +495,10 @@ impl Pipeline {
             None
         };
         Ok(MeshForDraw {
+            environment_unit: match program.uniform("uTexture1") {
+                Some(UniformValue::Int(unit)) if (0..8).contains(unit) => Some(*unit as u32),
+                _ => None,
+            },
             fog_range: if program.source.contains("0.025 * (-40.0") {
                 [40., 0.025]
             } else if program.source.contains("0.035 * (-55.0") {

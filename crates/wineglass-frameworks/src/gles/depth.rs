@@ -13,13 +13,25 @@ pub(super) struct Depth {
 }
 
 impl Depth {
-    pub(super) fn sample(&self, ctx: &Context, uv: [f32; 2]) -> [u8; 3] {
-        let Some(tex) = self
-            .draw
-            .and_then(|i| ctx.back.get(i))
-            .and_then(|d| d.texture.as_ref())
-        else {
-            return [0; 3];
+    pub(super) fn sample(
+        &self,
+        ctx: &Context,
+        environment: Option<&Texture>,
+        mut uv: [f32; 2],
+    ) -> [u8; 3] {
+        // GLES render textures have the opposite row order to the window.
+        let tex = if let Some(texture) = environment {
+            uv[1] = 1. - uv[1];
+            texture
+        } else {
+            let Some(tex) = self
+                .draw
+                .and_then(|i| ctx.back.get(i))
+                .and_then(|d| d.texture.as_ref())
+            else {
+                return [0; 3];
+            };
+            tex.as_ref()
         };
         let [w, h] = tex.size;
         let x = (uv[0].clamp(0., 1.) * (w - 1) as f32) as usize;
@@ -42,6 +54,8 @@ pub(super) enum Pass {
     Metal,
     Sprite,
     Ball,
+    Reflection,
+    SpriteReflection,
     Shadow,
     Highlight,
     Basic,
@@ -51,7 +65,7 @@ pub(super) enum Pass {
 
 // Match the clear gradient and solid surfaces in the SDR target. Preserve
 // color ratios when an HDR sky endpoint is brighter than display white.
-fn display_fog(mut colors: [[f32; 4]; 2]) -> [[f32; 4]; 2] {
+pub(super) fn display_fog(mut colors: [[f32; 4]; 2]) -> [[f32; 4]; 2] {
     for color in &mut colors {
         let peak = color[0].max(color[1]).max(color[2]);
         if peak > 1. && color[..3].iter().all(|v| *v >= 0.) {
@@ -145,45 +159,42 @@ pub(super) fn render(
         return false;
     }
     let fog = fog.map(display_fog);
-    let compare = ctx.depth_func;
+    let compare = if matches!(pass, Pass::Reflection | Pass::SpriteReflection)
+        && !ctx.caps.contains(&0xb71)
+    {
+        0x207
+    } else {
+        ctx.depth_func
+    };
     let cull = ctx.caps.contains(&0x0b44).then_some(ctx.cull_face);
     let write = ctx.depth_mask.unwrap_or(true)
         && !matches!(
             pass,
-            Pass::Shadow | Pass::Highlight | Pass::Sprite | Pass::Ball
+            Pass::Shadow
+                | Pass::Highlight
+                | Pass::Reflection
+                | Pass::Sprite
+                | Pass::Ball
+                | Pass::SpriteReflection
         );
-    let translucent = matches!(
-        pass,
-        Pass::Glass | Pass::Tint | Pass::Shadow | Pass::Highlight | Pass::Sprite | Pass::Ball
-    );
-    static TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let start = TIMINGS
-        .get_or_init(|| std::env::var_os("WINEGLASS_FRAME_TIMES").is_some())
-        .then(std::time::Instant::now);
+    let Ok(target) = ctx.offscreen_target() else {
+        return false;
+    };
+    let bottom_up = target.is_some();
+    let raster = |state: &mut Depth, rgba: &mut [u8]| {
+        rasterize(
+            state, rgba, size, vertices, depths, tex, pass, fog, range, compare, cull, write,
+            bottom_up,
+        )
+    };
+    if let Some(target) = target {
+        return target.with_depth(tex, raster);
+    }
     let state = &mut ctx.depth;
     if state.size != size || state.pixels.is_empty() {
         state.reset();
         state.size = size;
-        state.pixels.resize(w * h, 1.);
     }
-    let levels: &[Texture] = if let Some(tex) = tex {
-        state.levels.retain(|(key, _)| key.strong_count() > 0);
-        let id = Arc::downgrade(tex);
-        let i = state
-            .levels
-            .iter()
-            .position(|(key, _)| key.ptr_eq(&id))
-            .unwrap_or_else(|| {
-                if state.levels.len() >= 8 {
-                    state.levels.remove(0);
-                }
-                state.levels.push((id, mip_chain(tex)));
-                state.levels.len() - 1
-            });
-        &state.levels[i].1
-    } else {
-        &[]
-    };
     let slot = if let Some(i) = state.draw.filter(|&i| i + 1 == ctx.back.len()) {
         i
     } else {
@@ -217,7 +228,71 @@ pub(super) fn render(
         i
     };
     let rgba = &mut Arc::make_mut(ctx.back[slot].texture.as_mut().unwrap()).rgba;
-    let pos = |v: &Vertex| [v.pos[0] * w as f32, v.pos[1] * h as f32];
+    raster(state, rgba)
+}
+
+fn rasterize(
+    state: &mut Depth,
+    rgba: &mut [u8],
+    size: [usize; 2],
+    vertices: &[Vertex],
+    depths: &[[f32; 2]],
+    tex: Option<&Arc<Texture>>,
+    pass: Pass,
+    fog: Option<[[f32; 4]; 2]>,
+    range: [f32; 2],
+    compare: u32,
+    cull: Option<u32>,
+    write: bool,
+    bottom_up: bool,
+) -> bool {
+    let [w, h] = size;
+    let translucent = matches!(
+        pass,
+        Pass::Glass
+            | Pass::Tint
+            | Pass::Shadow
+            | Pass::Highlight
+            | Pass::Reflection
+            | Pass::Sprite
+            | Pass::Ball
+            | Pass::SpriteReflection
+    );
+    static TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let start = TIMINGS
+        .get_or_init(|| std::env::var_os("WINEGLASS_FRAME_TIMES").is_some())
+        .then(std::time::Instant::now);
+    if state.size != size || state.pixels.is_empty() {
+        state.size = size;
+        state.pixels.resize(w * h, 1.);
+    }
+    let levels: &[Texture] = if let Some(tex) = tex {
+        state.levels.retain(|(key, _)| key.strong_count() > 0);
+        let id = Arc::downgrade(tex);
+        let i = state
+            .levels
+            .iter()
+            .position(|(key, _)| key.ptr_eq(&id))
+            .unwrap_or_else(|| {
+                if state.levels.len() >= 8 {
+                    state.levels.remove(0);
+                }
+                state.levels.push((id, mip_chain(tex)));
+                state.levels.len() - 1
+            });
+        &state.levels[i].1
+    } else {
+        &[]
+    };
+    if rgba.len() != w * h * 4 {
+        return false;
+    }
+    let pos = |v: &Vertex| {
+        [
+            v.pos[0] * w as f32,
+            (if bottom_up { 1. - v.pos[1] } else { v.pos[1] }) * h as f32,
+        ]
+    };
     // Bin triangles once. Each worker owns disjoint rows and retains submission order.
     let rows = h.div_ceil(16);
     let mut bins: [Vec<_>; 16] = Default::default();
@@ -231,12 +306,13 @@ pub(super) fn render(
         let xs = bounds(0, w);
         let ys = bounds(1, h);
         let den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
-        // The viewport flips Y, so front-facing CCW triangles have negative area.
+        // Texture rows run bottom-up. Keep winding consistent with the window.
+        let facing = if bottom_up { -den } else { den };
         let culled = match cull {
             None => false,
             Some(0x0408) => true,
-            Some(0x0404) => den < 0.,
-            Some(_) => den > 0.,
+            Some(0x0404) => facing < 0.,
+            Some(_) => facing > 0.,
         };
         if culled || den.abs() < 1e-5 {
             continue;
@@ -272,6 +348,7 @@ pub(super) fn render(
         for &(tri, d, a, b, c, ref xs, ref ys, inv, tex) in &bins[band] {
             for y in ys.start.max(y0)..ys.end.min(y0 + rows) {
                 let vertical = (y as f32 + 0.5) / h as f32;
+                let vertical = if bottom_up { 1. - vertical } else { vertical };
                 let sky: [f32; 3] = std::array::from_fn(|k| {
                     fog.map_or(0., |[lo, hi]| lo[k] * vertical + hi[k] * (1. - vertical))
                 });
@@ -374,7 +451,9 @@ pub(super) fn render(
                             _ => 1.,
                         }
                     };
-                    let haze = if fog.is_some() || matches!(pass, Pass::Sprite | Pass::Ball) {
+                    let haze = if fog.is_some()
+                        || matches!(pass, Pass::Sprite | Pass::Ball | Pass::SpriteReflection)
+                    {
                         ((distance - 0.4 - range[0]) * range[1]).clamp(0., 1.)
                     } else {
                         0.
@@ -386,8 +465,10 @@ pub(super) fn render(
                                 * (1. - ((distance - 5.4) * 0.1).clamp(0., 1.))
                         }
                         Pass::Highlight => coverage() * lane(3) / 255.,
-                        Pass::Sprite | Pass::Ball => coverage() * lane(3) / 255. * (1. - haze),
-                        Pass::Glass | Pass::Tint => lane(3) / 255.,
+                        Pass::Sprite | Pass::Ball | Pass::SpriteReflection => {
+                            coverage() * lane(3) / 255. * (1. - haze)
+                        }
+                        Pass::Glass | Pass::Tint | Pass::Reflection => lane(3) / 255.,
                         _ => 1.,
                     };
                     if alpha <= 0. {
@@ -406,11 +487,12 @@ pub(super) fn render(
                             Pass::Metal | Pass::Tint => lane(k),
                             _ => lane(k) * shade * pixel.map_or(1., |p| p[k] as f32 / 255.),
                         };
-                        let value = if matches!(pass, Pass::Sprite | Pass::Ball) {
-                            light
-                        } else {
-                            light * (1. - haze) + 255. * sky[k] * haze
-                        };
+                        let value =
+                            if matches!(pass, Pass::Sprite | Pass::Ball | Pass::SpriteReflection) {
+                                light
+                            } else {
+                                light * (1. - haze) + 255. * sky[k] * haze
+                            };
                         let dst = &mut rgba[4 * i + k];
                         *dst = if translucent {
                             ((value * alpha + *dst as f32 * keep) / opacity + 0.5) as u8

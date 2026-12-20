@@ -128,6 +128,7 @@ pub(super) fn push(
     clip: PixelClip,
     width: f32,
     out: &mut Vec<Vertex>,
+    depths: Option<&mut Vec<[f32; 2]>>,
 ) -> Result<(), &'static str> {
     let Some(endpoints) = clip_centerline(endpoints) else {
         return Ok(());
@@ -136,7 +137,7 @@ pub(super) fn push(
     if wa <= 0.000001 || wb <= 0.000001 {
         return Ok(());
     }
-    if (wa - wb).abs() > 1e-4 * wa.abs().max(wb.abs()).max(1.) {
+    if depths.is_none() && (wa - wb).abs() > 1e-4 * wa.abs().max(wb.abs()).max(1.) {
         return Err("perspective interpolation is not supported");
     }
     let [a, b] = endpoints.map(
@@ -164,6 +165,9 @@ pub(super) fn push(
         v.pos[axis] += half * sign;
         v
     };
+    let start = out.len();
+    let origin = a.pos;
+    let delta = b.pos[1 - axis] - origin[1 - axis];
     clip.emit(
         [
             offset(a.clone(), -1.),
@@ -173,5 +177,39 @@ pub(super) fn push(
         ],
         out,
     );
+    if let Some(depths) = depths {
+        // The major axis is unchanged by line expansion, including clipped quads.
+        let [za, zb] = [endpoints[0].xyzw[2] / wa, endpoints[1].xyzw[2] / wb];
+        for v in &out[start..] {
+            let t = ((v.pos[1 - axis] - origin[1 - axis]) / delta).clamp(0., 1.);
+            depths.push([za + (zb - za) * t, (1. - t) / wa + t / wb]);
+        }
+    }
     Ok(())
+}
+
+#[test]
+fn projected_edges_keep_depth_and_reciprocal_w_after_expansion() {
+    let edge = |xyzw| Endpoint {
+        xyzw,
+        uv: [0.; 2],
+        color: [255; 4],
+    };
+    let mut vertices = Vec::new();
+    let mut depths = Vec::new();
+    push(
+        [edge([-0.5, 0., 0., 1.]), edge([1., 0., 1., 2.])],
+        [0., 0., 16., 16.],
+        (16., 16.),
+        PixelClip::new((16., 16.), None),
+        1.,
+        &mut vertices,
+        Some(&mut depths),
+    )
+    .unwrap();
+    assert_eq!(vertices.len(), 6);
+    assert_eq!(vertices.len(), depths.len());
+    for (v, d) in vertices.iter().zip(depths) {
+        assert_eq!(d, if v.pos[0] < 0.5 { [0., 1.] } else { [0.5, 0.5] });
+    }
 }

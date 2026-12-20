@@ -431,10 +431,11 @@ fn draw(
             });
         DrawFailure::new(OP, reason)
     })?;
+    let supports_depth = target.as_ref().is_none_or(|t| t.has_depth());
     let depth_only = mesh.depth_pass || ctx.color_mask == Some([false; 4]);
     if depth_only
         && (!mesh.projected
-            || target.is_some()
+            || !supports_depth
             || line
             || ctx.scissor_rect().is_some()
             || !ctx.caps.contains(&0x0b71)
@@ -609,6 +610,15 @@ fn draw(
             }
         }
     }
+    let environment = if target.is_some()
+        && matches!(mesh.material, Some(Pass::Ball | Pass::Metal | Pass::Glass))
+    {
+        mesh.environment_unit
+            .and_then(|unit| ctx.texture_units.get(&unit))
+            .and_then(|id| ctx.texture(*id))
+    } else {
+        None
+    };
     let fetch_endpoint = |index: u64| -> Result<super::lines::Endpoint, DrawFailure> {
         if let Some(values) = inputs {
             let (pos, uv, col) = values[index as usize].unwrap();
@@ -633,7 +643,7 @@ fn draw(
                 color: std::array::from_fn(|k| (col[k] * mesh.tint[k] * 255. + 0.5) as u8),
             });
         }
-        let position = mesh.layout.expand(
+        let mut position = mesh.layout.expand(
             attr(mesh.position, index)
                 .map_err(|c| DrawFailure::new(c, "could not read position attribute"))?,
         );
@@ -669,6 +679,19 @@ fn draw(
         };
         let mut color = std::array::from_fn(|i| ((color[i] * mesh.tint[i]) * 255. + 0.5) as u8);
 
+        if matches!(
+            mesh.material,
+            Some(Pass::Reflection | Pass::SpriteReflection)
+        ) {
+            position[1] = (-position[1]).min(0.);
+            let opacity = (0.2 + 0.2 * position[1]).max(0.);
+            let alpha = if mesh.material == Some(Pass::Reflection) {
+                255
+            } else {
+                color[3]
+            };
+            color[3] = (alpha as f32 * opacity).round() as u8;
+        }
         let xyzw = if let Some(matrix) = &mesh.matrix {
             std::array::from_fn(|r| (0..4).map(|c| matrix[c * 4 + r] * position[c]).sum())
         } else {
@@ -683,7 +706,7 @@ fn draw(
 
         let mut uv = uv;
         if mesh.material == Some(Pass::Ball) {
-            // Approximate the second sampler with the opaque scene as for metal.
+            // Use the reflection target when available, otherwise the opaque scene.
             let z = if let Some((slot, _)) = mesh.texture {
                 attr(slot, index).map_err(|c| DrawFailure::new(c, "could not read ball normal"))?[2]
             } else {
@@ -695,6 +718,7 @@ fn draw(
             let scale = 0.25 / (xyzw[2] + 0.4).max(0.001);
             let env = ctx.depth.sample(
                 ctx,
+                environment.as_deref(),
                 [
                     0.5 + xyzw[0] * scale + 0.5 * nx / length,
                     0.5 - xyzw[1] * scale - 0.5 * ny / length,
@@ -719,6 +743,7 @@ fn draw(
             let dot = vx * nx + vy * ny - nz;
             let reflected = ctx.depth.sample(
                 ctx,
+                environment.as_deref(),
                 if metal {
                     [
                         0.5 + 0.48 * (vx - 2. * dot * nx),
@@ -775,8 +800,8 @@ fn draw(
     };
     let mut depths = Vec::new();
     let room = (depth_only || mesh.material.is_some())
-        && target.is_none()
-        && !line
+        && supports_depth
+        && (!line || mesh.material == Some(Pass::Glass))
         && ctx.scissor_rect().is_none();
     if room {
         depths.reserve(max);
@@ -799,6 +824,7 @@ fn draw(
                 clip,
                 line_width,
                 &mut output,
+                room.then_some(&mut depths),
             )
             .map_err(|why| DrawFailure::new(OP, why))?;
             if output.len()
@@ -905,11 +931,21 @@ fn draw(
                 .iter()
                 .all(|p| output.iter().any(|v| v.pos == *p))
         {
+            if let Some(target) = &target {
+                if ctx.scissor_rect().is_none() && !ctx.caps.contains(&0xbe2) && !depth_only {
+                    target.background(colors);
+                    return Ok(());
+                }
+            }
             output = super::depth::background(colors);
         }
     }
     // Limit only the 3D layer's pixel cost. Text and UI stay at native resolution.
-    let scale = (640. / width).min(1.);
+    let scale = if target.is_some() {
+        1.
+    } else {
+        (640. / width).min(1.)
+    };
     let extent = [
         (width * scale).round() as usize,
         (height * scale).round() as usize,
@@ -930,7 +966,9 @@ fn draw(
             mesh.fog_range,
         )
     {
-        ctx.back_vertices += output.len();
+        if target.is_none() {
+            ctx.back_vertices += output.len();
+        }
         return Ok(());
     }
     if depth_only {

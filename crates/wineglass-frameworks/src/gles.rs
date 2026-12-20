@@ -186,6 +186,9 @@ impl Context {
             self.depth.reset();
         }
         if let Some(target) = self.offscreen_target()? {
+            if mask & 0x100 != 0 {
+                target.clear_depth();
+            }
             if mask & 0x4000 != 0 {
                 let started = draw_coverage_trace::cpu_start();
                 target.clear(self.clear, self.scissor_rect());
