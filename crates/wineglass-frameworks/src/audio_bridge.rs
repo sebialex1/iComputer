@@ -402,10 +402,7 @@ impl AudioBridge {
             .ok_or(NO_CONNECTION)?;
         let channels = usize::from(out.producer.format().channels());
         let wrote = out.producer.try_push(&samples).map_err(|_| NO_CONNECTION)?;
-        let pcm_frames = samples.chunks_exact(channels).take(wrote.written_frames);
-        let nonzero = pcm_frames
-            .filter(|frame| frame.iter().any(|&v| v != 0.0))
-            .count();
+        let nonzero = count_nonzero_frames(&samples[..wrote.written_frames * channels], channels);
         let first = nonzero != 0 && s.metrics.nonzero_frames == 0;
         s.metrics.enqueued_frames = s
             .metrics
@@ -544,6 +541,20 @@ impl State {
             Err(NO_CONNECTION)
         }
     }
+}
+
+/// Frames with at least one nonzero sample, in one pass without iterator
+/// adapters (this runs once per pump on the guest thread).
+fn count_nonzero_frames(samples: &[f32], channels: usize) -> usize {
+    let mut n = 0;
+    for frame in samples.chunks_exact(channels) {
+        let mut any = false;
+        for &v in frame {
+            any |= v != 0.0;
+        }
+        n += usize::from(any);
+    }
+    n
 }
 
 fn osstatus(status: Result<(), i32>) -> StubOutcome {

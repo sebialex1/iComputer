@@ -62,6 +62,13 @@ pub struct Context {
     error: u32,
 }
 
+/// Per-upload logging costs a write to stderr (logcat on Android) for every
+/// glTexImage2D; the env lookup is cached so the hot path reads one atomic.
+pub(super) fn upload_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINEGLASS_UI_TEXTURE_TRACE").is_some())
+}
+
 impl Context {
     /// Called only from the current EAGLContext's actual presentRenderbuffer:
     /// handler. Mere binding or resembling the screen dimensions is not proof.
@@ -301,7 +308,9 @@ impl Context {
         } else {
             self.framebuffers.texture_image_2d(id, internal, image);
         }
-        eprintln!("[gles] texture {id} uploaded {w}x{h}");
+        if upload_trace_enabled() {
+            eprintln!("[gles] texture {id} uploaded {w}x{h}");
+        }
         let pixels = u64::from(w) * u64::from(h);
         Some([if ptr == 0 { 0 } else { pixels * u64::from(n) }, pixels * 4])
     }

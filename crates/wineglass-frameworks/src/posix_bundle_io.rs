@@ -5,6 +5,19 @@ use std::sync::{Arc, Mutex};
 use wineglass_runtime::stubs::{stub_handler, StubHandler, StubOutcome, StubRegistry};
 use wineglass_runtime::GuestMemory;
 
+// Writable per-app sandbox + /dev/null,/dev/zero (layered on this module).
+#[cfg(unix)]
+#[path = "posix_sandbox_io.rs"]
+mod sandbox_io;
+
+/// Install writable sandbox file IO. Call after `install` and after its
+/// `close` wrapper has been registered; unhandled descriptors/paths fall
+/// through to the handlers registered before.
+#[cfg(unix)]
+pub(super) fn install_sandbox(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    sandbox_io::install(reg, state);
+}
+
 // Darwin values, not the host CRT flags or errno namespace.
 const ENOENT: u32 = 2;
 const EBADF: u32 = 9;
@@ -66,6 +79,9 @@ fn fail(errno: u32) -> StubOutcome {
 struct Entry {
     path: String,
     offset: u64,
+    /// FD_CLOEXEC / O_NONBLOCK bookkeeping (entropy fds only use it).
+    cloexec: bool,
+    nonblock: bool,
 }
 
 #[derive(Clone)]
@@ -138,6 +154,8 @@ pub(super) fn install(
             table[index] = Some(Entry {
                 path: ENTROPY_PATH.to_owned(),
                 offset: 0,
+                cloexec: flags & O_CLOEXEC != 0,
+                nonblock: flags & O_NONBLOCK != 0,
             });
             return StubOutcome::Return((FIRST_FD as usize + index) as u64);
         }
@@ -172,6 +190,8 @@ pub(super) fn install(
         table[index] = Some(Entry {
             path: path.to_owned(),
             offset: 0,
+            cloexec: flags & O_CLOEXEC != 0,
+            nonblock: flags & O_NONBLOCK != 0,
         });
         StubOutcome::Return((FIRST_FD as usize + index) as u64)
     });
@@ -198,7 +218,7 @@ pub(super) fn install(
             };
             if entry.path == ENTROPY_PATH {
                 let mut stat = [0u8; 144];
-                stat[4..6].copy_from_slice(&0o020444u16.to_le_bytes());
+                stat[4..6].copy_from_slice(&0o020666u16.to_le_bytes());
                 stat[6..8].copy_from_slice(&1u16.to_le_bytes());
                 return if mem.write_bytes(a.args[1], &stat).is_err() {
                     fail(EFAULT)
@@ -370,6 +390,7 @@ pub(super) fn install(
     }
 
     install_entropy_stubs(reg);
+    install_entropy_fd_ops(reg, descriptors.clone());
 
     reg.register(
         "access",
@@ -400,6 +421,102 @@ pub(super) fn install(
         }),
     );
     descriptors
+}
+
+fn entropy_stat_bytes() -> [u8; 144] {
+    let mut stat = [0u8; 144];
+    stat[4..6].copy_from_slice(&0o020666u16.to_le_bytes());
+    stat[6..8].copy_from_slice(&1u16.to_le_bytes());
+    stat
+}
+
+/// stat/lstat/fcntl/poll on virtual entropy paths and descriptors; anything
+/// else falls through to the previously registered handler.
+fn install_entropy_fd_ops(reg: &mut StubRegistry, files: BundleDescriptors) {
+    for name in ["stat", "stat$INODE64", "lstat", "lstat$INODE64", "stat64", "lstat64"] {
+        let prior = reg.registered_handler(name);
+        reg.register(
+            name,
+            stub_handler(move |a, mem, out| {
+                if let Ok(raw) = guest_path(mem, a.args[0]) {
+                    if is_entropy_device(&raw) {
+                        return if mem.write_bytes(a.args[1], &entropy_stat_bytes()).is_err() {
+                            fail(EFAULT)
+                        } else {
+                            StubOutcome::Return(0)
+                        };
+                    }
+                }
+                match &prior {
+                    Some(h) => h.lock().unwrap()(a, mem, out),
+                    None => fail(ENOENT),
+                }
+            }),
+        );
+    }
+    let prior = reg.registered_handler("fcntl");
+    let table = files.clone();
+    reg.register(
+        "fcntl",
+        stub_handler(move |a, mem, out| {
+            if let Some(index) = slot(a.args[0] as i32) {
+                let mut t = table.0.lock().unwrap();
+                let Some(e) = t[index].as_mut() else {
+                    return fail(EBADF);
+                };
+                return match a.args[1] as i32 {
+                    1 => StubOutcome::Return(u64::from(e.cloexec)), // F_GETFD
+                    2 => {
+                        e.cloexec = a.args[2] & 1 != 0; // F_SETFD
+                        StubOutcome::Return(0)
+                    }
+                    3 => StubOutcome::Return(if e.nonblock { u64::from(O_NONBLOCK) } else { 0 }),
+                    4 => {
+                        e.nonblock = a.args[2] as u32 & O_NONBLOCK != 0;
+                        StubOutcome::Return(0)
+                    }
+                    _ => fail(EINVAL),
+                };
+            }
+            match &prior {
+                Some(h) => h.lock().unwrap()(a, mem, out),
+                None => fail(EBADF),
+            }
+        }),
+    );
+    // poll: entropy devices are always readable/writable-ready; only handled
+    // when every pollfd is a virtual descriptor, otherwise defer.
+    let prior = reg.registered_handler("poll");
+    reg.register(
+        "poll",
+        stub_handler(move |a, mem, out| {
+            let (base, n) = (a.args[0], a.args[1]);
+            let all_virtual = n > 0
+                && n <= FD_COUNT as u64
+                && (0..n).all(|i| {
+                    mem.read_bytes(base + i * 8, 4)
+                        .ok()
+                        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                        .and_then(slot)
+                        .is_some_and(|ix| files.0.lock().unwrap()[ix].is_some())
+                });
+            if all_virtual {
+                for i in 0..n {
+                    let ev = mem.read_bytes(base + i * 8 + 4, 2).unwrap_or_default();
+                    let ev = i16::from_le_bytes([ev[0], ev[1]]);
+                    let _ = mem.write_bytes(base + i * 8 + 6, &(ev & 0x5).to_le_bytes());
+                }
+                return StubOutcome::Return(n);
+            }
+            match &prior {
+                Some(h) => h.lock().unwrap()(a, mem, out),
+                None => fail(EINVAL),
+            }
+        }),
+    );
+    for name in ["arc4random_stir", "arc4random_addrandom"] {
+        reg.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
+    }
 }
 
 /// getentropy / arc4random family backed by host OS randomness.
@@ -939,5 +1056,39 @@ mod tests {
             call(&mut r, &mut m, "CCRandomGenerateBytes", 0, 4, 0),
             StubOutcome::Return(-4300i64 as u64)
         );
+    }
+
+    #[test]
+    fn entropy_fd_ops_stat_fcntl_poll_cloexec() {
+        let (mut r, mut m, _) = fixture();
+        m.map_region(0x5000, 0x2000);
+        m.write_bytes(0x1300, b"/dev/urandom\0").unwrap();
+        // path stat looks like a char device with 0666.
+        assert_eq!(call(&mut r, &mut m, "stat", 0x1300, 0x6000, 0), StubOutcome::Return(0));
+        let mode = u16::from_le_bytes(m.read_bytes(0x6004, 2).unwrap().try_into().unwrap());
+        assert_eq!(mode, 0o020666);
+        let StubOutcome::Return(fd) =
+            call(&mut r, &mut m, "open", 0x1300, u64::from(O_CLOEXEC), 0)
+        else {
+            panic!("open");
+        };
+        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), StubOutcome::Return(1));
+        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 2, 0), StubOutcome::Return(0));
+        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), StubOutcome::Return(0));
+        // poll: POLLIN requested -> POLLIN reported.
+        let mut pfd = (fd as i32).to_le_bytes().to_vec();
+        pfd.extend_from_slice(&1i16.to_le_bytes());
+        pfd.extend_from_slice(&0i16.to_le_bytes());
+        m.write_bytes(0x5800, &pfd).unwrap();
+        assert_eq!(call(&mut r, &mut m, "poll", 0x5800, 1, 0), StubOutcome::Return(1));
+        assert_eq!(m.read_bytes(0x5806, 2).unwrap(), 1i16.to_le_bytes());
+        // short-read tolerant: huge request returns capped count, never EOF.
+        assert_eq!(
+            call(&mut r, &mut m, "read", fd, 0x5000, 1 << 20),
+            StubOutcome::Return(MAX_ENTROPY_READ)
+        );
+        assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), StubOutcome::Return(0));
+        assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), fail(EBADF));
+        assert_eq!(call(&mut r, &mut m, "fcntl", fd, 1, 0), fail(EBADF));
     }
 }

@@ -1128,6 +1128,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     let close = file_descriptors.wrap_close(prior);
     registry.register("close", close.clone());
     registry.register("close$NOCANCEL", close);
+    #[cfg(unix)]
+    posix_bundle_io::install_sandbox(registry, state.clone());
     bitmap::install(registry, state.clone());
     system_reachability::install(registry, state.clone());
     gles::install(registry, state.clone());

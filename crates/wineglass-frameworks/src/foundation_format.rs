@@ -19,7 +19,7 @@ pub(super) fn string_with_format(
     mem: &GuestMemory,
 ) -> StubOutcome {
     let Some(text) = format_object(state, mem, args.args[2])
-        .and_then(|format| format_ints(&format, mem, args.sp))
+        .and_then(|format| format_ints(state, &format, mem, args.sp))
     else {
         return StubOutcome::Return(0);
     };
@@ -138,10 +138,91 @@ impl IntWidth {
     }
 }
 
-fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
+/// Fetches the next 8-byte Darwin ARM64 variadic stack slot.
+struct VaList<'m> {
+    mem: &'m GuestMemory,
+    sp: u64,
+    used: usize,
+}
+
+impl VaList<'_> {
+    fn next(&mut self) -> Option<u64> {
+        if self.used == MAX_ARGS || self.sp == 0 {
+            return None;
+        }
+        let word = self.mem.read_u64(self.sp.checked_add((self.used as u64) * 8)?).ok()?;
+        self.used += 1;
+        Some(word)
+    }
+}
+
+fn object_description(state: &FrameworkState, mem: &GuestMemory, obj: u64) -> Option<String> {
+    if obj == 0 {
+        return Some("(null)".into());
+    }
+    format_object(state, mem, obj).map(Cow::into_owned)
+}
+
+/// Rust `{:e}` -> C `%e` (two-digit signed exponent).
+fn c_exp(value: f64, precision: usize, upper: bool) -> String {
+    let raw = format!("{value:.precision$e}");
+    let (mant, exp) = raw.split_once('e').unwrap_or((&raw, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let s = format!(
+        "{mant}e{}{:02}",
+        if exp < 0 { '-' } else { '+' },
+        exp.unsigned_abs()
+    );
+    if upper {
+        s.to_uppercase()
+    } else {
+        s
+    }
+}
+
+fn c_general(value: f64, precision: Option<usize>, alternate: bool, upper: bool) -> String {
+    let p = match precision {
+        None => 6,
+        Some(0) => 1,
+        Some(p) => p,
+    };
+    let exp = if value == 0.0 {
+        0
+    } else {
+        c_exp(value, p - 1, false)
+            .split_once('e')
+            .and_then(|(_, e)| e.parse::<i32>().ok())
+            .unwrap_or(0)
+    };
+    let mut s = if exp < -4 || exp >= p as i32 {
+        c_exp(value, p - 1, upper)
+    } else {
+        format!("{value:.prec$}", prec = (p as i32 - 1 - exp).max(0) as usize)
+    };
+    if !alternate {
+        let (mant, tail) = match s.find(['e', 'E']) {
+            Some(i) => (s[..i].to_string(), s[i..].to_string()),
+            None => (s.clone(), String::new()),
+        };
+        let mant = if mant.contains('.') {
+            mant.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            mant
+        };
+        s = mant + &tail;
+    }
+    s
+}
+
+fn format_ints(
+    state: &FrameworkState,
+    format: &str,
+    mem: &GuestMemory,
+    sp: u64,
+) -> Option<String> {
     let mut out = String::new();
     let mut chars = format.chars().peekable();
-    let mut args = 0usize;
+    let mut va = VaList { mem, sp, used: 0 };
     while let Some(c) = chars.next() {
         if c != '%' {
             if out.len() + c.len_utf8() > MAX_OUTPUT {
@@ -157,27 +238,97 @@ fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
             out.push('%');
             continue;
         }
-        let flags = Flags::parse(&mut chars);
-        let width = decimal_field(&mut chars)?;
+        let mut flags = Flags::parse(&mut chars);
+        let width = if chars.next_if_eq(&'*').is_some() {
+            let w = va.next()? as i32 as i64;
+            if w < 0 {
+                flags.left = true;
+            }
+            let w = w.unsigned_abs() as usize;
+            if w > MAX_FIELD {
+                return None;
+            }
+            w
+        } else {
+            decimal_field(&mut chars)?
+        };
         let precision = if chars.next_if_eq(&'.').is_some() {
-            Some(decimal_field(&mut chars)?)
+            if chars.next_if_eq(&'*').is_some() {
+                let p = va.next()? as i32;
+                // Negative precision means "unspecified".
+                if p < 0 {
+                    None
+                } else if p as usize > MAX_FIELD {
+                    return None;
+                } else {
+                    Some(p as usize)
+                }
+            } else {
+                Some(decimal_field(&mut chars)?)
+            }
         } else {
             None
         };
         let int = IntWidth::parse(&mut chars);
         let conversion = chars.next()?;
-        // Never follow pointer/string specifiers or the write-through %n.
-        // Positional, dynamic-width, floating-point, and arbitrary object
-        // description formats are deliberately not implemented by this subset.
-        if !matches!(conversion, 'd' | 'i' | 'u' | 'o' | 'x' | 'X') || args == MAX_ARGS || sp == 0 {
-            return None;
-        }
-        let word = mem.read_u64(sp.checked_add((args as u64) * 8)?).ok()?;
-        args += 1;
-        let (prefix, value) = match conversion {
-            'd' | 'i' => {
-                let v = int.signed(word);
-                let prefix = if v < 0 {
+        // Never follow the write-through %n. Positional arguments are not
+        // implemented. %s only reads a bounded NUL-terminated guest string.
+        let (prefix, body, numeric): (&str, String, bool) = match conversion {
+            'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+                let word = va.next()?;
+                let (prefix, value) = match conversion {
+                    'd' | 'i' => {
+                        let v = int.signed(word);
+                        let prefix = if v < 0 {
+                            "-"
+                        } else if flags.plus {
+                            "+"
+                        } else if flags.space {
+                            " "
+                        } else {
+                            ""
+                        };
+                        (prefix, v.unsigned_abs())
+                    }
+                    _ => {
+                        let v = int.unsigned(word);
+                        let prefix = match conversion {
+                            'x' if flags.alternate && v != 0 => "0x",
+                            'X' if flags.alternate && v != 0 => "0X",
+                            _ => "",
+                        };
+                        (prefix, v)
+                    }
+                };
+                let mut digits = if value == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    match conversion {
+                        'o' => format!("{value:o}"),
+                        'x' => format!("{value:x}"),
+                        'X' => format!("{value:X}"),
+                        _ => value.to_string(),
+                    }
+                };
+                let mut zeros = precision.unwrap_or(0).saturating_sub(digits.len());
+                if conversion == 'o'
+                    && flags.alternate
+                    && zeros == 0
+                    && !digits.starts_with('0')
+                {
+                    if digits.is_empty() {
+                        digits.push('0');
+                    } else {
+                        zeros = 1;
+                    }
+                }
+                let mut body = "0".repeat(zeros);
+                body.push_str(&digits);
+                (prefix, body, precision.is_none())
+            }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let v = f64::from_bits(va.next()?);
+                let prefix = if v.is_sign_negative() && !v.is_nan() {
                     "-"
                 } else if flags.plus {
                     "+"
@@ -186,43 +337,69 @@ fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
                 } else {
                     ""
                 };
-                (prefix, v.unsigned_abs())
-            }
-            _ => {
-                let v = int.unsigned(word);
-                let prefix = match conversion {
-                    'x' if flags.alternate && v != 0 => "0x",
-                    'X' if flags.alternate && v != 0 => "0X",
-                    _ => "",
+                let a = v.abs();
+                let upper = conversion.is_ascii_uppercase();
+                let finite = a.is_finite();
+                let body = if v.is_nan() {
+                    if upper { "NAN" } else { "nan" }.to_string()
+                } else if !finite {
+                    if upper { "INF" } else { "inf" }.to_string()
+                } else {
+                    match conversion {
+                        'f' | 'F' => format!("{a:.prec$}", prec = precision.unwrap_or(6)),
+                        'e' | 'E' => c_exp(a, precision.unwrap_or(6), upper),
+                        _ => c_general(a, precision, flags.alternate, upper),
+                    }
                 };
-                (prefix, v)
+                (prefix, body, finite)
             }
+            'c' => {
+                let ch = char::from_u32(va.next()? as u8 as u32)?;
+                ("", ch.to_string(), false)
+            }
+            'C' => {
+                let unit = va.next()? as u16;
+                ("", char::decode_utf16([unit]).next()?.ok()?.to_string(), false)
+            }
+            's' => {
+                let ptr = va.next()?;
+                let mut text = if ptr == 0 {
+                    "(null)".to_string()
+                } else {
+                    let raw = mem.read_cstring(ptr, MAX_OUTPUT).ok()?;
+                    raw.to_string()
+                };
+                if let Some(p) = precision {
+                    let end = text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(text.len()))
+                        .take_while(|&i| i <= p)
+                        .last()
+                        .unwrap_or(0);
+                    text.truncate(end);
+                }
+                ("", text, false)
+            }
+            '@' => {
+                let obj = va.next()?;
+                let mut text = object_description(state, mem, obj)?;
+                if let Some(p) = precision {
+                    text = text.chars().take(p).collect();
+                }
+                ("", text, false)
+            }
+            'p' => ("0x", format!("{:x}", va.next()?), false),
+            _ => return None,
         };
-        let mut digits = if value == 0 && precision == Some(0) {
-            String::new()
-        } else {
-            match conversion {
-                'o' => format!("{value:o}"),
-                'x' => format!("{value:x}"),
-                'X' => format!("{value:X}"),
-                _ => value.to_string(),
-            }
-        };
-        let mut zeros = precision.unwrap_or(0).saturating_sub(digits.len());
-        if conversion == 'o' && flags.alternate && zeros == 0 && !digits.starts_with('0') {
-            if digits.is_empty() {
-                digits.push('0');
-            } else {
-                zeros = 1;
-            }
-        }
-        let used = prefix.len() + digits.len() + zeros;
+        let used = prefix.chars().count() + body.chars().count();
         let mut spaces = width.saturating_sub(used);
-        if flags.zero && !flags.left && precision.is_none() {
-            zeros += spaces;
+        let mut zeros = 0;
+        if flags.zero && !flags.left && numeric {
+            zeros = spaces;
             spaces = 0;
         }
-        if out.len() + prefix.len() + digits.len() + zeros + spaces > MAX_OUTPUT {
+        if out.len() + prefix.len() + body.len() + zeros + spaces > MAX_OUTPUT {
             return None;
         }
         if !flags.left {
@@ -230,7 +407,7 @@ fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
         }
         out.push_str(prefix);
         out.extend(std::iter::repeat('0').take(zeros));
-        out.push_str(&digits);
+        out.push_str(&body);
         if flags.left {
             out.extend(std::iter::repeat(' ').take(spaces));
         }
@@ -353,7 +530,7 @@ mod tests {
     #[test]
     fn foundation_format_rejects_bad_formats_missing_stack_and_untrusted_buffer_sizes() {
         let mut f = Fixture::new();
-        for bad in ["%s", "%n", "%40000000d", "%1$d", "%", "%d"] {
+        for bad in ["%n", "%40000000d", "%1$d", "%", "%d", "%q"] {
             let fmt = f.state.lock().unwrap().ns_string(bad.into());
             assert_eq!(f.format(fmt, 0x3000), 0);
         }
@@ -361,5 +538,56 @@ mod tests {
         f.mem.write_u64(0x1010, 0x1100).unwrap();
         f.mem.write_u64(0x1018, u64::MAX).unwrap();
         assert_eq!(f.format(0x1000, 0x1200), 0);
+    }
+
+    #[test]
+    fn foundation_format_supports_object_string_char_and_float_specifiers() {
+        let mut f = Fixture::new();
+        let name = f.state.lock().unwrap().ns_string("w\u{e9}".into());
+        f.mem.write_bytes(0x1400, b"hi there\0").unwrap();
+        let fmt = f
+            .state
+            .lock()
+            .unwrap()
+            .ns_string("%@|%s|%.2s|%c|%lu|%x|%f|%.2f|%8.3f|%-6d|%e|%g|%g|%@|%%".into());
+        let slots = [
+            name,
+            0x1400,
+            0x1400,
+            b'Z' as u64,
+            u64::MAX,
+            0xbeef,
+            3.5f64.to_bits(),
+            2.0f64.to_bits(),
+            (-3.14159f64).to_bits(),
+            42,
+            12345.678f64.to_bits(),
+            0.0001f64.to_bits(),
+            1e10f64.to_bits(),
+            0,
+        ];
+        for (i, v) in slots.into_iter().enumerate() {
+            f.mem.write_u64(0x1200 + i as u64 * 8, v).unwrap();
+        }
+        let result = f.format(fmt, 0x1200);
+        assert_eq!(
+            f.state.lock().unwrap().get_string(result),
+            Some("w\u{e9}|hi there|hi|Z|18446744073709551615|beef|3.500000|2.00|  -3.142|42    |1.234568e+04|0.0001|1e+10|(null)|%")
+        );
+    }
+
+    #[test]
+    fn foundation_format_star_width_and_precision() {
+        let mut f = Fixture::new();
+        let fmt = f.state.lock().unwrap().ns_string("[%*d][%-*d][%.*f]".into());
+        let slots = [5u64, 42, (-4i32) as u32 as u64, 7, 1, 1.25f64.to_bits()];
+        for (i, v) in slots.into_iter().enumerate() {
+            f.mem.write_u64(0x1200 + i as u64 * 8, v).unwrap();
+        }
+        let result = f.format(fmt, 0x1200);
+        assert_eq!(
+            f.state.lock().unwrap().get_string(result),
+            Some("[   42][7   ][1.2]")
+        );
     }
 }

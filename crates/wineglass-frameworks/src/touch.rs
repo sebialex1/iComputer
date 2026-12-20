@@ -195,7 +195,11 @@ impl FrameworkState {
             }
             gesture.phase = input.phase;
             gesture.previous = gesture.current;
-            if input.x.is_finite() && input.y.is_finite() {
+            // A cancelled touch keeps its last real location.
+            if input.phase != GuestTouchPhase::Cancelled
+                && input.x.is_finite()
+                && input.y.is_finite()
+            {
                 gesture.current = point;
             }
             if input.timestamp.is_finite() {
@@ -433,5 +437,52 @@ mod tests {
         assert!(g
             .prepare_touch(sample(GuestTouchPhase::Moved, 0.0, 0.0))
             .is_none());
+    }
+
+    #[test]
+    fn cancel_keeps_location_ends_gesture_and_blocks_stale_moves() {
+        let mut g = FrameworkState::new();
+        let window = g.objc.alloc_object("UIWindow");
+        let class = g.objc.register_class("CancelView", Some("UIView"), vec![]);
+        g.objc.alloc_object_at(0x2100, "CancelView");
+        g.key_window = Some(window);
+        g.ensure_view(window).unwrap().subviews.push(0x2100);
+        g.ensure_view(0x2100).unwrap().frame = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 100.0,
+        };
+        for p in [GuestTouchPhase::Began, GuestTouchPhase::Cancelled] {
+            let sel = g.objc.intern_selector(p.selector());
+            assert!(g.objc.add_method(class, sel, 0x2800));
+        }
+        let s = |phase, x, y| GuestTouch {
+            phase,
+            x,
+            y,
+            timestamp: 1.0,
+        };
+        assert!(g
+            .prepare_touch(s(GuestTouchPhase::Began, 15.0, 27.0))
+            .is_some());
+        // second Began while active is ignored (second finger)
+        assert!(g
+            .prepare_touch(s(GuestTouchPhase::Began, 60.0, 60.0))
+            .is_none());
+        let c = g
+            .prepare_touch(s(GuestTouchPhase::Cancelled, 999.0, 999.0))
+            .unwrap();
+        assert_eq!(c.args[0], 0x2100);
+        assert_eq!(g.touch.active.unwrap().current, (15.0, 27.0));
+        assert_eq!(g.touch.active.unwrap().phase.uikit(), 4);
+        assert!(g
+            .prepare_touch(s(GuestTouchPhase::Moved, 1.0, 1.0))
+            .is_none());
+        g.finish_touch();
+        assert!(g.touch.active.is_none());
+        assert!(g
+            .prepare_touch(s(GuestTouchPhase::Began, 15.0, 27.0))
+            .is_some());
     }
 }

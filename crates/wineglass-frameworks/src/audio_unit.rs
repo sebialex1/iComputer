@@ -565,20 +565,23 @@ fn read_pcm(mem: &GuestMemory, p: &Pending, format: Format) -> Result<Vec<f32>, 
     }
     let payload = mem.read_bytes(ptr, bytes as usize).map_err(|_| PARAM)?;
     match format.sample {
-        Sample::F32 => payload
-            .chunks_exact(4)
-            .map(|w| {
-                let f = f32::from_le_bytes(w.try_into().unwrap());
-                if f.is_finite() {
-                    Ok(f)
-                } else {
-                    Err(PARAM)
-                }
-            })
-            .collect(),
+        Sample::F32 => {
+            let mut out = Vec::with_capacity(payload.len() / 4);
+            let mut finite = true;
+            for w in payload.chunks_exact(4) {
+                let f = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                finite &= f.is_finite();
+                out.push(f);
+            }
+            if finite {
+                Ok(out)
+            } else {
+                Err(PARAM)
+            }
+        }
         Sample::I16 => Ok(payload
             .chunks_exact(2)
-            .map(|w| f32::from(i16::from_le_bytes(w.try_into().unwrap())) / 32768.0)
+            .map(|w| f32::from(i16::from_le_bytes([w[0], w[1]])) / 32768.0)
             .collect()),
     }
 }
@@ -811,5 +814,83 @@ mod tests {
         assert!(a.set_property(id, 19, 1, 0, &desc).is_err());
         desc[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(a.set_property(id, 19, 1, 0, &desc).is_err());
+    }
+
+    #[test]
+    fn underrun_after_partial_render_is_silence_filled_and_counted() {
+        let (mut a, id) = instance();
+        configure(&mut a, id);
+        a.initialize(id).unwrap();
+        let mut endpoints = None;
+        a.start(id, |pcm| {
+            endpoints = wineglass_host::audio_output::pcm_ring(pcm, 8).ok();
+            endpoints.is_some()
+        })
+        .unwrap();
+        let (mut tx, mut rx) = endpoints.unwrap();
+        let diag = tx.diagnostics();
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 4);
+        let c = a.prepare_render(id, 2, &mut m).unwrap();
+        let ptr = m.read_u64(c.args[5] + 16).unwrap();
+        let b: Vec<u8> = [0.5f32, -0.5, 0.25, -0.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        m.write_bytes(ptr, &b).unwrap();
+        tx.try_push(&a.finish_render(id, 0, &mut m).unwrap()).unwrap();
+        // Device asks for 5 frames, only 2 are queued: tail must be exact zeros.
+        let mut out = [9.0f32; 10];
+        let r = rx.read_into(&mut out).unwrap();
+        assert_eq!((r.read_frames, r.silence_frames), (2, 3));
+        assert_eq!(out, [0.5, -0.5, 0.25, -0.25, 0., 0., 0., 0., 0., 0.]);
+        assert_eq!(diag.underrun_frames(), 3);
+    }
+    /// Run with `cargo test -p wineglass-frameworks --offline --locked
+    /// pump_cost_bench -- --ignored --nocapture`. Prints per-stage ns/pump.
+    #[test]
+    #[ignore]
+    fn pump_cost_bench() {
+        use std::time::Instant;
+        let (mut a, id) = instance();
+        configure(&mut a, id);
+        a.initialize(id).unwrap();
+        let mut endpoints = None;
+        a.start(id, |pcm| {
+            endpoints = wineglass_host::audio_output::pcm_ring(pcm, 8192).ok();
+            endpoints.is_some()
+        })
+        .unwrap();
+        let (mut tx, mut rx) = endpoints.unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 4);
+        let frames = 256u32;
+        let payload: Vec<u8> = (0..frames * 2)
+            .flat_map(|i| (((i % 64) as f32) / 128.0 - 0.25).to_le_bytes())
+            .collect();
+        let n = 2000u32;
+        let (mut prep, mut fin, mut push, mut pull) = (0u128, 0u128, 0u128, 0u128);
+        let mut out = vec![0f32; frames as usize * 2];
+        for _ in 0..n {
+            let t = Instant::now();
+            let c = a.prepare_render(id, frames, &mut m).unwrap();
+            prep += t.elapsed().as_nanos();
+            let ptr = m.read_u64(c.args[5] + 16).unwrap();
+            m.write_bytes(ptr, &payload).unwrap();
+            let t = Instant::now();
+            let s = a.finish_render(id, 0, &mut m).unwrap();
+            fin += t.elapsed().as_nanos();
+            let t = Instant::now();
+            tx.try_push(&s).unwrap();
+            push += t.elapsed().as_nanos();
+            let t = Instant::now();
+            rx.read_into(&mut out).unwrap();
+            pull += t.elapsed().as_nanos();
+        }
+        let n = u128::from(n);
+        println!(
+            "PUMP_BENCH frames={frames} prepare_ns={} finish_ns={} push_ns={} pull_ns={} total_ns={}",
+            prep / n, fin / n, push / n, pull / n, (prep + fin + push + pull) / n
+        );
     }
 }

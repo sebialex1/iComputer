@@ -180,3 +180,10 @@ fn contiguous_rgba_avoids_per_row_copies_but_keeps_separately_mapped_rows_valid(
         .unwrap();
     assert_eq!(result, [0, 0, 0, 255].repeat(6));
 }
+
+#[test]
+fn upload_trace_is_off_without_env() {
+    if std::env::var_os("WINEGLASS_UI_TEXTURE_TRACE").is_none() {
+        assert!(!super::upload_trace_enabled());
+    }
+}
