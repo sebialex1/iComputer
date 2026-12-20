@@ -2,8 +2,8 @@
 //! not installed by the default registry and cannot expose host handles.
 
 use super::{
-    guest_network_trace::{failure, mark}, stub_handler, GuestMemory, GuestWait, GuestWaitResult, StubArgs,
-    StubOutcome, StubRegistry,
+    guest_network_trace::{failure, mark},
+    stub_handler, GuestMemory, GuestWait, GuestWaitResult, StubArgs, StubOutcome, StubRegistry,
 };
 use std::{
     collections::HashMap,

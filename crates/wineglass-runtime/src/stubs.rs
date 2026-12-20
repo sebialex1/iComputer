@@ -278,7 +278,9 @@ impl StubRegistry {
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
         self.log.record(name, args, call_site);
-        let handler = Self::get_handler(&self.handlers, name)?;
+        let handler = Self::get_handler(&self.handlers, name);
+        first_call_trace(name, handler.is_some());
+        let handler = handler?;
         let stub_args = StubArgs {
             name,
             on_main_thread: self.on_main_thread,
@@ -2497,4 +2499,25 @@ mod tests {
             .unwrap();
         assert_eq!(out, StubOutcome::Exit(7));
     }
+}
+
+/// One line per distinct guest import the first time it is called, capped.
+/// This is the cheap way to see which libc/network/crypto entry points a guest
+/// really reaches (and which of them have no host implementation).
+fn first_call_trace(name: &str, handled: bool) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    const MAX_NAMES: usize = 1500;
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let Ok(mut seen) = SEEN.get_or_init(Default::default).lock() else {
+        return;
+    };
+    if seen.len() >= MAX_NAMES || !seen.insert(name.to_owned()) {
+        return;
+    }
+    drop(seen);
+    eprintln!(
+        "[wineglass:firstcall] {name} {}",
+        if handled { "handled" } else { "NO-HANDLER" }
+    );
 }

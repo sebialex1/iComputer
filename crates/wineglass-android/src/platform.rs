@@ -376,6 +376,16 @@ impl Host {
     }
 
     fn frame(&mut self) {
+        // The window can change size (orientation switch, cutout layout) without a
+        // resize event reaching us in order; trust the live window over the
+        // last event so the frame always fills the whole screen.
+        if let (Some(window), Some(gpu)) = (self.app.native_window(), self.gpu.as_mut()) {
+            let live = [window.width().max(1) as u32, window.height().max(1) as u32];
+            if live != gpu.size() {
+                wlog!(self.log, "surface size {:?} -> {live:?}", gpu.size());
+                gpu.resize(live[0], live[1]);
+            }
+        }
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };

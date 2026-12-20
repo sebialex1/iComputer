@@ -2,6 +2,20 @@
 
 Updated after every meaningful step. Newest first.
 
+## 2026-12-20 21:00 - device run of CI APK (run 50665610562, commit 3d37587)
+
+Installed on SM-S901B (had to uninstall: debug-signed CI APK vs old signature; library re-imported
+from /sdcard/Ipa/gd.ipa). VERIFIED ON DEVICE: home then resume = no black screen, log
+"vulkan surface reattached 2340x1080", full-screen centred picture after resume (/tmp/r1.png).
+First launch of a guest still showed ~81px black strip on left (surface sized 2259 before
+rotation); fixed in frame(): live native window size vs surface size, resize if different (needs rebuild+check).
+GD Featured/online list still EMPTY. With entropy stubs present: zero [wineglass:guest-net] and zero
+guest-https lines, only Reachability GetFlags. So no socket is created at all: the request dies before
+getaddrinfo/socket (not TLS, not entropy). Added [wineglass:firstcall] per distinct import to find
+the first missing/unhandled symbol on the request path. Next: build, install, open Create>Featured
+in GD (hammer, then Featured), then
+adb logcat -d -s RustStdoutStderr | grep firstcall | tail -80   and look for NO-HANDLER.
+
 ## 2026-12-20 21:00 - entropy stubs, viewport/resume fixes, awaiting CI APK
 
 Checkout is /home/mxxme/iComputer (the -eys path is an empty dir). Branch android-port.
@@ -18,7 +32,7 @@ guest-https lines. getenv("OPENSSL_CONF") appears at startup, so in-guest OpenSS
 Viewport on old APK still offset ~81px (fix not in that APK).
 Logs are readable with: adb logcat -d -s RustStdoutStderr
 
-Next command: gh workflow run android.yml --ref android-port, download artifact
+Next: see newest entry below.
 Wineglass-Android-arm64, adb install -r, open GD > Play > creator/online, then
 adb logcat -d -s RustStdoutStderr | grep -E "guest-net|guest-https|unresolved|stub".
 If still empty with no guest-net lines, the CCHttpClient worker thread or getaddrinfo is the
