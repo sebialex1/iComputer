@@ -113,7 +113,7 @@ fn main() -> std::process::ExitCode {
                     || a == "--verify-bundle"
             }) {
                 rfd::MessageDialog::new()
-                    .set_title("Wineglass")
+                    .set_title(wineglass_launcher::BUILD_TITLE)
                     .set_description(format!("{e:#}"))
                     .show();
             }

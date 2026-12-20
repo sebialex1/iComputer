@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches-ignore: [main]
+  workflow_call:
   pull_request:
   workflow_dispatch:
 
@@ -33,8 +34,17 @@ jobs:
       - name: Install Linux build and Vulkan dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          # Restrict this install to the runner's signed Ubuntu sources.
+          sources=$(mktemp -d)
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            cp /etc/apt/sources.list.d/ubuntu.sources "$sources/"
+          else
+            grep -E '^deb .*ubuntu' /etc/apt/sources.list | grep -v 'packages.microsoft.com' > "$sources/ubuntu.list"
+          fi
+          chmod 755 "$sources"
+          apt_opts=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$sources" -o Acquire::Retries=3)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
             libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
             libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers pkg-config libxkbcommon-x11-0 python3-xlib xauth xvfb
 
@@ -112,4 +122,5 @@ jobs:
           test "$out" = "hello from iOS"
 
       - name: Build release binaries
+        if: github.ref != 'refs/heads/main'
         run: cargo build --locked --release -p wineglass-cli --bins

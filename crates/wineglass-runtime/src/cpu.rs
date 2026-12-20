@@ -299,7 +299,11 @@ enum InstructionObservation {
     },
 }
 
+pub type NativeCall = Box<dyn FnMut(u64, &mut CpuState, &mut GuestMemory) -> bool + Send>;
+
 pub struct Machine {
+    /// Optional fast path for verified BL call sites. False executes the guest routine.
+    pub native_calls: Option<(Vec<u64>, NativeCall)>,
     pub cpu: CpuState,
     pub memory: GuestMemory,
     pub stubs: StubRegistry,
@@ -319,6 +323,8 @@ pub struct Machine {
     fast_pair_probe: bool,
     fast_scalar_fp_memory: bool,
     fast_instruction_slice: bool,
+    pub auto_stub: bool,
+    auto_stub_calls: BTreeMap<u64, u64>,
 }
 
 impl Machine {
@@ -355,6 +361,9 @@ impl Machine {
                 == Some(std::ffi::OsStr::new("1")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
+            native_calls: None,
+            auto_stub: false,
+            auto_stub_calls: BTreeMap::new(),
         }
     }
 
@@ -397,6 +406,15 @@ impl Machine {
         elapsed: Duration,
     ) -> Option<SlowCallbackReport> {
         self.display_profile.as_mut()?.finish(elapsed, self.steps)
+    }
+
+    // Unknown signatures have no safe output pointers to write. Clear
+    // scalar, pair, SIMD and homogeneous aggregate return registers.
+    fn return_empty(&mut self, call_site: u64) {
+        self.cpu.x[..2].fill(0);
+        self.cpu.fp[..4].fill(0);
+        self.cpu.fp_hi[..4].fill(0);
+        self.cpu.pc = call_site;
     }
 
     pub fn stub_for_addr(&self, addr: u64) -> Option<&ResolvedImport> {
@@ -1098,6 +1116,19 @@ impl Machine {
                         expression: string(3),
                     });
                 }
+                Some(StubOutcome::MissingMessage) => {
+                    self.return_empty(call_site);
+                    return Ok(None);
+                }
+                None if self.auto_stub && !res.known => {
+                    let count = self.auto_stub_calls.entry(pc).or_default();
+                    *count = count.saturating_add(1);
+                    if count.is_power_of_two() {
+                        eprintln!("[auto-stub] import {:?} library={:?} caller={call_site:#x} calls={count} result=0", res.name, res.library);
+                    }
+                    self.return_empty(call_site);
+                    return Ok(None);
+                }
                 None => {
                     return Err(ExecError::UnknownImport {
                         name: res.name.clone(),
@@ -1418,6 +1449,11 @@ impl Machine {
             let imm = sign_extend((w & 0x03FF_FFFF) as i64, 26) << 2;
             if link {
                 self.cpu.x[30] = next;
+                if let Some((sites, handler)) = &mut self.native_calls {
+                    if sites.contains(&pc) && handler(pc, &mut self.cpu, &mut self.memory) {
+                        return Ok(());
+                    }
+                }
             }
             self.cpu.pc = pc.wrapping_add(imm as u64);
             return Ok(());
@@ -3183,6 +3219,37 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_only_handles_calls_to_unresolved_imports() {
+        let entry = 0x7f000010;
+        let mut m = Machine::new(
+            CpuState::new(entry, 0x8000),
+            GuestMemory::new(),
+            StubRegistry::with_builtins(),
+            vec![ResolvedImport {
+                name: "_notInstalled".into(),
+                library: Some("OptionalKit".into()),
+                stub_addr: entry,
+                known: false,
+            }],
+        );
+        m.auto_stub = true;
+        m.cpu.x[30] = EXIT_SENTINEL;
+        m.cpu.x[0..3].fill(55);
+        m.cpu.fp[..5].fill(33);
+        m.cpu.fp_hi[..5].fill(77);
+        let result = m.run(8).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(&m.cpu.x[..3], &[0, 0, 55]);
+        assert_eq!(&m.cpu.fp[..5], &[0, 0, 0, 0, 33]);
+        assert_eq!(&m.cpu.fp_hi[..5], &[0, 0, 0, 0, 77]);
+        assert_eq!(m.auto_stub_calls.get(&entry), Some(&1));
+        m.cpu.pc = entry;
+        m.run(8).unwrap();
+        assert_eq!(m.auto_stub_calls.get(&entry), Some(&2));
+        m.cpu.pc = 0x5000;
+        assert!(m.run(8).is_err());
+    }
 
     #[test]
     fn fast_pair_probe_matches_unsigned_lanes_faults_and_writeback() {

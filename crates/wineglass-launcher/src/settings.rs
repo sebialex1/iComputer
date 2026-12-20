@@ -72,7 +72,7 @@ pub fn settings(app: &mut Launcher, ui: &mut Ui) {
                                 }
                                 Page::About => {
                                     ui.label(RichText::new("Wineglass Launcher").strong());
-                                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                                    ui.label(wineglass_launcher::BUILD_TITLE);
                                     ui.label(
                                         RichText::new(format!(
                                             "Runtime: {}",

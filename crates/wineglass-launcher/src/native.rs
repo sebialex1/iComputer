@@ -130,7 +130,7 @@ pub(crate) fn run_window(
     let window = Arc::new(
         WindowBuilder::new()
             .with_title(if library {
-                "Wineglass"
+                wineglass_launcher::BUILD_TITLE
             } else {
                 "Wineglass Game Log"
             })

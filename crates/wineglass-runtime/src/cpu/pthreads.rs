@@ -149,6 +149,7 @@ mod wait_queue {
 pub(super) struct Threads {
     active: u64,
     next_id: u64,
+    addressable: bool,
     workers: BTreeMap<u64, Worker>,
     ready: VecDeque<u64>,
     stub_waits: BTreeMap<u64, guest_wait::ActiveWait>,
@@ -171,6 +172,7 @@ impl Default for Threads {
         Self {
             active: MAIN,
             next_id: MAIN + 1,
+            addressable: false,
             workers: BTreeMap::new(),
             ready: VecDeque::new(),
             stub_waits: BTreeMap::new(),
@@ -672,6 +674,11 @@ impl Machine {
         }
     }
 
+    /// Some Darwin runtimes store cleanup handlers at pthread_self() + 8.
+    pub fn enable_addressable_workers(&mut self) {
+        self.threads.addressable = true;
+    }
+
     fn pthread_create(&mut self, out: u64, attr: u64, entry: u64, argument: u64) -> u64 {
         if out == 0
             || !self.memory.is_mapped(out, 8)
@@ -691,10 +698,15 @@ impl Machine {
         let Some(next_id) = self.threads.next_id.checked_add(1) else {
             return EAGAIN;
         };
-        let Some(stack) = self.memory.allocate_scratch(attrs.stack_size) else {
+        let extra = if self.threads.addressable { 4096 } else { 0 };
+        let Some(stack) = self.memory.allocate_scratch(attrs.stack_size + extra) else {
             return EAGAIN;
         };
-        let id = self.threads.next_id;
+        let id = if self.threads.addressable {
+            stack + attrs.stack_size
+        } else {
+            self.threads.next_id
+        };
         if self.memory.write_u64(out, id).is_err() {
             self.memory.release_scratch(stack);
             return EINVAL;

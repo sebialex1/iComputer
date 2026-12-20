@@ -2,8 +2,7 @@
 
 This page records an early **Debug** artifact and its historical blockers. It is
 not the compatibility status of the unsigned **Release** fixture now used for
-Windows testing. The [fixture workflow](../../.github/workflows/build-standard-calculator.yml)
-disables debug dylibs and previews for the Release build. That app opens on
+Windows testing. The historical fixture build disabled debug dylibs and previews for the Release build. That app opens on
 Windows and its calculator input is covered by the external-fixture regression.
 See [Compatibility](../COMPATIBILITY.md) for what has been verified.
 

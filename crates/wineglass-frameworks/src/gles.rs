@@ -1,5 +1,6 @@
 //! OpenGL ES 2 object state, scoped to the guest EAGLContext.
 mod buffers;
+mod depth;
 mod draw;
 mod draw_coverage_trace;
 mod framebuffers;
@@ -36,6 +37,8 @@ pub struct Context {
     texture_units: HashMap<u32, u32>,
     unpack: u32,
     parameters: HashMap<(u32, u32), u32>,
+    depth: depth::Depth,
+    room_inputs: Vec<draw::RoomInput>,
     back: Vec<Draw>,
     back_vertices: usize,
     draw_diagnostic_logged: bool,
@@ -54,6 +57,11 @@ pub struct Context {
     framebuffers: framebuffers::Framebuffers,
     depth_func: u32,
     depth_mask: Option<bool>,
+    color_mask: Option<[bool; 4]>,
+    cull_face: u32,
+    stencil_func: [u32; 3],
+    stencil_op: [u32; 3],
+    polygon_offset: [f32; 2],
     depth_clear: Option<f32>,
     stencil_clear: u32,
     line_width: Option<f32>,
@@ -174,6 +182,9 @@ impl Context {
         if mask & !0x4500 != 0 {
             return Err(0x500);
         }
+        if self.bound_framebuffer() == 0 && mask & 0x4100 != 0 {
+            self.depth.reset();
+        }
         if let Some(target) = self.offscreen_target()? {
             if mask & 0x4000 != 0 {
                 let started = draw_coverage_trace::cpu_start();
@@ -239,6 +250,7 @@ impl Context {
         let (width, height) = self
             .active_window_drawable()
             .map_or(screen, |extent| (extent.logical[0], extent.logical[1]));
+        self.depth.reset();
         let draws = std::mem::take(&mut self.back);
         if draw_coverage_trace::enabled() {
             self.coverage_trace
@@ -262,7 +274,13 @@ impl Context {
         });
     }
 
-    fn upload(&mut self, args: [u32; 8], ptr: u64, mem: &GuestMemory) -> Option<[u64; 2]> {
+    fn upload(
+        &mut self,
+        args: [u32; 8],
+        ptr: u64,
+        mem: &GuestMemory,
+        source: Option<&[u8]>,
+    ) -> Option<[u64; 2]> {
         let [target, level, internal, w, h, border, format, ty] = args;
         if target != 0x0de1 {
             self.fail(0x500);
@@ -286,12 +304,15 @@ impl Context {
         let n = encoding.bytes();
         let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
         let align = if self.unpack == 0 { 4 } else { self.unpack };
-        let Some(rgba) =
+        let Some(mut rgba) =
             encoding.read(w, h, align, ptr, |addr, len| mem.read_bytes(addr, len).ok())
         else {
             self.fail(0x502);
             return None;
         };
+        if let Some(decoded) = source.and_then(|data| decode_mtx(data, w, h)) {
+            rgba = decoded;
+        }
         let image = Arc::new(Texture {
             size: [w as usize, h as usize],
             rgba,
@@ -329,6 +350,39 @@ impl Context {
     }
 }
 
+// A single-level MTX image contains JPEG color and a zlib alpha plane.
+// Require exact sizes before substituting the host decoder for the guest one.
+pub(super) fn decode_mtx(data: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Read};
+    let word = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
+    if word(0)? != 1 || word(12)? != 1 || word(16)? != w || word(20)? != h || w > 4096 || h > 4096 {
+        return None;
+    }
+    let end = 28 + word(24)? as usize;
+    let jpeg = data.get(28..end)?;
+    let len = word(end)? as usize;
+    if end + 4 + len != data.len() {
+        return None;
+    }
+    let reader = || image::ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    if reader().into_dimensions().ok()? != (w, h) {
+        return None;
+    }
+    let mut alpha = Vec::new();
+    flate2::read::ZlibDecoder::new(data.get(end + 4..)?)
+        .take(u64::from(w * h) + 1)
+        .read_to_end(&mut alpha)
+        .ok()?;
+    if alpha.len() != (w * h) as usize {
+        return None;
+    }
+    let mut pixels = reader().decode().ok()?.into_rgba8().into_raw();
+    for (p, a) in pixels.chunks_exact_mut(4).zip(alpha) {
+        p[3] = a;
+    }
+    Some(pixels)
+}
+
 pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     pipeline::install(reg, state.clone());
     vertex_arrays::install(reg, state.clone());
@@ -343,6 +397,11 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glBlendFunc",
         "glDepthFunc",
         "glDepthMask",
+        "glColorMask",
+        "glCullFace",
+        "glStencilFunc",
+        "glStencilOp",
+        "glPolygonOffset",
         "glClearDepthf",
         "glClearStencil",
         "glLineWidth",
@@ -354,6 +413,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glBindTexture",
         "glTexImage2D",
         "glTexParameteri",
+        "glTexParameterf",
         "glGenTextures",
         "glPixelStorei",
         "glDeleteTextures",
@@ -390,6 +450,8 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                 });
                 let FrameworkState {
                     gl,
+                    container,
+                    pending_texture,
                     resource_phase_profile,
                     ..
                 } = &mut *g;
@@ -417,9 +479,14 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             ctx.fail(0x500)
                         }
                     }
-                    "glTexParameteri" => {
+                    "glTexParameteri" | "glTexParameterf" => {
+                        let value = if name == "glTexParameterf" {
+                            f32::from_bits(a.fp[0] as u32) as u32
+                        } else {
+                            arg[2]
+                        };
                         let id = ctx.texture_units.get(&ctx.active).copied().unwrap_or(0);
-                        ctx.parameters.insert((id, arg[1]), arg[2]);
+                        ctx.parameters.insert((id, arg[1]), value);
                     }
                     "glTexImage2D" => {
                         let ptr = mem.read_u64(a.sp).unwrap_or(0);
@@ -429,7 +496,12 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             crate::resource_phase_profile::Kind::TextureData
                         };
                         let started = resource_phase_profile.start(kind);
-                        let result = ctx.upload(arg, ptr, mem);
+                        let source = pending_texture
+                            .take()
+                            .filter(|_| ptr != 0 && arg[6] == 0x1908)
+                            .and_then(|path| container.as_ref()?.files.get(&path))
+                            .map(|data| data.as_slice());
+                        let result = ctx.upload(arg, ptr, mem, source);
                         let [input_bytes, rgba_bytes] = result.unwrap_or_default();
                         resource_phase_profile.record(
                             kind,
@@ -472,6 +544,13 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                         }
                     }
                     "glDepthMask" => ctx.depth_mask = Some(arg[0] as u8 != 0),
+                    "glColorMask" => ctx.color_mask = Some(std::array::from_fn(|i| arg[i] != 0)),
+                    "glCullFace" => ctx.cull_face = arg[0],
+                    "glStencilFunc" => ctx.stencil_func = [arg[0], arg[1], arg[2]],
+                    "glStencilOp" => ctx.stencil_op = [arg[0], arg[1], arg[2]],
+                    "glPolygonOffset" => {
+                        ctx.polygon_offset = std::array::from_fn(|i| f32::from_bits(a.fp[i] as u32))
+                    }
                     "glClearDepthf" => {
                         ctx.depth_clear = Some(f32::from_bits(a.fp[0] as u32).clamp(0., 1.));
                     }

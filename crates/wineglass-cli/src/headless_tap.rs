@@ -8,7 +8,7 @@ use wineglass_graphics::SceneNode;
 use wineglass_runtime::Machine;
 
 const ENV: &str = "WINEGLASS_HEADLESS_TAP";
-const MAX_TICK: u32 = 600;
+const MAX_TICK: u32 = 3600;
 const STEP_BUDGET: u64 = 192_000_000;
 const RELEASE_AFTER: f64 = 1.0 / 120.0;
 
@@ -194,7 +194,7 @@ mod tests {
             "19,406",
             "19,406,197,",
             "0,406,197",
-            "601,406,197",
+            "3601,406,197",
             "19,-1,0",
             "19,NaN,1",
             "19,1,inf",

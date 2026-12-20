@@ -288,6 +288,10 @@ fn capture_guest_frame_with_option(
     let Some(path) = std::env::var_os(setting).map(PathBuf::from) else {
         return;
     };
+    capture_guest_frame_at(fw, path);
+}
+
+fn capture_guest_frame_at(fw: &Arc<Mutex<wineglass_frameworks::FrameworkState>>, path: PathBuf) {
     let snapshot = fw.lock().unwrap().to_scene_and_actions();
     if let Some((frame @ wineglass_graphics::SceneNode::Surface { .. }, _)) = snapshot {
         if std::env::var_os("WINEGLASS_GEOMETRY_BOUNDS").is_some() {
@@ -736,11 +740,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!(
-        "[wineglass:loader] load plan for {}:\n{}",
-        path.display(),
-        plan.describe()
-    );
+    let auto_stub = std::env::var_os("WINEGLASS_STRICT_IMPORTS").is_none();
+    if !auto_stub || std::env::var_os("WINEGLASS_TRACE_IMPORTS").is_some() {
+        eprintln!(
+            "[wineglass:loader] load plan for {}:\n{}",
+            path.display(),
+            plan.describe()
+        );
+    } else {
+        eprintln!("[wineglass:loader] {} imports, {} unregistered. Missing calls will return zero and be logged.",plan.resolved_imports.len(),plan.missing_imports.len());
+    }
 
     let mut machine = match wineglass_loader::load(&macho, &data, stubs) {
         Ok(m) => m,
@@ -749,6 +758,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    machine.auto_stub = auto_stub;
+    fw_state.lock().unwrap().auto_stub = auto_stub;
     for section in macho
         .sections
         .iter()
@@ -777,6 +788,22 @@ fn run_cmd(args: &[String]) -> ExitCode {
         fw_state.lock().unwrap().begin_resource_phase_profile(true);
         std::time::Instant::now()
     });
+    let glk_startup = fw_state
+        .lock()
+        .unwrap()
+        .container
+        .as_ref()
+        .is_some_and(|c| c.id == "com.mediocre.smashhit");
+    let glk_rect = if glk_startup {
+        let (w, h) = fw_state.lock().unwrap().screen();
+        vec![0., 0., w as f64, h as f64]
+    } else {
+        vec![]
+    };
+    if glk_startup {
+        machine.enable_addressable_workers();
+        wineglass_frameworks::accelerate_assets(&mut machine, fw_state.clone());
+    }
     let outcome = wineglass_loader::initialize(&macho, &mut machine)
         .and_then(|_| machine.run(startup_budget.remaining(machine.steps)));
     if let Some(started) = resource_start {
@@ -804,6 +831,36 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         None
     };
+    if outcome.is_ok() {
+        let init = fw_state.lock().unwrap().storyboard_init.take();
+        if let Some(action) = init {
+            if let Err(error) = machine.call_guest_callback(
+                action.imp,
+                &[action.target, action.selector, 0],
+                &[],
+                100_000,
+            ) {
+                eprintln!("[compatibility] launch blocker: initWithCoder: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let load = fw_state.lock().unwrap().storyboard_load.take();
+        if let Some(action) = load {
+            eprintln!("[wineglass:uikit] loading storyboard view");
+            if let Err(error) = machine.call_guest(
+                action.imp,
+                &[action.target, action.selector],
+                &[],
+                startup_budget.limit,
+            ) {
+                eprintln!(
+                    "[compatibility] launch blocker: viewDidLoad: {error} (pc={:#x})",
+                    machine.cpu.pc
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
     // Drive a bounded slice of the registered guest display callbacks before
     // choosing a shell. Only a focused, presented native window later signals
     // the separate transition to UIApplicationStateActive.
@@ -820,12 +877,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         None
     };
-    let mut next_tap = None;
+    let mut queued_taps = std::collections::VecDeque::new();
     if let Some(first) = headless_tap {
+        let mut previous = first.tick;
         if let Ok(raw) = std::env::var("WINEGLASS_HEADLESS_SECOND_TAP") {
-            match headless_tap::HeadlessTap::parse(&raw) {
-                Ok(second) if second.tick > first.tick => next_tap = Some(second),
-                _ => return ExitCode::from(2),
+            for sample in raw.split(';') {
+                match headless_tap::HeadlessTap::parse(sample) {
+                    Ok(tap) if tap.tick > previous && queued_taps.len() < 32 => {
+                        previous = tap.tick;
+                        queued_taps.push_back(tap);
+                    }
+                    _ => return ExitCode::from(2),
+                }
             }
         }
     }
@@ -841,7 +904,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
             std::env::var("WINEGLASS_HEADLESS_TICKS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .map_or(20, |n| n.clamp(1, 600))
+                .map_or(20, |n| n.clamp(1, 3600))
         } else {
             visible_warmup.unwrap_or(4)
         };
@@ -850,7 +913,36 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
         let mut held: Option<headless_tap::HeadlessTap> = None;
+        let start = std::time::Instant::now();
+        let mut batch_started = start;
+        let measure = headless && std::env::var_os("WINEGLASS_FRAME_TIMES").is_some();
+        let captures = std::env::var("WINEGLASS_CAPTURE_TICKS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .take(32)
+            .collect::<Vec<_>>();
+        let mut last_tick = start;
+        let mut last_steps = machine.steps;
         for tick in 1..=ticks {
+            if measure {
+                let now = std::time::Instant::now();
+                eprintln!(
+                    "[timing] tick={tick} us={} steps={}",
+                    now.duration_since(last_tick).as_micros(),
+                    machine.steps.saturating_sub(last_steps)
+                );
+                last_tick = now;
+                last_steps = machine.steps;
+            }
+            if headless && (tick % 60 == 0 || tick == ticks) {
+                eprintln!(
+                    "[bench] tick={tick} elapsed_ms={} batch_ms={}",
+                    start.elapsed().as_millis(),
+                    batch_started.elapsed().as_millis()
+                );
+                batch_started = std::time::Instant::now();
+            }
             let time = f64::from(tick) / 60.0;
             display_time = time;
             let callbacks = fw_state.lock().unwrap().next_display_callbacks(time);
@@ -860,11 +952,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
             });
             for callback in callbacks {
                 let args = [callback.target, callback.selector, callback.sender];
-                if let Err(error) = machine.call_guest(
+                if let Err(error) = machine.call_guest_callback(
                     callback.imp,
                     &args,
-                    &[],
-                    if headless || visible_warmup.is_some() {
+                    &glk_rect,
+                    if glk_startup {
+                        2_000_000_000
+                    } else if headless || visible_warmup.is_some() {
                         192_000_000
                     } else {
                         12_000_000
@@ -887,6 +981,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     }
                     return ExitCode::FAILURE;
                 }
+                if glk_startup {
+                    fw_state.lock().unwrap().present_glk_view();
+                }
             }
             if let Some(started) = resource_start {
                 report_guest_resource_phase(
@@ -895,6 +992,15 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     u64::from(tick),
                     started.elapsed(),
                 );
+            }
+            if headless && captures.contains(&tick) {
+                if let Some(path) = std::env::var_os("WINEGLASS_CAPTURE_FRAME").map(PathBuf::from) {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    capture_guest_frame_at(
+                        &fw_state,
+                        path.with_file_name(format!("{stem}-{tick}.bmp")),
+                    );
+                }
             }
             if headless_audio_probe {
                 audio.advance_probe_tick();
@@ -923,7 +1029,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 if held.is_some() {
                     return ExitCode::from(2);
                 }
-                headless_tap = next_tap.take();
+                headless_tap = queued_taps.pop_front();
                 capture_guest_frame_with_option(&fw_state, "WINEGLASS_CAPTURE_BEFORE_TAP");
                 if hold > 0 {
                     if tick.saturating_add(hold) > ticks
@@ -984,8 +1090,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
     match outcome {
         Ok(out) => {
             eprintln!(
-                "[wineglass:runtime] exited code={} steps={} stubs={} missing={:?}",
-                out.exit_code, out.steps, out.stub_calls_total, out.missing_imports
+                "[wineglass:runtime] exited code={} steps={} stubs={} unregistered={}",
+                out.exit_code,
+                out.steps,
+                out.stub_calls_total,
+                out.missing_imports.len()
             );
             if bundled {
                 let state = fw_state.lock().unwrap();
@@ -1120,15 +1229,19 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                     machine.call_guest_callback_with_timeout(
                                         callback.imp,
                                         &args,
-                                        &[],
+                                        &glk_rect,
                                         timeout,
                                     )
                                 } else {
                                     machine.call_guest_callback(
                                         callback.imp,
                                         &args,
-                                        &[],
-                                        192_000_000,
+                                        &glk_rect,
+                                        if glk_startup {
+                                            2_000_000_000
+                                        } else {
+                                            192_000_000
+                                        },
                                     )
                                 };
                                 if let Err(error) = result {
@@ -1136,6 +1249,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                     tick_enabled = false;
                                     display_faulted = true;
                                     break;
+                                }
+                                if glk_startup {
+                                    fw_worker.lock().unwrap().present_glk_view();
                                 }
                             }
                             if needs_frame {
@@ -1549,7 +1665,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 "[compatibility] launch blocker: {e} ({} steps, pc={:#x})",
                 machine.steps, machine.cpu.pc
             );
-            for imp in &macho.imports {
+            for imp in macho.imports.iter().filter(|_| !auto_stub) {
                 if plan.missing_imports.contains(&imp.name) {
                     eprintln!(
                         "[compatibility] unresolved API {} in {}",

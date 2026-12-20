@@ -77,6 +77,20 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     )
                     .cloned()
             });
+            if bytes.is_some()
+                && g.container
+                    .as_ref()
+                    .is_some_and(|c| c.id == "com.mediocre.smashhit")
+            {
+                g.pending_sound = path
+                    .strip_prefix("/app/")
+                    .filter(|p| p.ends_with(".ogg") && !p.starts_with("data/music/"))
+                    .map(str::to_owned);
+                g.pending_texture = path
+                    .strip_prefix("/app/")
+                    .filter(|p| p.ends_with(".mtx") || p.ends_with(".png"))
+                    .map(str::to_owned);
+            }
             let len = bytes.as_ref().map_or(0, |bytes| bytes.len());
             let handle = if bytes.is_some_and(|bytes| open.lock().unwrap().insert(next + 16, bytes))
             {

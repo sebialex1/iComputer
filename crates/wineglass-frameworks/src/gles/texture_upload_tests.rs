@@ -15,7 +15,7 @@ fn padded_packed_rgba_upload_samples_translucent_checker() {
     .unwrap();
     ctx.unpack = 8;
     let args = [0x0de1, 0, 0x1908, 2, 2, 0, 0x1908, 0x8033];
-    assert_eq!(ctx.upload(args, 0x1000, &mem), Some([8, 16]));
+    assert_eq!(ctx.upload(args, 0x1000, &mem, None), Some([8, 16]));
     let source = ctx.texture(0).expect("uploaded texture");
     let sampler = offscreen::Sampler {
         texture: &source,
@@ -96,7 +96,12 @@ fn fresh_upload_cpu_profile() {
         let start = Instant::now();
         let mut ctx = Context::default();
         assert_eq!(
-            ctx.upload([0xde1, 0, 0x1908, w, h, 0, 0x1908, 0x1401], 0x1000, &mem),
+            ctx.upload(
+                [0xde1, 0, 0x1908, w, h, 0, 0x1908, 0x1401],
+                0x1000,
+                &mem,
+                None
+            ),
             Some([data.len() as u64; 2])
         );
         stage[2].push(start.elapsed().as_micros());
@@ -137,19 +142,29 @@ fn direct_uploads_expand_defined_channels_and_reject_bad_pairs_transactionally()
         mem.write_bytes(0x1000, bytes).unwrap();
         let args = [0xde1, 0, format, 1, 1, 0, format, ty];
         assert_eq!(
-            ctx.upload(args, 0x1000, &mem),
+            ctx.upload(args, 0x1000, &mem, None),
             Some([bytes.len() as u64, 4])
         );
         assert_eq!(ctx.texture(0).unwrap().rgba, expected);
     }
     let old = ctx.texture(0).unwrap();
     assert!(ctx
-        .upload([0xde1, 0, 0x1908, 1, 1, 0, 0x1908, 0x8363], 0x1000, &mem)
+        .upload(
+            [0xde1, 0, 0x1908, 1, 1, 0, 0x1908, 0x8363],
+            0x1000,
+            &mem,
+            None
+        )
         .is_none());
     assert_eq!(ctx.error, 0x502);
     assert!(Arc::ptr_eq(&old, &ctx.texture(0).unwrap()));
     assert!(ctx
-        .upload([0xde1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401], 0x1ffc, &mem)
+        .upload(
+            [0xde1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401],
+            0x1ffc,
+            &mem,
+            None
+        )
         .is_none());
     assert!(Arc::ptr_eq(&old, &ctx.texture(0).unwrap()));
 }

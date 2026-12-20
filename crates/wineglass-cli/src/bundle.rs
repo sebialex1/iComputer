@@ -288,12 +288,15 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
             .map(|v| format!("Frameworks/{v}"))
             .or_else(|| lib.strip_prefix("@executable_path/").map(String::from))
         {
-            if files.contains_key(&rel) {
-                bail!("unsupported embedded dynamic link {lib}")
+            if !files.contains_key(&rel) && lib.starts_with("@rpath/libswift") {
+                continue;
             }
-            if !lib.starts_with("@rpath/libswift") {
-                bail!("missing framework or dylib {lib}")
+            if std::env::var_os("WINEGLASS_STRICT_IMPORTS").is_some() {
+                bail!("unsupported dynamic link {lib}")
             }
+            eprintln!(
+                "[bundle] library {lib:?} left unloaded. Resolving imports through the runtime."
+            );
         }
     }
     let base = directories::ProjectDirs::from("", "Wineglass", "Wineglass")

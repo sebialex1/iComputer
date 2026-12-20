@@ -1,5 +1,35 @@
 use std::{env, fs, io, path::PathBuf};
+fn git(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn build_commit() -> String {
+    println!("cargo:rerun-if-env-changed=WINEGLASS_BUILD_COMMIT");
+    let hash = env::var("WINEGLASS_BUILD_COMMIT").ok().or_else(|| {
+        for name in ["HEAD", "packed-refs"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(git(&["symbolic-ref", "-q", "HEAD"]))
+        {
+            if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+                if std::path::Path::new(&path).is_file() {
+                    println!("cargo:rerun-if-changed={path}");
+                }
+            }
+        }
+        git(&["rev-parse", "--verify", "HEAD"])
+    });
+    hash.filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s[..7].to_ascii_lowercase())
+        .unwrap_or_else(|| "dev".to_owned())
+}
+
 fn main() -> io::Result<()> {
+    println!("cargo:rustc-env=WINEGLASS_REVISION={}", build_commit());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WINEGLASS_EMBED_RUNTIME");
     if env::var_os("CARGO_FEATURE_BUNDLED_RUNTIME").is_none() {

@@ -2,86 +2,25 @@ name: Wineglass release
 
 on:
   push:
-    tags: ['v*']
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version for the draft, for example v0.1.0'
-        required: true
-        default: 'v0.1.0'
-        type: string
+    branches: [main]
 
-# Maintainers must configure a tag ruleset that restricts creation, updates and
-# deletion of v* tags. Unprotected tags do not trigger automatic publishing.
-# Manual runs from the default branch create drafts only.
 permissions:
   contents: read
 
 concurrency:
-  group: wineglass-release-${{ inputs.version || github.ref_name }}
+  group: wineglass-release-${{ github.sha }}
   cancel-in-progress: false
 
 env:
   RUSTUP_TOOLCHAIN: '1.100.0'
+  WINEGLASS_BUILD_COMMIT: ${{ github.sha }}
 
 jobs:
-  validate:
-    name: Validate release source and version
-    if: >-
-      ${{ !github.event.repository.fork &&
-      ((github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && !github.event.deleted) ||
-       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      commit: ${{ steps.tag.outputs.commit }}
-      tag: ${{ steps.tag.outputs.tag }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Require a stable version and default-branch history
-        id: tag
-        shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          REQUESTED_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
-          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
-          case "$GITHUB_EVENT_NAME" in
-            push)
-              test "$GITHUB_REF_PROTECTED" = true
-              version="$GITHUB_REF_NAME"
-              test "$GITHUB_REF" = "refs/tags/$version"
-              commit=$(git rev-parse --verify "refs/tags/${version}^{commit}")
-              test "$commit" = "$event_commit"
-              ;;
-            workflow_dispatch)
-              test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
-              version="$REQUESTED_VERSION"
-              commit="$event_commit"
-              ;;
-            *)
-              exit 1
-              ;;
-          esac
-          [[ "$version" =~ $version_re && ${#version} -le 40 ]] || {
-            echo "Expected a stable version tag of the form vMAJOR.MINOR.PATCH" >&2
-            exit 1
-          }
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"
-          printf 'commit=%s\ntag=%s\n' "$commit" "$version" >> "$GITHUB_OUTPUT"
+  checks:
+    uses: ./.github/workflows/ci.yml
 
   windows:
-    name: Test and build Windows single executable
-    needs: validate
+    name: Build Windows single executable
     runs-on: windows-2025
     timeout-minutes: 45
     outputs:
@@ -89,17 +28,15 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
 
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
       - name: Cache compiled Rust dependencies
-        if: github.event_name == 'workflow_dispatch'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: icomputer-draft-v1
+          prefix-key: icomputer-release-v2
           key: windows-2025
           cache-workspace-crates: 'false'
           cache-bin: 'false'
@@ -108,13 +45,11 @@ jobs:
             . -> target
             crates/wineglass-launcher -> target
 
-      - name: Test and compile standalone executable
+      - name: Compile standalone executable
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --workspace
-          cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
           cargo build --locked --release -p wineglass-cli --bin icomputer
           $env:WINEGLASS_EMBED_RUNTIME = (Resolve-Path -LiteralPath 'target/release/icomputer.exe').Path
           cargo build --locked --release --manifest-path crates/wineglass-launcher/Cargo.toml --features bundled-runtime
@@ -138,11 +73,11 @@ jobs:
           name: wineglass-release-windows
           path: ${{ runner.temp }}/wineglass-windows/Wineglass-Windows-x86_64.exe
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   linux:
-    name: Test and build Linux AppImage
-    needs: validate
+    name: Build Linux AppImage
     # Keep the older glibc build floor while this hosted image is supported.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -151,7 +86,6 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
 
       - name: Install Rust
@@ -159,16 +93,24 @@ jobs:
 
       - name: Install Linux build and packaging dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          # Restrict this install to the runner's signed Ubuntu sources.
+          sources=$(mktemp -d)
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            cp /etc/apt/sources.list.d/ubuntu.sources "$sources/"
+          else
+            grep -E '^deb .*ubuntu' /etc/apt/sources.list | grep -v 'packages.microsoft.com' > "$sources/ubuntu.list"
+          fi
+          chmod 755 "$sources"
+          apt_opts=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$sources" -o Acquire::Retries=3)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
             desktop-file-utils libasound2-dev libdbus-1-dev libudev-dev libvulkan-dev \
             libwayland-dev libx11-dev libxkbcommon-dev mesa-vulkan-drivers patchelf pkg-config
 
       - name: Cache compiled Rust dependencies
-        if: github.event_name == 'workflow_dispatch'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: icomputer-draft-v1
+          prefix-key: icomputer-release-v2
           key: ubuntu-22.04
           cache-workspace-crates: 'false'
           cache-bin: 'false'
@@ -177,11 +119,9 @@ jobs:
             . -> target
             crates/wineglass-launcher -> target
 
-      - name: Test and compile AppImage components
+      - name: Compile AppImage components
         run: |
           set -euo pipefail
-          cargo test --locked --workspace
-          cargo test --locked --manifest-path crates/wineglass-launcher/Cargo.toml
           cargo build --locked --release -p wineglass-cli --bin icomputer
           WINEGLASS_EMBED_RUNTIME="$(realpath target/release/icomputer)" \
             cargo build --locked --release --manifest-path crates/wineglass-launcher/Cargo.toml --features bundled-runtime
@@ -228,14 +168,13 @@ jobs:
           name: wineglass-release-linux
           path: ${{ runner.temp }}/wineglass-linux/Wineglass-Linux-x86_64.AppImage
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   publish:
     name: Attach both verified Wineglass distributions
-    needs: [validate, windows, linux]
-    if: >-
-      (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+    needs: [checks, windows, linux]
+    if: github.ref == 'refs/heads/main' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -266,64 +205,26 @@ jobs:
           [[ -f "$win" && -s "$win" && ! -L "$win" && -f "$linux" && -s "$linux" && ! -L "$linux" ]]
           printf '%s  %s\n%s  %s\n' "$WINDOWS_SHA" "$win" "$LINUX_SHA" "$linux" | sha256sum -c -
 
-      - name: Publish the protected-tag release
-        if: github.event_name == 'push'
+      - name: Publish the tested main commit
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_PROTECTED" = true
-          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
-          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-
-          # Verify the same protected tag still refers to the tested commit.
-          read -r object_type object_sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + " " + .object.sha')
-          [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$object_type" = tag ]]; then
-            read -r object_type object_sha < <(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" --jq '.object.type + " " + .object.sha')
-          fi
-          [[ "$object_type" = commit && "$object_sha" = "$EXPECTED_COMMIT" ]]
-
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_REF" == refs/heads/main ]]
+          short="${GITHUB_SHA:0:7}"
+          tag="build-$GITHUB_SHA"
           cd "$RUNNER_TEMP/release-assets"
-          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Wineglass $RELEASE_TAG" --generate-notes "$RELEASE_TAG" \
-            windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage
-
-      - name: Create a draft release for review
-        if: github.event_name == 'workflow_dispatch'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
-          [[ "$EXPECTED_COMMIT" = "$GITHUB_SHA" && "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          [[ "$RELEASE_TAG" =~ $version_re && ${#RELEASE_TAG} -le 40 ]]
-
-          # Never move an existing tag or overwrite anyone's release.
-          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" \
-            --jq ".[] | select(.ref == \"refs/tags/$RELEASE_TAG\") | .ref")
-          existing_release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
-          if [[ -n "$existing_tag" || -n "$existing_release" ]]; then
-            echo "A tag or release already exists for $RELEASE_TAG; choose another version." >&2
-            exit 1
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already published $short"
+            exit 0
           fi
-
-          cd "$RUNNER_TEMP/release-assets"
-          notes="$RUNNER_TEMP/wineglass-release-notes.md"
-          cat > "$notes" <<'NOTES'
-          Windows x86-64 executable and Linux x86-64 AppImage. Both packages contain the launcher and Wineglass translation layer, not any games. Supply your own compatible iOS apps.
-
-          Compatibility is still limited. Geometry Dash Featured is a known issue.
-          NOTES
-          gh release create --repo "$GITHUB_REPOSITORY" --draft --target "$EXPECTED_COMMIT" \
-            --title "Wineglass $RELEASE_TAG" --notes-file "$notes" "$RELEASE_TAG" \
+          # Never publish an older build as latest if another push finished first.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          latest=false
+          if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
+          printf 'Wineglass [`%s`](%s/%s/commit/%s)\n\nWindows x86-64 and Linux x86-64. Supply your own compatible iOS apps.\n' \
+            "$short" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Wineglass $short" --latest="$latest" --notes-file "$RUNNER_TEMP/notes.md" \
             windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage

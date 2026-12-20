@@ -26,10 +26,12 @@ mod c_strings;
 mod display_link;
 mod display_profile;
 pub use display_profile::DisplayProfile;
+mod assets;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
 mod gles;
+pub use assets::accelerate_assets;
 mod nsdata_storage;
 mod objc_property;
 mod posix_bundle_io;
@@ -264,6 +266,13 @@ pub struct FrameworkState {
     audio_session: audio_session::AudioSession,
     pub views: HashMap<u64, ViewState>,
     view_scales: HashMap<u64, f64>,
+    pub auto_stub: bool,
+    missing_selectors: HashMap<(String, String), u64>,
+    pending_texture: Option<String>,
+    pending_sound: Option<String>,
+    scene_list: Option<u64>,
+    pub storyboard_init: Option<ButtonAction>,
+    pub storyboard_load: Option<ButtonAction>,
     pub key_window: Option<u64>,
     pub root_view_controller: Option<u64>,
     pub vc_views: HashMap<u64, u64>,
@@ -828,6 +837,87 @@ pub fn install_guest_audio(
 }
 
 impl FrameworkState {
+    fn missing_message(&mut self, class: String, selector: &str, caller: u64) -> StubOutcome {
+        let key = (class, selector.to_string());
+        if self.missing_selectors.len() < 4096 || self.missing_selectors.contains_key(&key) {
+            let count = self.missing_selectors.entry(key.clone()).or_default();
+            *count = count.saturating_add(1);
+            if count.is_power_of_two() {
+                eprintln!(
+                    "[auto-stub] objc {:?} {:?} caller={caller:#x} calls={count} result=nil",
+                    key.0, selector
+                );
+            }
+        }
+        StubOutcome::MissingMessage
+    }
+
+    pub fn present_glk_view(&mut self) {
+        let screen = self.screen();
+        if let Some(ctx) = self.gl.get_mut(&self.current_context) {
+            ctx.present(screen);
+        }
+    }
+
+    // The single-scene Main storyboard binds GLKView.delegate to ViewController.
+    fn install_glk_scene(
+        &mut self,
+        mem: &mut GuestMemory,
+        names: &HashMap<u64, String>,
+    ) -> Option<()> {
+        self.guest_classes.get("ViewController")?;
+        self.objc
+            .register_class("GLKViewController", Some("UIViewController"), vec![]);
+        self.objc.register_class("GLKView", Some("UIView"), vec![]);
+        let vc = allocate_objc_instance(self, mem, names, "ViewController")?;
+        let imp = self
+            .objc
+            .lookup_guest_imp("ViewController", "viewDidLoad")?;
+        let window = self.objc.alloc_object("UIWindow");
+        let view = allocate_objc_instance(self, mem, names, "View")?;
+        self.storyboard_init = Some(ButtonAction {
+            target: view,
+            selector: self.objc.intern_selector("initWithCoder:"),
+            sender: 0,
+            imp: self.objc.lookup_guest_imp("View", "initWithCoder:")?,
+        });
+        self.ensure_view(view)?;
+        let layer = self.objc.alloc_object("CAEAGLLayer");
+        self.layers.insert(layer, view);
+        self.eagl_layers.insert(layer);
+        self.ensure_view(window)?.subviews.push(view);
+        self.vc_views.insert(vc, view);
+        self.key_window = Some(window);
+        self.root_view_controller = Some(vc);
+        self.prepare_scene_layout();
+        self.storyboard_load = Some(ButtonAction {
+            target: vc,
+            selector: self.objc.intern_selector("viewDidLoad"),
+            sender: 0,
+            imp,
+        });
+        if self
+            .objc
+            .lookup_guest_imp("ViewController", "glkView:drawInRect:")
+            .is_some()
+        {
+            self.display_links.insert(
+                view,
+                display_link::Link {
+                    target: vc,
+                    selector: "glkView:drawInRect:".into(),
+                    run_loop: Some(window),
+                    mode: 0,
+                    paused: false,
+                    fps: 60,
+                    due: None,
+                    timestamp: 0.0,
+                },
+            );
+        }
+        Some(())
+    }
+
     fn uikit_launch_delegate_entry(
         &mut self,
         mem: &mut GuestMemory,
@@ -1063,6 +1153,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                                 } else {
                                     UIKitLaunchReturn::Bool
                                 };
+                                if g.container.as_ref().is_some_and(|c| c.id == "com.mediocre.smashhit"
+                                    && c.files.keys().any(|k| k.starts_with("Base.lproj/Main.storyboardc/GLKViewController-") && k.ends_with(".nib"))) {
+                                    g.install_glk_scene(mem, &a.addr_names);
+                                }
                                 let entry = g.uikit_launch_delegate_entry(mem, app, obj, style, imp);
                                 eprintln!("[wineglass:objc] calling {name} {selector} at {imp:#x}");
                                 return StubOutcome::CallGuestWithArgs(entry, [obj,sid,app,0,0,0,0,0]);
@@ -1111,7 +1205,28 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
-    for allocation in ["objc_allocWithZone", "objc_alloc"] {
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_opt_class",
+            stub_handler(move |a, _mem, _out| {
+                let g = st.lock().unwrap();
+                let receiver = a.args[0];
+                // Class objects (including guest metadata) return themselves.
+                StubOutcome::Return(match g.objc.object_class(receiver) {
+                    Some(name) => g.objc.class_handle(name).unwrap_or(0),
+                    None => receiver,
+                })
+            }),
+        );
+    }
+    for name in ["objc_retainAutorelease", "objc_retainBlock"] {
+        registry.register(name, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
+    }
+    for name in ["objc_autoreleasePoolPush", "objc_autoreleasePoolPop"] {
+        registry.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
+    }
+    for allocation in ["objc_allocWithZone", "objc_alloc", "objc_alloc_init"] {
         let st = state.clone();
         registry.register(
             allocation,
@@ -1131,6 +1246,32 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "[wineglass:objc] objc_allocWithZone({cls_name:?}) -> 0x{obj:x} call_site=0x{:x}",
                     a.call_site
                 );
+                if obj != 0 {
+                    let init = (allocation == "objc_alloc_init")
+                        .then(|| g.objc.lookup_guest_imp(&cls_name, "init")).flatten();
+                    let ctor = g.objc.lookup_guest_imp(&cls_name, ".cxx_construct");
+                    if let Some(first) = ctor.or(init) {
+                        let sid = g.objc.intern_selector(if ctor.is_some() { ".cxx_construct" } else { "init" });
+                        let mut entry = first;
+                        if let (Some(ctor), Some(init)) = (ctor, init) {
+                            // Run Objective-C++ ivar constructors before -init. Preserve
+                            // the original caller's LR and pass the constructed self in x0.
+                            let Some(code) = mem.allocate_scratch(56) else { return StubOutcome::Return(0); };
+                            let words: [u32; 8] = [
+                                0xa9bf7bfd, 0x580000f0, 0xd63f0200, 0xa8c17bfd,
+                                0x580000c1, 0x580000f0, 0xd61f0200, 0xd503201f,
+                            ];
+                            let mut bytes = Vec::new();
+                            for word in words { bytes.extend(word.to_le_bytes()); }
+                            for value in [ctor, g.objc.intern_selector("init"), init] {
+                                bytes.extend(value.to_le_bytes());
+                            }
+                            if mem.write_bytes(code, &bytes).is_err() { return StubOutcome::Return(0); }
+                            entry = code;
+                        }
+                        return StubOutcome::CallGuestWithArgs(entry, [obj, sid, 0, 0, 0, 0, 0, 0]);
+                    }
+                }
                 StubOutcome::Return(obj)
             }),
         );
@@ -1354,6 +1495,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         }
                         StubOutcome::Return(receiver)
                     }
+                    "init" | "initWithCoder:" => StubOutcome::Return(receiver),
+                    _ if g.auto_stub => g.missing_message(format!("super:{super_class:?}"),&sel_name,a.call_site),
                     _ => StubOutcome::Return(receiver),
                 }
             }),
@@ -1396,6 +1539,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         resolve_class_name_from_value(&g.objc, mem, &a.addr_names, receiver)
                     });
                 if let Some(cls_name) = cls_name_opt {
+                    if cls_name == "FIRAnalytics" && sel_name.starts_with("logEvent")
+                        && g.container.as_ref().is_some_and(|c| c.id == "com.mediocre.smashhit")
+                    {
+                        return StubOutcome::Return(0);
+                    }
                     if let Some(&class)=g.guest_classes.get(&cls_name){
                         let meta=mask48(mem.read_u64(class).unwrap_or(0));
                         let (_,ro)=guest_objc_class_name(mem,meta);
@@ -1655,6 +1803,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(g.shared_uikit_application());
                         }
                         _ => {
+                            if g.auto_stub {
+                                return g.missing_message(format!("+{cls_name}"), &sel_name, a.call_site);
+                            }
                             g.objc.dispatch(receiver, &sel_name, &a.args[2..]);
                             return StubOutcome::Return(0);
                         }
@@ -1779,7 +1930,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let id=g.container.as_ref().map(|c|c.id.clone());
                         StubOutcome::Return(id.map_or(0,|id|g.ns_string(id)))
                     }
-                    "bundlePath" => StubOutcome::Return(g.ns_string("/app".into())),
+                    "resourcePath" | "bundlePath" => StubOutcome::Return(g.ns_string("/app".into())),
                     "pathForResource:ofType:inDirectory:"
                         if g.objc.object_class(receiver)
                             .is_some_and(|class| g.objc.is_subclass_of(class, "NSBundle")) =>
@@ -1830,7 +1981,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         ));
                         StubOutcome::Return(u64::from(ok))
                     }
-                    "initWithNibName:bundle:" => StubOutcome::Return(receiver),
+                    "initWithCapacity:" | "initWithNibName:bundle:" => StubOutcome::Return(receiver),
                     "initWithWhite:alpha:" => {
                         let w = f64::from_bits(a.fp[0]) as f32;
                         let al = f64::from_bits(a.fp[1]) as f32;
@@ -1877,6 +2028,26 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(0)
                     }
 
+                    "currentMode" if g.objc.object_class(receiver) == Some("UIScreen") => {
+                        StubOutcome::Return(g.objc.alloc_object("UIScreenMode"))
+                    }
+                    "size" if g.objc.object_class(receiver) == Some("UIScreenMode") => {
+                        let (w,h) = g.screen();
+                        let scale = g.display_scale();
+                        StubOutcome::ReturnRect([(w as f64 * scale).to_bits(), (h as f64 * scale).to_bits(),0,0])
+                    }
+                    "connectedScenes" if g.objc.object_class(receiver) == Some("UIApplication") => {
+                        if g.scene_list.is_none() {
+                            let scene = g.objc.alloc_object("UIWindowScene");
+                            let list = g.objc.alloc_object("NSArray");
+                            g.arrays.insert(list, vec![scene]);
+                            g.scene_list = Some(list);
+                        }
+                        StubOutcome::Return(g.scene_list.unwrap())
+                    }
+                    "allObjects" if Some(receiver) == g.scene_list => StubOutcome::Return(receiver),
+                    "interfaceOrientation" if g.objc.object_class(receiver) == Some("UIWindowScene") =>
+                        StubOutcome::Return(if g.landscape { 4 } else { 1 }),
                     "bounds" => {
                         let cls = g.objc.object_class(receiver).unwrap_or("").to_string();
                         let (w, h) = if cls == "UIScreen" {
@@ -2399,6 +2570,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(len as u64)
                     }
                     _ => {
+                        if g.auto_stub {
+                            let class = format!("-{}",g.objc.object_class(receiver).unwrap_or("?"));
+                            return g.missing_message(class, &sel_name, a.call_site);
+                        }
                         let res = g.objc.dispatch(receiver, &sel_name, &a.args[2..]);
                         StubOutcome::Return(res)
                     }
@@ -2569,13 +2744,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         let st = state.clone();
         registry.register(
             "NSStringFromClass",
-            stub_handler(move |a, _m, _o| {
+            stub_handler(move |a, mem, _o| {
                 let mut g = st.lock().unwrap();
-                let name = g
-                    .objc
-                    .class_name_for_handle(a.args[0])
-                    .unwrap_or("<unknown>")
-                    .to_string();
+                let name = resolve_class_name_from_value(&g.objc, mem, &a.addr_names, a.args[0])
+                    .unwrap_or_else(|| "<unknown>".to_string());
                 let obj = g.objc.alloc_object("NSString");
                 g.strings.insert(obj, name.clone());
                 g.last_class_name = Some(name.clone());
@@ -2718,6 +2890,59 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    registry.register(
+        "uname",
+        stub_handler(|a, mem, _| {
+            let mut info = [0u8; 256 * 5];
+            for (slot, text) in
+                info.chunks_mut(256)
+                    .zip(["Darwin", "localhost", "22.0.0", "Darwin", "iPhone12,1"])
+            {
+                slot[..text.len()].copy_from_slice(text.as_bytes());
+            }
+            StubOutcome::Return(if mem.write_bytes(a.args[0], &info).is_ok() {
+                0
+            } else {
+                u64::MAX
+            })
+        }),
+    );
+    for op in [
+        "acos", "asin", "atan", "atan2", "cosh", "sinh", "tan", "tanh",
+    ] {
+        registry.register(
+            op,
+            stub_handler(move |a, _, _| {
+                let x = f64::from_bits(a.fp[0]);
+                let result = match op {
+                    "acos" => x.acos(),
+                    "asin" => x.asin(),
+                    "atan" => x.atan(),
+                    "atan2" => x.atan2(f64::from_bits(a.fp[1])),
+                    "cosh" => x.cosh(),
+                    "sinh" => x.sinh(),
+                    "tan" => x.tan(),
+                    _ => x.tanh(),
+                };
+                StubOutcome::ReturnFloat(result.to_bits())
+            }),
+        );
+    }
+    // Block form of dispatch_once. The invoke function takes the block itself.
+    registry.register(
+        "dispatch_once",
+        stub_handler(|a, mem, _| {
+            let [token, block, ..] = a.args;
+            if mem.read_u64(token).ok() == Some(0) {
+                if let Ok(imp) = mem.read_u64(block.wrapping_add(16)) {
+                    if imp != 0 && mem.write_u64(token, u64::MAX).is_ok() {
+                        return StubOutcome::CallGuestWithArgs(imp, [block, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                }
+            }
+            StubOutcome::Return(0)
+        }),
+    );
     // libdispatch `dispatch_once_f(pred, context, fn)`: run fn(context)
     // exactly once per token.
     registry.register(
@@ -3279,7 +3504,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
 
     registry.register(
         "___chkstk_darwin",
-        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+        // Darwin stack probes preserve the incoming argument registers.
+        stub_handler(|a, _m, _o| StubOutcome::Return(a.args[0])),
     );
 
     registry.register(
@@ -3727,6 +3953,57 @@ mod tests {
 
     use super::*;
     use wineglass_runtime::{memory::GuestMemory, stubs::StubRegistry};
+
+    #[test]
+    fn auto_stub_records_unknown_instances_but_keeps_real_selectors() {
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg = StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        let (obj, missing, known) = {
+            let mut s = state.lock().unwrap();
+            s.auto_stub = true;
+            (
+                s.ns_string("real".into()),
+                s.objc.intern_selector("missingValue"),
+                s.objc.intern_selector("length"),
+            )
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                reg.dispatch(
+                    "objc_msgSend",
+                    [obj, missing, 0, 0, 0, 0, 0, 0],
+                    0,
+                    0,
+                    0,
+                    &mut mem
+                ),
+                Some(StubOutcome::MissingMessage)
+            );
+        }
+        assert_eq!(
+            reg.dispatch(
+                "objc_msgSend",
+                [obj, known, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::Return(4))
+        );
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .missing_selectors
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
 
     #[test]
     fn foundation_guest_path_predicate_returns_real_boolean() {

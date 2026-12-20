@@ -70,6 +70,7 @@ pub enum StubOutcome {
     Pthread,
     CxxThreadKey,
     JumpBuffer(bool),
+    MissingMessage,
     TlvBootstrap,
     TlvAtExit,
     ErrnoAddress,
@@ -611,12 +612,14 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
-        for symbol in ["snprintf", "vsnprintf", "sprintf"] {
+        for symbol in ["snprintf", "vsnprintf", "sprintf", "__sprintf_chk"] {
             self.register(
                 symbol,
                 stub_handler(
                     move |a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
-                        let (dst, cap, fmt_ptr) = if symbol == "sprintf" {
+                        let (dst, cap, fmt_ptr) = if symbol == "__sprintf_chk" {
+                            (a.args[0], a.args[2] as usize, a.args[3])
+                        } else if symbol == "sprintf" {
                             (a.args[0], usize::MAX, a.args[1])
                         } else {
                             (a.args[0], a.args[1] as usize, a.args[2])

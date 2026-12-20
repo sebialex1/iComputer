@@ -1,3 +1,4 @@
+pub const BUILD_TITLE: &str = concat!("Wineglass ", env!("WINEGLASS_REVISION"));
 mod launch;
 mod library;
 mod prefs;

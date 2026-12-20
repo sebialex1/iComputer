@@ -174,6 +174,17 @@ pub(super) enum DrawColor {
 }
 
 pub(super) struct MeshForDraw {
+    pub(super) fog_range: [f32; 2],
+    pub(super) fog: Option<[[f32; 4]; 2]>,
+    pub(super) normal: Option<usize>,
+    pub(super) depth_pass: bool,
+    pub(super) material: Option<super::depth::Pass>,
+    pub(super) alpha_attribute: Option<usize>,
+    pub(super) gradient: Option<[[f32; 4]; 2]>,
+    pub(super) projected: bool,
+    pub(super) tint: [f32; 4],
+    pub(super) uv_scale: [f32; 2],
+    pub(super) uv_offset: [f32; 2],
     pub(super) position: usize,
     pub(super) layout: mesh_shader::PositionLayout,
     pub(super) color: DrawColor,
@@ -241,8 +252,134 @@ impl Pipeline {
         let mut wave = None;
         let mut chromatic = [0.; 2];
         let mut invert_color = [0.; 3];
+        let mut uv_scale = [1., 1.];
+        let mut uv_offset = [0., 0.];
+        let mut normal = None;
+        let mut fog = None;
+        let mut depth_pass = false;
+        let mut material = None;
+        let mut alpha_attribute = None;
+        let mut gradient = None;
+        let mut projected = false;
+        let mut tint = [1.; 4];
+        let combined;
         let plan = if let Some(plan) = &program.mesh {
             plan
+        } else if program.source.contains("uMvpMatrix")
+            && program.source.contains("aPosition")
+            && program.source.contains("gl_Position")
+            && program.source.contains("attribute")
+        {
+            let slot = |name: &str| {
+                program
+                    .attrs
+                    .iter()
+                    .find(|(_, value)| *value == name)
+                    .map(|(&idx, _)| idx as usize)
+                    .filter(|idx| *idx < 8)
+                    .ok_or("missing vertex attribute")
+            };
+            // Combined GLSL sources can also supply vertex colors and a
+            // perspective transform. Retain the primary texture and tint.
+            if program.source.contains("aPosition * 2.0 - vec2(1.0, 1.0)")
+                && program.source.contains("mix(lowerFog, upperFog, t)")
+            {
+                let fog = |name| match program.uniform(name) {
+                    Some(UniformValue::Floats(v)) => v.as_slice().try_into().unwrap_or([0.; 4]),
+                    _ => [0.; 4],
+                };
+                gradient = Some([fog("uLowerFog"), fog("uUpperFog")]);
+            }
+            use super::depth::Pass;
+            // Keep opacity separate from baked light and per-vertex shadow strength.
+            let src = &program.source;
+            material = if src.contains("vAlpha") && src.contains(".a * vAlpha") {
+                alpha_attribute = slot("aAlpha").ok();
+                Some(if src.contains("vec4(0, 0, 0,") {
+                    Pass::Shadow
+                } else {
+                    Pass::Highlight
+                })
+            } else if src.contains("vColor.a *= 0.3") {
+                Some(Pass::Tint)
+            } else if src.contains("vCol.a = 0.5 + 0.5*spec")
+                || src.contains("bgColor * col + vFog")
+            {
+                Some(Pass::Glass)
+            } else if src.contains("vCol = aColor * light") && src.contains("vNormal") {
+                Some(Pass::Metal)
+            } else if src.contains("vColor.a *= 1.0-fog") && src.contains("aAlpha") {
+                Some(Pass::Sprite)
+            } else if src.contains("vec4(aColor.rgb, 0.5)")
+                || src.contains("vec4(aColor.rgb * uColor.rgb, 0.5)")
+            {
+                Some(if src.contains("1.0-vShadow*vShadow") {
+                    Pass::ShadowedRoom
+                } else if src.contains("light * 2.0") && src.contains("aNormal") {
+                    Pass::Body
+                } else if src.contains("* aColor.a;") {
+                    Pass::Basic
+                } else {
+                    Pass::Opaque
+                })
+            } else {
+                None
+            };
+            normal = slot("aNormal").ok();
+            depth_pass = !program.source.contains("gl_FragColor");
+            if program.source.contains("vFog") {
+                let read = |key| match program.uniform(key) {
+                    Some(UniformValue::Floats(v)) => v.as_slice().try_into().ok(),
+                    _ => None,
+                };
+                fog = match (read("uLowerFog"), read("uUpperFog")) {
+                    (Some(a), Some(b)) => Some([a, b]),
+                    _ if program.source.contains("room")
+                        || program.source.contains("0.025 * (-40.0") =>
+                    {
+                        Some([[2.3, 2.2, 2., 1.], [-1.9, -0.95, -0.6, 1.]])
+                    }
+                    _ => None,
+                };
+            }
+            let color_slot = slot("aColor").ok();
+            projected = color_slot.is_some()
+                || !program.source.contains("uTexScale0")
+                || matches!(program.uniform("uMvpMatrix"), Some(UniformValue::Floats(m))
+                    if m.len()==16 && (m[3]!=0. || m[7]!=0. || m[11]!=0.));
+            if let Some(UniformValue::Floats(v)) = program.uniform("uColor") {
+                if let Ok(value) = v.as_slice().try_into() {
+                    tint = value;
+                }
+            }
+            let texture = if program.textured && slot("aTexCoord").is_ok() {
+                let vec2 = |name: &str, default| match program.uniform(name) {
+                    Some(UniformValue::Floats(v)) if v.len() == 2 => [v[0], v[1]],
+                    _ => default,
+                };
+                uv_scale = vec2("uTexScale0", uv_scale);
+                uv_offset = vec2("uTexOffset0", uv_offset);
+                Some(mesh_shader::MeshTexture {
+                    uv: slot("aTexCoord")?,
+                    sampler: "uTexture0".into(),
+                })
+            } else {
+                None
+            };
+            combined = mesh_shader::MeshPlan {
+                position: slot("aPosition")?,
+                layout: if program.source.contains("aPosition.xy,") {
+                    mesh_shader::PositionLayout::Vec2 { z: 0., w: 1. }
+                } else {
+                    mesh_shader::PositionLayout::Vec3 { w: 1. }
+                },
+                color: color_slot
+                    .map(mesh_shader::MeshColor::Attribute)
+                    .unwrap_or(mesh_shader::MeshColor::White),
+                texture,
+                matrix: Some("uMvpMatrix".into()),
+            };
+            &combined
         } else if let Some(neutral) = &program.neutral_mesh {
             if !neutral
                 .proof
@@ -347,6 +484,23 @@ impl Pipeline {
             None
         };
         Ok(MeshForDraw {
+            fog_range: if program.source.contains("0.025 * (-40.0") {
+                [40., 0.025]
+            } else if program.source.contains("0.035 * (-55.0") {
+                [55., 0.035]
+            } else {
+                [5., 0.05]
+            },
+            normal,
+            fog,
+            depth_pass,
+            material,
+            alpha_attribute,
+            gradient,
+            tint,
+            projected,
+            uv_scale,
+            uv_offset,
             position: plan.position,
             layout: plan.layout,
             color,
@@ -521,7 +675,12 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                                 "gl_FragColor"
                             };
                             let text = shader.source_text();
-                            shader.compiled = text.contains("main") && text.contains(output);
+                            // Fragment programs may deliberately omit color in a depth pass.
+                            let depth_pass=shader.kind==0x8b30 && text.split_once("#ifdef FRAGMENT").or_else(||text.rsplit_once("#if 1")).is_some_and(|(_,body)| {
+                                let compact:String=body.chars().filter(|c| !c.is_whitespace()).collect();
+                                compact.starts_with("voidmain(void){}") || compact.starts_with("voidmain(){}")
+                            });
+                            shader.compiled = text.contains("main") && (text.contains(output)||depth_pass);
                             eprintln!(
                                 "[gles] shader {key} bytes={} stage={:#x} 2D candidate={}",
                                 shader.source.as_ref().map_or(0, Vec::len),

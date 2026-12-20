@@ -37,6 +37,7 @@ pub struct GuestMemory {
     #[cfg(test)]
     code_cache_fills: u64,
     pages: page_index::PageIndex,
+    largest: [(u64, u64); 2],
     mapped: Vec<(u64, u64)>, // [start, end)
     scratch: HashMap<u64, u64>,
 }
@@ -61,6 +62,19 @@ impl GuestMemory {
         let end = start.saturating_add(size);
         self.mapped.push((start, end));
         self.mapped.sort();
+        self.refresh_large_ranges();
+    }
+
+    fn refresh_large_ranges(&mut self) {
+        self.largest = [(0, 0); 2];
+        for &(lo, hi) in &self.mapped {
+            if hi - lo > self.largest[1].1 - self.largest[1].0 {
+                self.largest[1] = (lo, hi);
+                if hi - lo > self.largest[0].1 - self.largest[0].0 {
+                    self.largest.swap(0, 1);
+                }
+            }
+        }
     }
     /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
     pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
@@ -105,6 +119,7 @@ impl GuestMemory {
             .binary_search(&(start, end))
             .expect("live scratch region");
         self.mapped.remove(idx);
+        self.refresh_large_ranges();
         for page in (start..end).step_by(PAGE_SIZE as usize) {
             self.pages.remove(&page);
             self.code.invalidate(page / PAGE_SIZE);
@@ -117,11 +132,15 @@ impl GuestMemory {
         }
     }
 
+    #[inline]
     pub fn is_mapped(&self, addr: u64, len: u64) -> bool {
         let end = match addr.checked_add(len) {
             Some(e) => e,
             None => return false,
         };
+        if len != 0 && self.largest.iter().any(|&(s, e)| addr >= s && end <= e) {
+            return true;
+        }
         self.mapped.iter().any(|(s, e)| addr >= *s && end <= *e)
     }
     fn page_mut(&mut self, addr: u64) -> &mut Box<[u8; 4096]> {
@@ -176,6 +195,16 @@ impl GuestMemory {
         }
         let snapshot = self.read_bytes(src, len).unwrap_or_default();
         self.write_bytes(dst, &snapshot)
+    }
+
+    /// Borrow a mapped attribute directly when it fits in one guest page.
+    pub fn page_slice(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let base = addr & !(PAGE_SIZE - 1);
+        let offset = (addr - base) as usize;
+        if !self.is_mapped(addr, len as u64) {
+            return None;
+        }
+        self.pages.get(&base)?.get(offset..offset.checked_add(len)?)
     }
 
     pub fn read_bytes(&self, addr: u64, len: usize) -> MemResult<Vec<u8>> {

@@ -551,7 +551,7 @@ impl Launcher {
             pos2(left, r.center().y),
             Align2::LEFT_CENTER,
             if library {
-                "Wineglass"
+                wineglass_launcher::BUILD_TITLE
             } else {
                 "Wineglass Settings"
             },

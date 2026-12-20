@@ -1,6 +1,16 @@
 //! Decode checked guest geometry into retained affine mesh batches.
+use super::depth::Pass;
 use super::*;
 use wineglass_graphics::scene::{TextureFilter, TextureSampler, TextureWrap, Vertex};
+
+// Only immutable, interleaved object-space inputs can cross draw boundaries.
+// Buffer replacement, subdata and unmap each issue a new storage revision.
+#[derive(Debug, Clone)]
+pub(super) struct RoomInput {
+    revision: u64,
+    formats: [(u64, u32, u32, u32, bool); 3],
+    values: Vec<Option<([f32; 4], [f32; 2], [f32; 4])>>,
+}
 
 const ENUM: u32 = 0x500;
 const VALUE: u32 = 0x501;
@@ -11,7 +21,12 @@ const MAX_FRAME_VERTICES: usize = 1 << 20;
 const MAX_FRAME_BATCHES: usize = 4096;
 
 impl vertex_attributes::Attribute {
-    fn fetch(&self, index: u64, mem: &GuestMemory) -> Result<[f32; 4], u32> {
+    fn fetch_view(
+        &self,
+        index: u64,
+        mem: &GuestMemory,
+        view: Option<&buffers::ReadView>,
+    ) -> Result<[f32; 4], u32> {
         if !self.enabled {
             return Ok([0., 0., 0., 1.]);
         }
@@ -32,6 +47,22 @@ impl vertex_attributes::Attribute {
             .and_then(|n| self.offset.checked_add(n))
             .ok_or(OP)?;
         let decode = |data: &[u8]| {
+            if self.kind == 0x1406 && (self.size == 3 || self.size == 2) {
+                let x = f32::from_le_bytes(data[0..4].try_into().unwrap());
+                let y = f32::from_le_bytes(data[4..8].try_into().unwrap());
+                let z = if self.size == 3 {
+                    f32::from_le_bytes(data[8..12].try_into().unwrap())
+                } else {
+                    0.
+                };
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(OP);
+                }
+                return Ok([x, y, z, 1.]);
+            }
+            if self.kind == 0x1401 && self.normalized && self.size == 4 {
+                return Ok(std::array::from_fn(|i| data[i] as f32 / 255.));
+            }
             let mut out = [0., 0., 0., 1.];
             for (dst, bytes) in out.iter_mut().zip(data.chunks_exact(width)) {
                 *dst = match self.kind {
@@ -78,9 +109,16 @@ impl vertex_attributes::Attribute {
             Ok(out)
         };
         match &self.buffer {
+            Some(_) if view.is_some() => {
+                decode(view.unwrap().range(offset, bytes_count).ok_or(OP)?)
+            }
             Some(buffer) => buffer.with_range(offset, bytes_count, decode).ok_or(OP)?,
             None if self.offset != 0 => {
-                decode(&mem.read_bytes(offset, bytes_count).map_err(|_| OP)?)
+                if let Some(bytes) = mem.page_slice(offset, bytes_count) {
+                    decode(bytes)
+                } else {
+                    decode(&mem.read_bytes(offset, bytes_count).map_err(|_| OP)?)
+                }
             }
             None => Err(OP),
         }
@@ -166,6 +204,14 @@ fn clipped_triangle(
     viewport: [f32; 4],
     size: (f32, f32),
 ) -> Vec<Vertex> {
+    project(None, tri, viewport, size)
+}
+fn project(
+    mut depths: Option<&mut Vec<[f32; 2]>>,
+    tri: [super::lines::Endpoint; 3],
+    viewport: [f32; 4],
+    size: (f32, f32),
+) -> Vec<Vertex> {
     use super::lines::Endpoint;
     let mut polygon = tri.to_vec();
     for axis in 0..3 {
@@ -214,6 +260,9 @@ fn clipped_triangle(
             let pos = viewport_position([x / w, y / w], viewport, size);
             if !pos.iter().all(|x| x.is_finite() && x.abs() <= 65536.) {
                 return Vec::new();
+            }
+            if let Some(depths) = depths.as_mut() {
+                depths.push([v.xyzw[2] / w, 1. / w]);
             }
             out.push(Vertex {
                 pos,
@@ -369,7 +418,7 @@ fn draw(
         return Err(DrawFailure::new(OP, "negative viewport size"));
     }
     let viewport_pixels = viewport.map(|value| value as f32);
-    let mesh = ctx.pipeline.mesh_for_draw().map_err(|reason| {
+    let mut mesh = ctx.pipeline.mesh_for_draw().map_err(|reason| {
         ctx.pipeline
             .log_rejected_textured_draw(op, ctx.bound_framebuffer(), reason, |unit| {
                 let id = ctx.texture_units.get(&unit).copied().unwrap_or(0);
@@ -382,9 +431,29 @@ fn draw(
             });
         DrawFailure::new(OP, reason)
     })?;
+    let depth_only = mesh.depth_pass || ctx.color_mask == Some([false; 4]);
+    if depth_only
+        && (!mesh.projected
+            || target.is_some()
+            || line
+            || ctx.scissor_rect().is_some()
+            || !ctx.caps.contains(&0x0b71)
+            || ctx.depth_mask == Some(false))
+    {
+        return Ok(());
+    }
     let mut resident_effect = false;
     let mut native_image = None;
     let mut native_sampler = None;
+    if let Some((_, unit)) = mesh.texture {
+        if mesh.projected
+            && ctx
+                .texture(ctx.texture_units.get(&unit).copied().unwrap_or(0))
+                .is_none()
+        {
+            mesh.texture = None;
+        }
+    }
     let tex = if let Some((_, unit)) = mesh.texture {
         let id = ctx.texture_units.get(&unit).copied().unwrap_or(0);
         let baked = if target.is_none()
@@ -471,26 +540,135 @@ fn draw(
         ));
     }
     let attrs = &ctx.vaos.current().attrs;
-    let fetch_endpoint = |index| -> Result<super::lines::Endpoint, DrawFailure> {
+    // Interleaved position, UV and color attributes often share a VBO.
+    // Hold its read guard once per draw, never once per component.
+    let shared = attrs[mesh.position].buffer.as_ref();
+    let view = shared.map(|b| b.read_view());
+    let views: [_; 8] = std::array::from_fn(|i| match (shared, &attrs[i].buffer) {
+        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => view.as_ref(),
+        _ => None,
+    });
+    let attr = |slot: usize, index| attrs[slot].fetch_view(index, mem, views[slot]);
+    let mut room_inputs = std::mem::take(&mut ctx.room_inputs);
+    let mut inputs = None;
+    if matches!(
+        mesh.material,
+        Some(Pass::Opaque | Pass::ShadowedRoom | Pass::Basic)
+    ) && indices.len() >= 512
+        && mesh.gradient.is_none()
+    {
+        if let (Some(revision), Some((uv, _)), pipeline::DrawColor::Attribute(color)) = (
+            view.as_ref().and_then(|v| v.revision()),
+            mesh.texture,
+            &mesh.color,
+        ) {
+            let slots = [mesh.position, uv, *color];
+            if slots
+                .iter()
+                .all(|&i| views[i].is_some() && attrs[i].enabled)
+            {
+                let formats = slots.map(|i| {
+                    let a = &attrs[i];
+                    (a.offset, a.stride, a.kind, a.size, a.normalized)
+                });
+                let count = indices.iter().copied().max().unwrap_or(0) + 1;
+                if count <= 65536 {
+                    let entries = &mut room_inputs;
+                    let slot = entries
+                        .iter()
+                        .position(|m| m.revision == revision && m.formats == formats)
+                        .unwrap_or_else(|| {
+                            if entries.len() >= 8 {
+                                entries.remove(0);
+                            }
+                            entries.push(RoomInput {
+                                revision,
+                                formats,
+                                values: Vec::new(),
+                            });
+                            entries.len() - 1
+                        });
+                    let values = &mut entries[slot].values;
+                    if values.len() < count as usize {
+                        values.resize(count as usize, None);
+                    }
+                    for &idx in &indices {
+                        let entry = &mut values[idx as usize];
+                        if entry.is_none() {
+                            let read = |slot| {
+                                attr(slot, idx).map_err(|c| {
+                                    DrawFailure::new(c, "could not read room attribute")
+                                })
+                            };
+                            let [u, v, ..] = read(uv)?;
+                            *entry = Some((read(mesh.position)?, [u, v], read(*color)?));
+                        }
+                    }
+                    inputs = Some(values.as_slice());
+                }
+            }
+        }
+    }
+    let fetch_endpoint = |index: u64| -> Result<super::lines::Endpoint, DrawFailure> {
+        if let Some(values) = inputs {
+            let (pos, uv, col) = values[index as usize].unwrap();
+            let position = mesh.layout.expand(pos);
+            let xyzw = mesh.matrix.as_ref().map_or(position, |m| {
+                std::array::from_fn(|r| {
+                    m[r] * position[0]
+                        + m[4 + r] * position[1]
+                        + m[8 + r] * position[2]
+                        + m[12 + r] * position[3]
+                })
+            });
+            if !xyzw.into_iter().all(f32::is_finite) {
+                return Err(DrawFailure::new(
+                    OP,
+                    "position transform produced invalid clip coordinates",
+                ));
+            }
+            return Ok(super::lines::Endpoint {
+                xyzw,
+                uv: std::array::from_fn(|k| uv[k] * mesh.uv_scale[k] + mesh.uv_offset[k]),
+                color: std::array::from_fn(|k| (col[k] * mesh.tint[k] * 255. + 0.5) as u8),
+            });
+        }
         let position = mesh.layout.expand(
-            attrs[mesh.position]
-                .fetch(index, mem)
+            attr(mesh.position, index)
                 .map_err(|c| DrawFailure::new(c, "could not read position attribute"))?,
         );
+        if let Some([bottom, top]) = mesh.gradient {
+            let t = position[1].clamp(0., 1.);
+            let mut color = std::array::from_fn(|i| {
+                ((bottom[i] * (1. - t) + top[i] * t).clamp(0., 1.) * 255.).round() as u8
+            });
+            color[3] = 255;
+            return Ok(super::lines::Endpoint {
+                xyzw: [position[0] * 2. - 1., position[1] * 2. - 1., 0., 1.],
+                uv: [0.; 2],
+                color,
+            });
+        }
         let uv = if let Some((slot, _)) = mesh.texture {
-            let [u, v, ..] = attrs[slot]
-                .fetch(index, mem)
+            let [u, v, ..] = attr(slot, index)
                 .map_err(|c| DrawFailure::new(c, "could not read texture coordinate attribute"))?;
-            [u, v]
+            [
+                u * mesh.uv_scale[0] + mesh.uv_offset[0],
+                v * mesh.uv_scale[1] + mesh.uv_offset[1],
+            ]
         } else {
             [0.; 2]
         };
         let color = match mesh.color {
-            pipeline::DrawColor::Attribute(slot) => attrs[slot]
-                .fetch(index, mem)
+            pipeline::DrawColor::Attribute(slot) if mesh.projected && !attrs[slot].enabled => {
+                [1.; 4]
+            }
+            pipeline::DrawColor::Attribute(slot) => attr(slot, index)
                 .map_err(|c| DrawFailure::new(c, "could not read color attribute"))?,
             pipeline::DrawColor::Solid(value) => value,
         };
+        let mut color = std::array::from_fn(|i| ((color[i] * mesh.tint[i]) * 255. + 0.5) as u8);
+
         let xyzw = if let Some(matrix) = &mesh.matrix {
             std::array::from_fn(|r| (0..4).map(|c| matrix[c * 4 + r] * position[c]).sum())
         } else {
@@ -502,7 +680,61 @@ fn draw(
                 "position transform produced invalid clip coordinates",
             ));
         }
-        let color = color.map(|x| (x.clamp(0., 1.) * 255.).round() as u8);
+
+        if matches!(mesh.material, Some(Pass::Glass | Pass::Metal)) && xyzw[3] > 0.0001 {
+            let [nx, ny, nz, _] = mesh
+                .normal
+                .and_then(|slot| attr(slot, index).ok())
+                .unwrap_or([0., 0., 1., 0.]);
+            let light = (-0.348 * nx + 0.348 * ny + 0.87 * nz).clamp(0., 1.);
+            let spec = (0.8 + 0.2 * light).powi(70);
+            // Reflect the view ray around the face normal. The low-detail
+            // material has no environment texture, so sample the opaque scene.
+            let metal = mesh.material == Some(Pass::Metal);
+            let vx = xyzw[0] / xyzw[3];
+            let vy = xyzw[1] / xyzw[3];
+            let dot = vx * nx + vy * ny - nz;
+            let reflected = ctx.depth.sample(
+                ctx,
+                if metal {
+                    [
+                        0.5 + 0.48 * (vx - 2. * dot * nx),
+                        0.5 - 0.48 * (vy - 2. * dot * ny),
+                    ]
+                } else {
+                    [0.5 + 0.5 * vx + 0.28 * nx, 0.5 - 0.5 * vy - 0.28 * ny]
+                },
+            );
+            for k in 0..3 {
+                let base = color[k] as f32;
+                color[k] = if metal {
+                    let diffuse = 0.28 + 0.44 * light;
+                    let env = 0.56 + 0.44 * reflected[k] as f32 / 255.;
+                    (base * diffuse * env + spec * 115.) as u8
+                } else {
+                    (base * (0.8 + 0.2 * light) + reflected[k] as f32 * 0.12 + spec * 180.) as u8
+                };
+            }
+            color[3] = if metal {
+                255
+            } else {
+                (127.5 + 127.5 * spec) as u8
+            };
+        } else if mesh.material == Some(Pass::Body) {
+            if let Some([nx, ny, nz, _]) = mesh.normal.and_then(|slot| attr(slot, index).ok()) {
+                let light =
+                    ((0.85 + 0.15 * (-0.095 * nx + 0.953 * ny + 0.286 * nz)) * 0.9).clamp(0.6, 1.);
+                for channel in &mut color[..3] {
+                    *channel = (*channel as f32 * light + 0.5) as u8;
+                }
+            }
+        } else if let Some(slot) = mesh.alpha_attribute {
+            let alpha = attr(slot, index)
+                .map_err(|code| DrawFailure::new(code, "could not read opacity"))?[0];
+            color[3] = (255. * alpha + 0.5) as u8;
+        } else if mesh.material == Some(Pass::Tint) {
+            color[3] = 77;
+        }
         Ok(super::lines::Endpoint { xyzw, uv, color })
     };
     // These are affine endpoints for this draw only. The source attributes and
@@ -518,6 +750,14 @@ fn draw(
             fetch_endpoint(index)
         }
     };
+    let mut depths = Vec::new();
+    let room = (depth_only || mesh.material.is_some())
+        && target.is_none()
+        && !line
+        && ctx.scissor_rect().is_none();
+    if room {
+        depths.reserve(max);
+    }
     let mut output = Vec::with_capacity(max);
     if line {
         let clip = super::lines::PixelClip::new((width, height), ctx.scissor_rect());
@@ -560,6 +800,55 @@ fn draw(
                 5 => [indices[i], indices[i + 1], indices[i + 2]],
                 _ => [indices[0], indices[i + 1], indices[i + 2]],
             };
+            if mesh.projected {
+                let tri = [fetch(index[0])?, fetch(index[1])?, fetch(index[2])?];
+                // Avoid allocations on the common fully visible and fully
+                // rejected paths. Only triangles crossing a plane need clipping.
+                if tri.iter().all(|v| {
+                    let [x, y, z, w] = v.xyzw;
+                    w > 1e-6 && x.abs() <= w && y.abs() <= w && z.abs() <= w
+                }) {
+                    if ctx.back_vertices + output.len() + 3 > MAX_FRAME_VERTICES {
+                        return Err(DrawFailure::new(OOM, "frame vertex budget"));
+                    }
+                    for v in tri {
+                        let [x, y, z, w] = v.xyzw;
+                        if room {
+                            depths.push([z / w, 1. / w]);
+                        }
+                        output.push(Vertex {
+                            pos: viewport_position(
+                                [x / w, y / w],
+                                viewport_pixels,
+                                (width, height),
+                            ),
+                            uv: v.uv,
+                            color: v.color,
+                        });
+                    }
+                    continue;
+                }
+                if (0..3).any(|axis| {
+                    tri.iter().all(|v| v.xyzw[axis] > v.xyzw[3])
+                        || tri.iter().all(|v| v.xyzw[axis] < -v.xyzw[3])
+                }) {
+                    continue;
+                }
+                let projected = project(
+                    room.then_some(&mut depths),
+                    tri,
+                    viewport_pixels,
+                    (width, height),
+                );
+                if ctx.back_vertices + output.len() + projected.len() > MAX_FRAME_VERTICES {
+                    return Err(DrawFailure::new(
+                        OOM,
+                        "clipping exceeded frame vertex budget",
+                    ));
+                }
+                output.extend(projected);
+                continue;
+            }
             match assemble_affine_triangle(index, &mut fetch, viewport_pixels, (width, height))? {
                 AffineTriangle::Outside => {}
                 AffineTriangle::Plain(batch) => output.extend(batch),
@@ -579,6 +868,50 @@ fn draw(
                 }
             }
         }
+    }
+    drop(view);
+    ctx.room_inputs = room_inputs;
+    // A clipped endpoint loses overbright fog before interpolation. Subdivide
+    // the fullscreen gradient at each channel's saturation boundary instead.
+    if let Some(colors) = mesh.gradient {
+        if output.len() == 6
+            && output
+                .iter()
+                .all(|v| v.pos.iter().all(|&x| x == 0. || x == 1.))
+            && [[0., 0.], [1., 0.], [0., 1.], [1., 1.]]
+                .iter()
+                .all(|p| output.iter().any(|v| v.pos == *p))
+        {
+            output = super::depth::background(colors);
+        }
+    }
+    // Limit only the 3D layer's pixel cost. Text and UI stay at native resolution.
+    let scale = (640. / width).min(1.);
+    let extent = [
+        (width * scale).round() as usize,
+        (height * scale).round() as usize,
+    ];
+    if room
+        && super::depth::render(
+            ctx,
+            &output,
+            extent,
+            &depths,
+            tex.as_ref().map(|(_, tex)| tex),
+            if depth_only {
+                Pass::Depth
+            } else {
+                mesh.material.unwrap_or(Pass::Opaque)
+            },
+            mesh.fog,
+            mesh.fog_range,
+        )
+    {
+        ctx.back_vertices += output.len();
+        return Ok(());
+    }
+    if depth_only {
+        return Ok(());
     }
     let sampled_effect =
         mesh.shock_line.is_some() || mesh.chromatic != [0.; 2] || mesh.invert_color != [0.; 3];

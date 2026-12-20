@@ -20,6 +20,7 @@ pub(super) type Binding = Option<Arc<Buffer>>;
 
 #[derive(Debug)]
 struct Storage {
+    revision: u64,
     bytes: Vec<u8>,
     usage: u32,
     mapping: Option<u64>,
@@ -32,7 +33,31 @@ pub(super) struct Buffer {
     budget: Arc<Mutex<usize>>,
 }
 
+pub(super) struct ReadView<'a>(std::sync::MutexGuard<'a, Storage>);
+
+fn revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ReadView<'_> {
+    pub(super) fn revision(&self) -> Option<u64> {
+        self.0.mapping.is_none().then_some(self.0.revision)
+    }
+    pub(super) fn range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        if self.0.mapping.is_some() {
+            return None;
+        }
+        self.0.bytes.get(start..start.checked_add(len)?)
+    }
+}
+
 impl Buffer {
+    pub(super) fn read_view(&self) -> ReadView<'_> {
+        ReadView(self.storage.lock().unwrap())
+    }
+
     pub(super) fn with_range<T>(
         &self,
         offset: u64,
@@ -75,6 +100,7 @@ impl Buffer {
         if let Some(addr) = storage.mapping.take() {
             mem.release_scratch(addr);
         }
+        storage.revision = revision();
         storage.bytes = data;
         storage.usage = usage;
         *budget = used;
@@ -87,6 +113,7 @@ impl Buffer {
             return Err(OP);
         }
         let end = offset.checked_add(size).ok_or(VALUE)?;
+        storage.revision = revision();
         let dest = storage.bytes.get_mut(offset..end).ok_or(VALUE)?;
         if size == 0 {
             return Ok(());
@@ -123,6 +150,7 @@ impl Buffer {
         let addr = storage.mapping.take().ok_or(OP)?;
         let copied = match mem.read_bytes(addr, storage.bytes.len()) {
             Ok(data) => {
+                storage.revision = revision();
                 storage.bytes.copy_from_slice(&data);
                 true
             }
@@ -201,6 +229,7 @@ impl Buffers {
             Arc::new(Buffer {
                 name: n,
                 storage: Mutex::new(Storage {
+                    revision: revision(),
                     bytes: Vec::new(),
                     usage: 0x88e4,
                     mapping: None,
@@ -357,4 +386,29 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
             }),
         );
     }
+}
+
+#[test]
+fn room_input_revisions_follow_buffer_edits_and_reuse() {
+    let mut buffers = Buffers::default();
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 16);
+    let b = buffers.bind(7).unwrap().unwrap();
+    let rev = || b.read_view().revision();
+    let empty = rev();
+    b.replace(16, 0, 0x88e4, &mut mem).unwrap();
+    let initial = rev();
+    assert_ne!(empty, initial);
+    b.update(0, 4, 0x1000, &mut mem).unwrap();
+    let edited = rev();
+    assert_ne!(initial, edited);
+    b.map(&mut mem).unwrap();
+    assert_eq!(rev(), None);
+    b.unmap(&mut mem).unwrap();
+    assert_ne!(edited, rev());
+    buffers.names.remove(&7);
+    assert_ne!(
+        rev(),
+        buffers.bind(7).unwrap().unwrap().read_view().revision()
+    );
 }

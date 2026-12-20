@@ -1,9 +1,10 @@
 //! Memory-safe guest-side zlib ABI bridge. Host codec state lives only in
-//! flate2; guest state fields contain bounded opaque guest addresses.
+//! zlib-rs; guest state fields contain bounded opaque guest addresses.
 use super::{stub_handler, GuestMemory, StubOutcome, StubRegistry};
-use flate2::{Crc, Decompress, FlushDecompress, Status};
+use flate2::Crc;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use zlib_rs::{Inflate as Decompress, InflateError, InflateFlush as FlushDecompress, Status};
 
 const OK: i32 = 0;
 const STREAM_END: i32 = 1;
@@ -91,9 +92,9 @@ fn wrapper(bits: i32) -> Option<(Wrapper, u8)> {
 
 fn backend(kind: Wrapper, bits: u8) -> Option<Decompress> {
     match kind {
-        Wrapper::Raw => Some(Decompress::new_with_window_bits(false, bits)),
-        Wrapper::Zlib => Some(Decompress::new_with_window_bits(true, bits)),
-        Wrapper::Gzip => Some(Decompress::new_gzip(bits)),
+        Wrapper::Raw => Some(Decompress::new(false, bits)),
+        Wrapper::Zlib => Some(Decompress::new(true, bits)),
+        Wrapper::Gzip => Some(Decompress::new(true, bits + 16)),
         Wrapper::Auto => None,
     }
 }
@@ -216,7 +217,7 @@ impl Inflater {
             Ok(Status::Ok) => OK,
             Ok(Status::BufError) => BUF_ERROR,
             Err(error) => {
-                if let Some(adler) = error.needs_dictionary() {
+                if let InflateError::NeedDict { dict_id: adler } = error {
                     self.adler = adler;
                     NEED_DICT
                 } else {
@@ -319,10 +320,13 @@ impl Abi {
 
     fn inflate(&mut self, mem: &mut GuestMemory, addr: u64, flush: i32) -> i32 {
         let flush = match flush {
-            0 => FlushDecompress::None,
-            1..=3 => FlushDecompress::Sync,
+            // Streaming readers consume the final partial output before
+            // STREAM_END. Preserve block boundaries, including the header.
+            0 => FlushDecompress::NoFlush,
+            1..=3 => FlushDecompress::SyncFlush,
+            5 => FlushDecompress::Block,
             4 => FlushDecompress::Finish,
-            _ => return STREAM_ERROR, // Cannot report Z_BLOCK/Z_TREES boundaries.
+            _ => return STREAM_ERROR, // Cannot report Z_TREES boundaries.
         };
         let Some(mut raw) = GuestStream::read(mem, addr) else {
             return STREAM_ERROR;
@@ -427,7 +431,7 @@ fn uncompress(mem: &mut GuestMemory, dst: u64, length: u64, src: u64, src_len: u
         let progress = codec.decode(
             &input,
             &mut output[..out_size.max(1) as usize],
-            FlushDecompress::None,
+            FlushDecompress::NoFlush,
         );
         in_pos += progress.consumed;
         if progress.produced > out_size {
@@ -552,6 +556,31 @@ mod tests {
         m.write_u32(STREAM + 8, n).unwrap();
         m.write_u64(STREAM + 24, dst).unwrap();
         m.write_u32(STREAM + 32, cap).unwrap();
+    }
+
+    #[test]
+    fn block_flush_streaming_returns_decoded_bytes() {
+        let (mut r, mut m, v) = setup();
+        m.write_bytes(SOURCE, ZLIB).unwrap();
+        buffers(&mut m, SOURCE, ZLIB.len() as u32, DEST, 64);
+        assert_eq!(
+            call(&mut r, &mut m, "_inflateInit2_", [STREAM, 47, v, 112]),
+            rc(OK)
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..8 {
+            let code = call(&mut r, &mut m, "_inflate", [STREAM, 5, 0, 0]);
+            statuses.push(code.clone());
+            if code == rc(STREAM_END) {
+                break;
+            }
+        }
+        assert_eq!(statuses, [rc(OK), rc(OK), rc(STREAM_END)]);
+        assert_eq!(m.read_bytes(DEST, DATA.len()).unwrap(), DATA);
+        assert_eq!(
+            call(&mut r, &mut m, "_inflateEnd", [STREAM, 0, 0, 0]),
+            rc(OK)
+        );
     }
 
     #[test]

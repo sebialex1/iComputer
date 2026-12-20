@@ -210,11 +210,76 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
 
     // A weak definition in the app wins over an unresolved external symbol.
     let local = defined_symbols(macho);
-    let stub_by_name: BTreeMap<&str, u64> = plan
+    let mut stub_by_name: BTreeMap<&str, u64> = plan
         .resolved_imports
         .iter()
         .map(|r| (r.name.as_str(), r.stub_addr))
         .collect();
+    // A Darwin libc++ output string stream uses a virtual basic_ios base
+    // and a stringbuf subobject. Data tables cannot share 16-byte stub slots.
+    let vtt = "__ZTTNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE";
+    let vtable = "__ZTVNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE";
+    let buf = "__ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE";
+    let write = "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl";
+    if stub_by_name.contains_key(vtt) && stub_by_name.contains_key(buf) {
+        if let (Some(base), Some(&writer)) = (memory.allocate_scratch(512), stub_by_name.get(write))
+        {
+            let table = base + 64;
+            let buffer = base + 256;
+            memory.write_u64(table, 112)?;
+            memory.write_u64(base, table + 24)?;
+            memory.write_u64(base + 8, table + 24)?;
+            memory.write_u64(base + 16, table + 64)?;
+            memory.write_u64(base + 24, table + 64)?;
+            memory.write_u64(buffer + 16 + 96, writer)?;
+            stub_by_name.insert(vtt, base);
+            stub_by_name.insert(vtable, table);
+            stub_by_name.insert(buf, buffer);
+        }
+    }
+    // stringstream has an additional output subobject at +16. The
+    // virtual basic_ios subobject is shared by the two stream bases.
+    for (vtt, vtable, ios, dual) in [
+        (
+            "__ZTTNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            "__ZTVNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            128,
+            true,
+        ),
+        (
+            "__ZTTNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            "__ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            120,
+            false,
+        ),
+    ] {
+        if !stub_by_name.contains_key(vtt) {
+            continue;
+        }
+        if let Some(base) = memory.allocate_scratch(256) {
+            let table = base + 80;
+            memory.write_u64(table, ios)?;
+            let primary = table + 24;
+            let secondary = table + 64;
+            let common = if dual { table + 104 } else { secondary };
+            if dual {
+                memory.write_u64(secondary - 24, ios - 16)?;
+            }
+            let slots = if dual {
+                vec![
+                    primary, primary, primary, common, secondary, common, common, secondary,
+                    common, secondary,
+                ]
+            } else {
+                vec![primary, primary, common, common]
+            };
+            for (i, pointer) in slots.into_iter().enumerate() {
+                memory.write_u64(base + 8 * i as u64, pointer)?;
+            }
+            stub_by_name.insert(vtt, base);
+            stub_by_name.insert(vtable, table);
+        }
+    }
     for imp in &macho.imports {
         if matches!(
             imp.kind,
