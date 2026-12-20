@@ -142,7 +142,7 @@ impl HeadlessTap {
         }
     }
 
-    fn deliver(
+    pub(crate) fn deliver(
         &self,
         fw: &Arc<Mutex<FrameworkState>>,
         machine: &mut Machine,

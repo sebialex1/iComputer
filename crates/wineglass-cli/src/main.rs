@@ -787,6 +787,15 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         None
     };
+    let mut next_tap = None;
+    if let Some(first) = headless_tap {
+        if let Ok(raw) = std::env::var("WINEGLASS_HEADLESS_SECOND_TAP") {
+            match headless_tap::HeadlessTap::parse(&raw) {
+                Ok(second) if second.tick > first.tick => next_tap = Some(second),
+                _ => return ExitCode::from(2),
+            }
+        }
+    }
     let mut display_time = 0.0;
     let mut audio_service = audio.enabled();
     if outcome.is_ok() && fw_state.lock().unwrap().has_active_display_links() {
@@ -803,6 +812,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
         } else {
             visible_warmup.unwrap_or(4)
         };
+        let hold = std::env::var("WINEGLASS_HEADLESS_HOLD_TICKS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let mut held: Option<headless_tap::HeadlessTap> = None;
         for tick in 1..=ticks {
             let time = f64::from(tick) / 60.0;
             display_time = time;
@@ -855,9 +869,48 @@ fn run_cmd(args: &[String]) -> ExitCode {
             if audio_service {
                 audio_service = refill_guest_audio(&audio, &mut machine);
             }
+            if let Some(tap) = held.filter(|tap| tick.saturating_sub(tap.tick) >= hold) {
+                if !matches!(
+                    tap.deliver(
+                        &fw_state,
+                        &mut machine,
+                        wineglass_frameworks::GuestTouchPhase::Ended,
+                        time
+                    ),
+                    Ok(true)
+                ) {
+                    eprintln!("[wineglass:touch] headless release failed");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("[wineglass:touch] released at tick {tick}");
+                held = None;
+            }
             if headless_tap.as_ref().is_some_and(|tap| tap.tick == tick) {
                 let tap = headless_tap.take().expect("assigned tap");
+                if held.is_some() {
+                    return ExitCode::from(2);
+                }
+                headless_tap = next_tap.take();
                 capture_guest_frame_with_option(&fw_state, "WINEGLASS_CAPTURE_BEFORE_TAP");
+                if hold > 0 {
+                    if tick.saturating_add(hold) > ticks
+                        || !matches!(
+                            tap.deliver(
+                                &fw_state,
+                                &mut machine,
+                                wineglass_frameworks::GuestTouchPhase::Began,
+                                time
+                            ),
+                            Ok(true)
+                        )
+                    {
+                        eprintln!("[wineglass:touch] headless press failed or beyond tick range");
+                        return ExitCode::FAILURE;
+                    }
+                    held = Some(tap);
+                    eprintln!("[wineglass:touch] pressed at tick {tick}");
+                    continue;
+                }
                 match tap.run(&fw_state, &mut machine, time) {
                     Ok(n) => eprintln!("[wineglass:touch] headless test executed {n} guest callbacks at tick {tick}"),
                     Err(error) => {
