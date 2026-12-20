@@ -4,6 +4,8 @@
 //! battery level/state, and mediated HTTP/HTTPS + BSD socket networking.
 //! No hardcoded epochs or fake battery percentages exist here.
 
+#[cfg(target_os = "android")]
+pub mod audio_aaudio;
 pub mod audio_mp3;
 pub mod audio_output;
 #[cfg(windows)]

@@ -39,7 +39,10 @@ impl EmbeddedShell {
 
     /// Replaces the presented scene with the newest guest frame, if any.
     pub fn apply_latest_frame(&mut self) -> Option<GuestFrameUpdate> {
-        let frame = self.frames.as_ref().and_then(FrameMailbox::take_for_redraw)?;
+        let frame = self
+            .frames
+            .as_ref()
+            .and_then(FrameMailbox::take_for_redraw)?;
         if let ShellMode::GuestScene { scene, .. } = &mut self.app.config.mode {
             *scene = frame.scene.clone();
         }

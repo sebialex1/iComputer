@@ -284,7 +284,10 @@ impl ShellApp {
         Self::with_window_preferences(config, WindowPreferences::default())
     }
 
-    pub(crate) fn with_window_preferences(config: ShellConfig, window_preferences: WindowPreferences) -> Self {
+    pub(crate) fn with_window_preferences(
+        config: ShellConfig,
+        window_preferences: WindowPreferences,
+    ) -> Self {
         let guest_state = match &config.mode {
             ShellMode::Guest {
                 exit_code: Some(c),
@@ -582,7 +585,12 @@ impl ShellApp {
         }
     }
 
-    pub(crate) fn ui(&mut self, ctx: &egui::Context, trace: bool, times: &PointerEventTimes) -> UiTiming {
+    pub(crate) fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        trace: bool,
+        times: &PointerEventTimes,
+    ) -> UiTiming {
         let start = trace_start(trace);
         self.handle_pointer_and_keys();
         let input = trace_elapsed(start);

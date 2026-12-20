@@ -153,6 +153,23 @@ impl Sink for wineglass_host::audio_wasapi::WasapiOutput {
     }
 }
 
+#[cfg(target_os = "android")]
+impl Sink for wineglass_host::audio_aaudio::AaudioOutput {
+    fn running(&self) -> bool {
+        self.is_running()
+    }
+
+    fn stop(self: Box<Self>) -> bool {
+        match (*self).stop() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("[AudioToolbox] AAudio output stop failed: {error}");
+                false
+            }
+        }
+    }
+}
+
 fn open_platform(consumer: PcmConsumer, frames: usize) -> Result<Box<dyn Sink>, i32> {
     #[cfg(windows)]
     {
@@ -172,7 +189,17 @@ fn open_platform(consumer: PcmConsumer, frames: usize) -> Result<Box<dyn Sink>, 
                 NO_CONNECTION
             })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = frames;
+        wineglass_host::audio_aaudio::AaudioOutput::start(consumer)
+            .map(|v| Box::new(v) as Box<dyn Sink>)
+            .map_err(|e| {
+                eprintln!("[AudioToolbox] AAudio output open failed: {e}");
+                NO_CONNECTION
+            })
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (consumer, frames);
         Err(NO_CONNECTION)
@@ -250,7 +277,10 @@ impl AudioBridge {
     /// This is a per-Machine opt-in, not an instruction to open a device.
     /// No support is advertised when the host platform cannot provide it.
     pub fn new(enabled: bool) -> Self {
-        Self::with_provider(enabled && cfg!(windows), open_platform)
+        Self::with_provider(
+            enabled && (cfg!(windows) || cfg!(target_os = "android")),
+            open_platform,
+        )
     }
 
     /// Device-free diagnostic provider for the explicitly enabled headless CLI.
