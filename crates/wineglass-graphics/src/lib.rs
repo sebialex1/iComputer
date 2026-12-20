@@ -12,6 +12,7 @@ mod guest_texture;
 mod log_close_event;
 pub mod scene;
 pub mod shell;
+pub mod vulkan_rgba_batch;
 mod window_preferences;
 
 pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
@@ -26,3 +27,4 @@ pub use shell::{
 /// Default logical phone surface size in points.
 pub const PHONE_WIDTH: f32 = 390.0;
 pub const PHONE_HEIGHT: f32 = 844.0;
+pub mod resident_present;

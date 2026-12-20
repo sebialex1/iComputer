@@ -225,6 +225,109 @@ fn clipped_triangle(
     out
 }
 
+#[derive(Default)]
+struct DrawLocalEndpointCache([Option<(u64, super::lines::Endpoint)>; 8]);
+
+impl DrawLocalEndpointCache {
+    #[inline]
+    fn read(
+        &mut self,
+        index: u64,
+        fetch: impl FnOnce(u64) -> Result<super::lines::Endpoint, DrawFailure>,
+    ) -> Result<super::lines::Endpoint, DrawFailure> {
+        let slot = &mut self.0[index as usize & 7];
+        if let Some((key, endpoint)) = *slot {
+            if key == index {
+                return Ok(endpoint);
+            }
+        }
+        let endpoint = fetch(index)?;
+        *slot = Some((index, endpoint));
+        Ok(endpoint)
+    }
+}
+
+fn indexed_endpoint_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("WINEGLASS_EXPERIMENTAL_INDEXED_ENDPOINT_CACHE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+enum AffineTriangle {
+    Plain([Vertex; 3]),
+    Clipped(Vec<Vertex>),
+    Outside,
+}
+
+// Every uncomplicated triangle uses three stack slots, not a short-lived
+// heap allocation. Keep the validated clip endpoints for the uncommon
+// homogeneous-clip branch rather than re-reading immutable guest attributes.
+fn assemble_affine_triangle(
+    indices: [u64; 3],
+    mut fetch: impl FnMut(u64) -> Result<super::lines::Endpoint, DrawFailure>,
+    viewport: [f32; 4],
+    size: (f32, f32),
+) -> Result<AffineTriangle, DrawFailure> {
+    use super::lines::Endpoint;
+    let mut batch = std::array::from_fn(|_| Vertex {
+        pos: [0.; 2],
+        uv: [0.; 2],
+        color: [0; 4],
+    });
+    let mut endpoints = [Endpoint {
+        xyzw: [0.; 4],
+        uv: [0.; 2],
+        color: [0; 4],
+    }; 3];
+    let mut first_w = None::<f32>;
+    let mut z_clip = [0; 3];
+    for (i, index) in indices.into_iter().enumerate() {
+        let v = fetch(index)?;
+        endpoints[i] = v;
+        let Endpoint { xyzw, uv, color } = v;
+        let [x, y, z, w] = xyzw;
+        if w <= 0.000001 {
+            return Err(DrawFailure::new(
+                OP,
+                "position transform produced invalid clip coordinates",
+            ));
+        }
+        if first_w.is_some_and(|first| (first - w).abs() > 1e-4 * w.abs().max(1.0)) {
+            return Err(DrawFailure::new(
+                OP,
+                "perspective interpolation is not supported",
+            ));
+        }
+        first_w = Some(w);
+        z_clip[i] = if z < -w {
+            -1
+        } else if z > w {
+            1
+        } else {
+            0
+        };
+        let pos = viewport_position([x / w, y / w], viewport, size);
+        if !pos.into_iter().all(f32::is_finite) || pos[0].abs().max(pos[1].abs()) > 65_536.0 {
+            return Err(DrawFailure::new(
+                OP,
+                "viewport projection is outside retained mesh limits",
+            ));
+        }
+        batch[i] = Vertex { pos, uv, color };
+    }
+    if z_clip.iter().all(|&z| z == 1) || z_clip.iter().all(|&z| z == -1) {
+        Ok(AffineTriangle::Outside)
+    } else if z_clip.iter().any(|&z| z != 0) {
+        Ok(AffineTriangle::Clipped(clipped_triangle(
+            endpoints, viewport, size,
+        )))
+    } else {
+        Ok(AffineTriangle::Plain(batch))
+    }
+}
+
 fn draw(
     ctx: &mut Context,
     op: &str,
@@ -268,20 +371,84 @@ fn draw(
     let viewport_pixels = viewport.map(|value| value as f32);
     let mesh = ctx.pipeline.mesh_for_draw().map_err(|reason| {
         ctx.pipeline
-            .log_rejected_textured_draw(op, ctx.bound_framebuffer(), |unit| {
+            .log_rejected_textured_draw(op, ctx.bound_framebuffer(), reason, |unit| {
                 let id = ctx.texture_units.get(&unit).copied().unwrap_or(0);
-                (id, ctx.texture(id).map(|pixels| pixels.size))
+                (
+                    id,
+                    ctx.framebuffers
+                        .texture_dimensions(id)
+                        .or_else(|| ctx.textures.get(&id).map(|p| p.size)),
+                )
             });
         DrawFailure::new(OP, reason)
     })?;
+    let mut resident_effect = false;
+    let mut native_image = None;
+    let mut native_sampler = None;
     let tex = if let Some((_, unit)) = mesh.texture {
         let id = ctx.texture_units.get(&unit).copied().unwrap_or(0);
-        Some((
-            id,
-            ctx.texture(id).ok_or_else(|| {
-                DrawFailure::new(OP, "sampler refers to an unpopulated texture unit")
-            })?,
-        ))
+        let baked = if target.is_none()
+            && (mesh.shock_line.is_some()
+                || mesh.chromatic != [0.; 2]
+                || mesh.invert_color != [0.; 3])
+            && retained_effect_sampler_matches(ctx, id)
+        {
+            let wave = mesh
+                .shock_line
+                .unwrap_or_else(super::offscreen::ShockLine::identity);
+            let effect = wineglass_graphics::vulkan_rgba_batch::ResidentSampleEffect {
+                edges: wave.edges,
+                time: wave.time,
+                waves: wave.waves,
+                center: wave.center,
+                max_distance: wave.max_distance,
+                strength: wave.strength,
+                chromatic: mesh.chromatic,
+                invert_color: mesh.invert_color,
+                aspect: wave.aspect,
+                aspect_inv: wave.aspect_inv,
+                scale_inv: wave.scale_inv,
+                axis_y: wave.axis_y,
+                dual: wave.dual,
+                reverse: wave.reverse,
+            };
+            // This preview is for retained triangle effects. Textured lines
+            // keep their original texture and blend handling.
+            if !line {
+                native_image = ctx
+                    .framebuffers
+                    .try_produce_resident_effect(id, &effect, wave);
+            }
+            if native_image.is_some() {
+                None
+            } else {
+                ctx.framebuffers.try_bake_pending_effect(id, &effect)
+            }
+        } else {
+            if target.is_none()
+                && !line
+                && mesh.shock_line.is_none()
+                && mesh.chromatic == [0.; 2]
+                && mesh.invert_color == [0.; 3]
+            {
+                native_image = ctx.framebuffers.try_produce_resident_plain(id);
+                if native_image.is_some() {
+                    native_sampler = retained_sampler(ctx, id);
+                }
+            }
+            None
+        };
+        resident_effect = baked.is_some();
+        if native_image.is_some() {
+            None
+        } else {
+            Some((
+                id,
+                baked.or_else(|| ctx.texture(id)).ok_or_else(|| {
+                    DrawFailure::new(OP, "sampler refers to an unpopulated texture unit")
+                })?,
+            ))
+        }
     } else {
         None
     };
@@ -304,7 +471,7 @@ fn draw(
         ));
     }
     let attrs = &ctx.vaos.current().attrs;
-    let fetch = |index| -> Result<super::lines::Endpoint, DrawFailure> {
+    let fetch_endpoint = |index| -> Result<super::lines::Endpoint, DrawFailure> {
         let position = mesh.layout.expand(
             attrs[mesh.position]
                 .fetch(index, mem)
@@ -323,8 +490,7 @@ fn draw(
                 .fetch(index, mem)
                 .map_err(|c| DrawFailure::new(c, "could not read color attribute"))?,
             pipeline::DrawColor::Solid(value) => value,
-        }
-        .map(|x| (x.clamp(0., 1.) * 255.).round() as u8);
+        };
         let xyzw = if let Some(matrix) = &mesh.matrix {
             std::array::from_fn(|r| (0..4).map(|c| matrix[c * 4 + r] * position[c]).sum())
         } else {
@@ -336,7 +502,21 @@ fn draw(
                 "position transform produced invalid clip coordinates",
             ));
         }
+        let color = color.map(|x| (x.clamp(0., 1.) * 255.).round() as u8);
         Ok(super::lines::Endpoint { xyzw, uv, color })
+    };
+    // These are affine endpoints for this draw only. The source attributes and
+    // transform are immutable up to route submission. No success/failure
+    // result crosses a draw boundary or bypasses a first validation.
+    let use_index_cache =
+        !line && (op == "glDrawElements" || mode >= 5) && indexed_endpoint_cache_enabled();
+    let mut cache = DrawLocalEndpointCache::default();
+    let mut fetch = |index| {
+        if use_index_cache {
+            cache.read(index, &fetch_endpoint)
+        } else {
+            fetch_endpoint(index)
+        }
     };
     let mut output = Vec::with_capacity(max);
     if line {
@@ -380,67 +560,33 @@ fn draw(
                 5 => [indices[i], indices[i + 1], indices[i + 2]],
                 _ => [indices[0], indices[i + 1], indices[i + 2]],
             };
-            let mut batch = Vec::with_capacity(3);
-            let mut first_w = None::<f32>;
-            let mut z_clip = [0; 3];
-            for (i, index) in index.into_iter().enumerate() {
-                let super::lines::Endpoint { xyzw, uv, color } = fetch(index)?;
-                let [x, y, z, w] = xyzw;
-                if w <= 0.000001 {
-                    return Err(DrawFailure::new(
-                        OP,
-                        "position transform produced invalid clip coordinates",
-                    ));
+            match assemble_affine_triangle(index, &mut fetch, viewport_pixels, (width, height))? {
+                AffineTriangle::Outside => {}
+                AffineTriangle::Plain(batch) => output.extend(batch),
+                AffineTriangle::Clipped(clipped) => {
+                    let retained = if target.is_none() {
+                        ctx.back_vertices
+                    } else {
+                        0
+                    };
+                    if retained + output.len() + clipped.len() > MAX_FRAME_VERTICES {
+                        return Err(DrawFailure::new(
+                            OOM,
+                            "clipping exceeded frame vertex budget",
+                        ));
+                    }
+                    output.extend(clipped);
                 }
-                if first_w.is_some_and(|first| (first - w).abs() > 1e-4 * w.abs().max(1.0)) {
-                    return Err(DrawFailure::new(
-                        OP,
-                        "perspective interpolation is not supported",
-                    ));
-                }
-                first_w = Some(w);
-                z_clip[i] = if z < -w {
-                    -1
-                } else if z > w {
-                    1
-                } else {
-                    0
-                };
-                let pos = viewport_position([x / w, y / w], viewport_pixels, (width, height));
-                if !pos.into_iter().all(f32::is_finite) || pos[0].abs().max(pos[1].abs()) > 65_536.0
-                {
-                    return Err(DrawFailure::new(
-                        OP,
-                        "viewport projection is outside retained mesh limits",
-                    ));
-                }
-                batch.push(Vertex { pos, uv, color });
             }
-            if z_clip.iter().all(|&z| z == 1) || z_clip.iter().all(|&z| z == -1) {
-                continue;
-            }
-            if z_clip.iter().any(|&z| z != 0) {
-                let clipped = clipped_triangle(
-                    [fetch(index[0])?, fetch(index[1])?, fetch(index[2])?],
-                    viewport_pixels,
-                    (width, height),
-                );
-                let retained = if target.is_none() {
-                    ctx.back_vertices
-                } else {
-                    0
-                };
-                if retained + output.len() + clipped.len() > MAX_FRAME_VERTICES {
-                    return Err(DrawFailure::new(
-                        OOM,
-                        "clipping exceeded frame vertex budget",
-                    ));
-                }
-                output.extend(clipped);
-                continue;
-            }
-            output.extend(batch);
         }
+    }
+    let sampled_effect =
+        mesh.shock_line.is_some() || mesh.chromatic != [0.; 2] || mesh.invert_color != [0.; 3];
+    if sampled_effect && tex.is_none() && native_image.is_none() {
+        return Err(DrawFailure::new(
+            OP,
+            "screen effect requires a bound texture",
+        ));
     }
     if let Some(target) = target {
         let sampler = tex.as_ref().map(|(id, tex)| {
@@ -451,6 +597,9 @@ fn draw(
                 wrap: [param(0x2802, 0x2901), param(0x2803, 0x2901)],
                 min: param(0x2801, 0x2702),
                 mag: param(0x2800, 0x2601),
+                shock_line: mesh.shock_line,
+                chromatic: mesh.chromatic,
+                invert_color: mesh.invert_color,
             }
         });
         let blend = ctx.caps.contains(&0x0be2).then_some(match ctx.blend {
@@ -461,6 +610,7 @@ fn draw(
         let result = target
             .render(
                 &output,
+                tex.as_ref().map(|(_, p)| p),
                 sampler,
                 blend,
                 ctx.scissor_rect(),
@@ -477,9 +627,16 @@ fn draw(
                     target.size(),
                     output.len() / 3,
                     result.is_ok(),
+                    result.as_ref().is_ok_and(|&fast_blit| fast_blit),
                 );
         }
         if result.is_ok() {
+            if mesh.invert_color != [0.; 3] {
+                report_invert_color();
+            }
+            if sampled_effect {
+                report_sampled_effect();
+            }
             trace_large_draw(
                 ctx,
                 tex.as_ref(),
@@ -490,7 +647,7 @@ fn draw(
                 &output,
             );
         }
-        return result;
+        return result.map(|_| ());
     }
     trace_large_draw(
         ctx,
@@ -505,6 +662,58 @@ fn draw(
         trace_ui_texture(ctx, op, mode, unit, texture, &output);
     }
     if !output.is_empty() {
+        let sampler =
+            native_sampler.or_else(|| tex.as_ref().and_then(|(id, _)| retained_sampler(ctx, *id)));
+        let texture = if native_image.is_some() {
+            static REPORTED_EFFECT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            static REPORTED_PLAIN: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if sampled_effect {
+                report_sampled_effect();
+                if !REPORTED_EFFECT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[gles:resident-present] guarded image submitted on window device without readback");
+                }
+            } else if !REPORTED_PLAIN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[gles:resident-present-plain] ordinary FBO submitted on window device without readback");
+            }
+            None
+        } else if resident_effect {
+            report_sampled_effect();
+            tex.as_ref().map(|(_, tex)| Arc::clone(tex))
+        } else if sampled_effect {
+            let (_, texture) = tex
+                .as_ref()
+                .ok_or_else(|| DrawFailure::new(OP, "missing effect source texture"))?;
+            let sampling = sampler.unwrap_or(TextureSampler::LEGACY);
+            let wrap = |wrap| match wrap {
+                TextureWrap::ClampToEdge => 0x812f,
+                TextureWrap::Repeat => 0x2901,
+                TextureWrap::MirrorRepeat => 0x8370,
+            };
+            let filter = |filter| match filter {
+                TextureFilter::Nearest => 0x2600,
+                TextureFilter::Linear => 0x2601,
+            };
+            let baked = super::offscreen::Sampler {
+                texture,
+                wrap: sampling.wrap.map(wrap),
+                min: filter(sampling.min),
+                mag: filter(sampling.mag),
+                shock_line: mesh.shock_line,
+                chromatic: mesh.chromatic,
+                invert_color: mesh.invert_color,
+            }
+            .bake_retained()
+            .map_err(|(code, reason)| DrawFailure::new(code, reason))?;
+            report_sampled_effect();
+            Some(Arc::new(baked))
+        } else {
+            tex.as_ref().map(|(_, tex)| Arc::clone(tex))
+        };
+        if mesh.invert_color != [0.; 3] {
+            report_invert_color();
+        }
         ctx.back_vertices += output.len();
         ctx.back.push(Draw {
             vertices: output,
@@ -513,11 +722,45 @@ fn draw(
                 && ctx.caps.contains(&0x0be2)
                 && ctx.blend_set
                 && ctx.blend == (0x0302, 1),
-            sampler: tex.as_ref().and_then(|(id, _)| retained_sampler(ctx, *id)),
-            texture: tex.map(|(_, texture)| texture),
+            sampler,
+            texture,
+            resident: native_image,
         });
     }
     Ok(())
+}
+
+fn report_invert_color() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        eprintln!("[gles:invert-color] rendered guarded RGB inversion with original alpha");
+    }
+}
+fn report_sampled_effect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        eprintln!("[gles] rendered guarded sample displacement effect");
+    }
+}
+
+// The GPU effect only implements clamp-to-edge and linear filtering.
+fn retained_effect_sampler_matches(ctx: &Context, id: u32) -> bool {
+    // When the guest leaves a parameter unset, keep the same legacy
+    // clamp/linear approximation used by the retained CPU path.
+    [
+        (0x2802, 0x812f),
+        (0x2803, 0x812f),
+        (0x2801, 0x2601),
+        (0x2800, 0x2601),
+    ]
+    .iter()
+    .all(|&(param, expected)| {
+        ctx.parameters
+            .get(&(id, param))
+            .is_none_or(|&value| value == expected)
+    })
 }
 
 fn retained_sampler(ctx: &Context, id: u32) -> Option<TextureSampler> {
@@ -671,6 +914,132 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn retained_gpu_effect_falls_back_for_unsupported_sampler_state() {
+        let mut ctx = super::Context::default();
+        let texture = 5;
+        assert!(super::retained_effect_sampler_matches(&ctx, texture));
+        for (param, value) in [
+            (0x2802, 0x812f),
+            (0x2803, 0x812f),
+            (0x2801, 0x2601),
+            (0x2800, 0x2601),
+        ] {
+            ctx.parameters.insert((texture, param), value);
+        }
+        assert!(super::retained_effect_sampler_matches(&ctx, texture));
+        ctx.parameters.insert((texture, 0x2801), 0x2703); // GL_LINEAR_MIPMAP_LINEAR
+        assert!(!super::retained_effect_sampler_matches(&ctx, texture));
+        ctx.parameters.insert((texture, 0x2801), 0x2601);
+        ctx.parameters.insert((texture, 0x2802), 0x2901); // GL_REPEAT
+        assert!(!super::retained_effect_sampler_matches(&ctx, texture));
+    }
+
+    #[test]
+    fn indexed_endpoint_reuse_keeps_full_keys_and_failure_order() {
+        use super::super::lines::Endpoint;
+        let mut cache = super::DrawLocalEndpointCache::default();
+        let indices = [1u64, 2, 3, 1, 3, 4, 9, 1, 9, 17, 7, 17, 4, 5, 4];
+        let calls = std::cell::Cell::new(0);
+        let fresh = |i| {
+            calls.set(calls.get() + 1);
+            Ok(Endpoint {
+                xyzw: [i as f32, 0., 0., 1.],
+                uv: [(i % 4) as f32, 0.],
+                color: [128, 3, 17, i as u8],
+            })
+        };
+        let observed = indices.map(|i| cache.read(i, fresh).unwrap());
+        assert_eq!(calls.get(), 10);
+        let expected = indices.map(|i| fresh(i).unwrap());
+        for (a, b) in observed.iter().zip(expected) {
+            assert_eq!(a.xyzw, b.xyzw);
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.color, b.color);
+        }
+        assert!(cache
+            .read(25, |_| Err(super::DrawFailure::new(super::OP, "unmapped")))
+            .is_err());
+        assert_eq!(
+            cache
+                .read(17, |_| panic!("failed fetch overwrote old key"))
+                .unwrap()
+                .xyzw[0],
+            17.
+        );
+    }
+    #[test]
+    fn affine_triangles_use_three_fetches_for_plain_and_clipped_vertices() {
+        use super::super::lines::Endpoint;
+        let viewport = [0., 0., 640., 480.];
+        let size = (640., 480.);
+        let mut v = [
+            Endpoint {
+                xyzw: [-0.5, -0.5, 0., 1.],
+                uv: [0., 0.],
+                color: [10, 20, 30, 40],
+            },
+            Endpoint {
+                xyzw: [0.5, -0.5, 0., 1.],
+                uv: [1., 0.],
+                color: [100, 110, 120, 130],
+            },
+            Endpoint {
+                xyzw: [0., 0.5, 0., 1.],
+                uv: [0.5, 1.],
+                color: [210, 220, 230, 240],
+            },
+        ];
+        let indices = [2, 0, 1];
+        let mut order = Vec::new();
+        let plain = assemble_affine_triangle(
+            indices,
+            |i| {
+                order.push(i);
+                Ok(v[i as usize])
+            },
+            viewport,
+            size,
+        )
+        .unwrap();
+        let AffineTriangle::Plain(plain) = plain else {
+            panic!("expected plain triangle")
+        };
+        let expected = indices.map(|i| Vertex {
+            pos: viewport_position(
+                [v[i as usize].xyzw[0], v[i as usize].xyzw[1]],
+                viewport,
+                size,
+            ),
+            uv: v[i as usize].uv,
+            color: v[i as usize].color,
+        });
+        assert_eq!(plain, expected);
+        assert_eq!(order, indices);
+
+        order.clear();
+        v[0].xyzw[2] = -2.;
+        let clipped = assemble_affine_triangle(
+            indices,
+            |i| {
+                order.push(i);
+                Ok(v[i as usize])
+            },
+            viewport,
+            size,
+        )
+        .unwrap();
+        let AffineTriangle::Clipped(clipped) = clipped else {
+            panic!("expected clipping")
+        };
+        assert_eq!(
+            clipped,
+            clipped_triangle(indices.map(|i| v[i as usize]), viewport, size)
+        );
+        assert_eq!(order, indices);
+    }
+
     #[test]
     fn clips_across_near_plane_before_perspective_divide() {
         let point = |xyzw| super::super::lines::Endpoint {

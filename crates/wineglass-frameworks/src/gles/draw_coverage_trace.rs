@@ -330,6 +330,7 @@ struct CpuWindow {
     clears: u64,
     draws: u64,
     rejected_draws: u64,
+    fast_blits: u64,
     triangles: u64,
     clear_target_pixels: u64,
     draw_target_pixels: u64,
@@ -361,10 +362,12 @@ impl CpuTrace {
         [w, h]: [usize; 2],
         triangles: usize,
         accepted: bool,
+        fast_blit: bool,
     ) {
         self.start.get_or_insert(start);
         self.window.draws += 1;
         self.window.rejected_draws += u64::from(!accepted);
+        self.window.fast_blits += u64::from(fast_blit);
         self.window.triangles += triangles as u64;
         self.window.draw_target_pixels += (w * h) as u64;
         self.window.raster_sum += elapsed;
@@ -390,13 +393,14 @@ impl CpuTrace {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         eprintln!(
-            "[gles:offscreen-cpu] interval_ms={:.0} clear_calls={} draw_calls={} rejected={} \
+            "[gles:offscreen-cpu] interval_ms={:.0} clear_calls={} draw_calls={} rejected={} fast_blits={} \
              triangles={} clear_target_pixels={} draw_target_pixels={} \
              clear_total_ms={:.2} clear_max_ms={:.2} raster_total_ms={:.2} raster_max_ms={:.2}",
             ms(span),
             w.clears,
             w.draws,
             w.rejected_draws,
+            w.fast_blits,
             w.triangles,
             w.clear_target_pixels,
             w.draw_target_pixels,
@@ -436,12 +440,13 @@ mod tests {
         let mut t = CpuTrace::default();
         t.record_clear(start, Duration::from_millis(4), [8, 8]);
         t.record_clear(start, Duration::from_millis(2), [4, 4]);
-        t.record_draw(start, Duration::from_millis(7), [8, 8], 3, true);
-        t.record_draw(start, Duration::from_millis(9), [8, 8], 1, false);
+        t.record_draw(start, Duration::from_millis(7), [8, 8], 3, true, true);
+        t.record_draw(start, Duration::from_millis(9), [8, 8], 1, false, false);
         assert!(t
             .take_if_ready(start + Duration::from_millis(999))
             .is_none());
         let (_, w) = t.take_if_ready(start + Duration::from_secs(1)).unwrap();
+        assert_eq!(w.fast_blits, 1);
         assert_eq!(
             (w.clears, w.draws, w.rejected_draws, w.triangles),
             (2, 2, 1, 4)

@@ -37,9 +37,15 @@ struct Image {
     bytes: usize,
 }
 
+struct ResidentBinding {
+    source: Weak<crate::resident_present::ResidentGuestImage>,
+    id: egui::TextureId,
+}
+
 #[derive(Default)]
 pub(crate) struct GuestTextures {
     images: HashMap<usize, Image>,
+    resident: HashMap<(usize, TextureSampler), ResidentBinding>,
     bytes: usize,
 }
 
@@ -47,7 +53,7 @@ impl GuestTextures {
     pub(crate) fn prepare(
         &mut self,
         scene: Option<&SceneNode>,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
     ) {
@@ -61,6 +67,13 @@ impl GuestTextures {
             }
             false
         });
+        self.resident.retain(|_, binding| {
+            if binding.source.strong_count() != 0 {
+                return true;
+            }
+            renderer.free_texture(&binding.id);
+            false
+        });
         if let Some(scene) = scene {
             self.visit(scene, device, queue, renderer);
         }
@@ -69,13 +82,48 @@ impl GuestTextures {
     fn visit(
         &mut self,
         scene: &SceneNode,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
     ) {
         match scene {
             SceneNode::Surface { draws, .. } => {
                 for draw in draws.iter() {
+                    if let Some(resident) = &draw.resident {
+                        // Only accept GPU views when a real CPU fallback is
+                        // attached, until guest producer device recovery is wired.
+                        if (draw.texture.is_some() || resident.has_fallback())
+                            && self.resident.len() < 16
+                        {
+                            let sampler = draw.sampler.unwrap_or(TextureSampler::LEGACY);
+                            let key = (Arc::as_ptr(resident) as usize, sampler);
+                            if !self.resident.contains_key(&key) {
+                                if let Some(id) =
+                                    crate::resident_present::SharedPresentGpu::register_resident(
+                                        device,
+                                        renderer,
+                                        resident,
+                                        sampler_descriptor(sampler),
+                                    )
+                                {
+                                    self.resident.insert(
+                                        key,
+                                        ResidentBinding {
+                                            source: Arc::downgrade(resident),
+                                            id,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if self
+                        .resident_id(draw.resident.as_ref(), draw.sampler)
+                        .is_some()
+                    {
+                        continue; // Do not upload a CPU fallback while the resident binding works.
+                    }
                     if let (Some(texture), Some(sampler)) = (&draw.texture, draw.sampler) {
                         if sampler != TextureSampler::LEGACY {
                             self.ensure(texture, sampler, device, queue, renderer);
@@ -179,6 +227,18 @@ impl GuestTextures {
         });
     }
 
+    pub(crate) fn resident_id(
+        &self,
+        source: Option<&Arc<crate::resident_present::ResidentGuestImage>>,
+        sampler: Option<TextureSampler>,
+    ) -> Option<egui::TextureId> {
+        let key = (
+            Arc::as_ptr(source?) as usize,
+            sampler.unwrap_or(TextureSampler::LEGACY),
+        );
+        self.resident.get(&key).map(|binding| binding.id)
+    }
+
     pub(crate) fn id(
         &self,
         source: &Arc<Texture>,
@@ -238,6 +298,7 @@ mod tests {
                 min: TextureFilter::Nearest,
                 mag: TextureFilter::Nearest,
             }),
+            resident: None,
             additive: false,
         };
         let scene = SceneNode::Surface {

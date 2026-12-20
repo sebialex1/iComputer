@@ -4288,3 +4288,10 @@ mod tests {
         );
     }
 }
+
+/// Bind an optional surface-compatible Vulkan producer only to the live guest worker.
+pub fn set_live_resident_gpu(
+    presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
+) {
+    gles::set_live_resident_gpu(presenter);
+}

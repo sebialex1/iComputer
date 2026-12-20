@@ -273,6 +273,7 @@ mod tests {
                         })
                         .collect(),
                     texture: None,
+                    resident: None,
                     additive: false,
                     sampler: None,
                 }]),

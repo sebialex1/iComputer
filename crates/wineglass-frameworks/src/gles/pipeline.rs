@@ -81,6 +81,66 @@ impl Program {
     }
 }
 
+fn sampled_uv_effects_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("WINEGLASS_EXPERIMENTAL_SAMPLED_UV_EFFECTS")
+            .is_some_and(|value| value == "1")
+    })
+}
+
+fn shock_line(program: &Program) -> Option<super::offscreen::ShockLine> {
+    let v = |name| match program.uniform(name) {
+        Some(UniformValue::Floats(v))
+            if v.len() == 1 && v[0].is_finite() && v[0].abs() <= 4096. =>
+        {
+            Some(v[0])
+        }
+        None => Some(0.),
+        _ => None,
+    };
+    let pair = |name| match program.uniform(name) {
+        Some(UniformValue::Floats(v))
+            if v.len() == 2 && v.iter().all(|x| x.is_finite() && x.abs() <= 4096.) =>
+        {
+            Some([v[0], v[1]])
+        }
+        None => Some([0.; 2]),
+        _ => None,
+    };
+    let boolean = |name| match program.uniform(name) {
+        None => Some(false),
+        Some(UniformValue::Int(i)) => Some(*i != 0),
+        Some(UniformValue::Floats(v)) if v.as_slice() == [0.] => Some(false),
+        Some(UniformValue::Floats(v)) if v.as_slice() == [1.] => Some(true),
+        _ => None,
+    };
+    let edges = [
+        v("_shockLineTime1")?,
+        v("_shockLineTime2")?,
+        v("_shockLineTime3")?,
+        v("_shockLineTime4")?,
+    ];
+    if edges[1] == edges[0] || edges[3] == edges[2] {
+        return None;
+    }
+    Some(super::offscreen::ShockLine {
+        time: v("_shockLineTime")?,
+        edges,
+        waves: v("_shockLineWaves")?,
+        strength: pair("_shockLineStrength")?,
+        center: v("_shockLineCenter")?,
+        max_distance: v("_shockLineMaxDistVal")?,
+        axis_y: boolean("_shockLineAxis")?,
+        dual: boolean("_shockLineDual")?,
+        reverse: boolean("_shockLineDirection")?,
+        scale_inv: pair("_textureScaleInv")?,
+        aspect: v("_screenAspect")?,
+        aspect_inv: v("_screenAspectInv")?,
+    })
+}
+
 fn neutral_mesh(vs: &str, fs: &str, attrs: &HashMap<u32, String>) -> Option<NeutralMesh> {
     let proof = semantic_neutral::prove(fs)?;
     // The proof guarantees this exact control-free shader in its accepted
@@ -119,6 +179,9 @@ pub(super) struct MeshForDraw {
     pub(super) color: DrawColor,
     pub(super) texture: Option<(usize, u32)>,
     pub(super) matrix: Option<[f32; 16]>,
+    pub(super) shock_line: Option<super::offscreen::ShockLine>,
+    pub(super) chromatic: [f32; 2],
+    pub(super) invert_color: [f32; 3],
 }
 
 impl Pipeline {
@@ -140,6 +203,7 @@ impl Pipeline {
         &self,
         selector: &str,
         framebuffer: u32,
+        draw_reason: &'static str,
         texture: impl FnMut(u32) -> (u32, Option<[usize; 2]>),
     ) {
         let Some(program) = self.programs.get(&self.current) else {
@@ -161,6 +225,7 @@ impl Pipeline {
             fragment.source_text(),
             selector,
             framebuffer,
+            draw_reason,
             texture,
         );
     }
@@ -173,6 +238,9 @@ impl Pipeline {
         if !program.linked {
             return Err("current GLES program was not linked");
         }
+        let mut wave = None;
+        let mut chromatic = [0.; 2];
+        let mut invert_color = [0.; 3];
         let plan = if let Some(plan) = &program.mesh {
             plan
         } else if let Some(neutral) = &program.neutral_mesh {
@@ -180,7 +248,51 @@ impl Pipeline {
                 .proof
                 .neutral(|name, boolean, lanes| program.neutral_guard_value(name, boolean, lanes))
             {
-                return Err("shader effect is active or its neutral state could not be proven");
+                if !sampled_uv_effects_enabled() {
+                    return Err("shader effect is active or its neutral state could not be proven");
+                }
+                if !neutral.proof.uv_effects_supported(|name, boolean, lanes| {
+                    program.neutral_guard_value(name, boolean, lanes)
+                }) {
+                    return Err("shader effect is active or its neutral state could not be proven");
+                }
+                if neutral.proof.has_shock_line() {
+                    let active = match program.uniform("_shockLineTime") {
+                        None => false,
+                        Some(UniformValue::Floats(v)) if v.len() == 1 => v[0] != 0.,
+                        _ => return Err("invalid shock-line time"),
+                    };
+                    if active {
+                        wave = Some(shock_line(program).ok_or("invalid shock-line uniforms")?);
+                    }
+                }
+                if neutral.proof.has_invert_color() {
+                    match program.uniform("_invertColorValue") {
+                        None => {}
+                        Some(UniformValue::Floats(v))
+                            if v.len() == 4 && v.iter().all(|x| x.is_finite()) && v[3] <= 0. => {}
+                        Some(UniformValue::Floats(v))
+                            if v.len() == 4 && v.iter().all(|x| (0. ..=1.).contains(x)) =>
+                        {
+                            invert_color.copy_from_slice(&v[..3]);
+                        }
+                        _ => return Err("unsupported invert color uniform"),
+                    }
+                }
+                if neutral.proof.has_chromatic() {
+                    for (axis, name) in ["_chromaticXOff", "_chromaticYOff"].into_iter().enumerate()
+                    {
+                        chromatic[axis] = match program.uniform(name) {
+                            None => 0.,
+                            Some(UniformValue::Floats(v))
+                                if v.len() == 1 && v[0].is_finite() && v[0].abs() <= 1. =>
+                            {
+                                v[0]
+                            }
+                            _ => return Err("invalid chromatic offset"),
+                        };
+                    }
+                }
             }
             &neutral.plan
         } else {
@@ -240,6 +352,9 @@ impl Pipeline {
             color,
             texture,
             matrix,
+            shock_line: wave,
+            chromatic,
+            invert_color,
         })
     }
 }

@@ -1059,6 +1059,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     } else {
                         None
                     };
+                    let resident_window =
+                        std::env::var_os("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT")
+                            .is_some_and(|value| value == "1");
                     loop {
                         let closing = worker_shutdown.deadline().is_some();
 
@@ -1090,6 +1093,14 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                 (fw_worker.lock().unwrap().next_display_callbacks(time), 0)
                             };
                             let needs_frame = !callbacks.is_empty();
+                            if needs_frame && resident_window {
+                                wineglass_frameworks::set_live_resident_gpu(
+                                    worker_frames
+                                        .as_ref()
+                                        .and_then(|frames| frames.present_gpu()),
+                                );
+                            }
+
                             if needs_frame && profile_slow_callbacks {
                                 machine.begin_display_callback_profile();
                             }
