@@ -141,7 +141,7 @@ pub struct TimerPoll {
 }
 
 /// The timer table.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Timers {
     entries: std::collections::BTreeMap<u64, Timer>,
     /// Latest session time reported by the driver. Timers created between two
@@ -206,11 +206,7 @@ impl Timers {
             interval,
             tolerance: 0.0,
             next_fire: self.now + interval,
-            run_loop: if spec.scheduled {
-                Some(0)
-            } else {
-                None
-            },
+            run_loop: if spec.scheduled { Some(0) } else { None },
             mode: 0,
         };
         self.entries.insert(id, timer);
@@ -413,9 +409,7 @@ impl Timers {
             n.min(ranked.len())
         );
         for (i, (name, calls)) in ranked.iter().take(n).enumerate() {
-            out.push_str(&format!(
-                "\n  #{i} {name} calls={calls} impact={calls}"
-            ));
+            out.push_str(&format!("\n  #{i} {name} calls={calls} impact={calls}"));
         }
         out
     }
@@ -451,7 +445,13 @@ mod tests {
         assert!(timers.is_valid(0x20));
         assert_eq!(timers.fire_date(0x20), Some(10.5));
         assert_eq!(timers.poll(10.4).fired.len(), 0);
-        assert_eq!(timers.poll(10.5), TimerPoll { fired: vec![0x20], coalesced: 0 });
+        assert_eq!(
+            timers.poll(10.5),
+            TimerPoll {
+                fired: vec![0x20],
+                coalesced: 0
+            }
+        );
 
         assert!(timers.insert(0x28, spec(0.5, false, false)));
         assert!(timers.is_valid(0x28));
@@ -592,7 +592,9 @@ mod tests {
         assert!(first.contains("calls=1"));
         // Repeated hits stay quiet until the re-log threshold.
         for _ in 0..10 {
-            assert!(timers.note_missing("+timerWithTimeInterval:repeats:block:").is_none());
+            assert!(timers
+                .note_missing("+timerWithTimeInterval:repeats:block:")
+                .is_none());
         }
         // A second, rarer symbol is ranked behind the first.
         let second = timers
@@ -606,8 +608,14 @@ mod tests {
         }
         let summary = timers.missing_summary(2);
         assert!(summary.contains("distinct=2"), "{summary}");
-        assert!(summary.contains("#0 +timerWithTimeInterval:repeats:block:"), "{summary}");
-        assert!(summary.contains("#1 +scheduledTimerWithTimeInterval:invocation:repeats:"), "{summary}");
+        assert!(
+            summary.contains("#0 +timerWithTimeInterval:repeats:block:"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("#1 +scheduledTimerWithTimeInterval:invocation:repeats:"),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -623,5 +631,102 @@ mod tests {
         assert!(!timers.insert(0x9999, spec(1.0, false, true)));
         assert_eq!(timers.dropped_full(), 1);
         assert!(!timers.is_valid(0x9999));
+    }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
+const NSTIMER_CLASS: &str = "NSTimer";
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if class != NSTIMER_CLASS {
+        return None;
+    }
+    let scheduled = match name {
+        "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:" => true,
+        "timerWithTimeInterval:target:selector:userInfo:repeats:" => false,
+        _ => return None,
+    };
+    let selector = g
+        .objc
+        .selector_name(a.args[3])
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    g.timers.note_time(wineglass_host::unix_time_f64());
+    let id = g.objc.alloc_object(NSTIMER_CLASS);
+    let spec = TimerSpec {
+        target: a.args[2],
+        selector,
+        user_info: a.args[4],
+        interval: f64::from_bits(a.fp[0]),
+        repeats: a.args[5] != 0,
+        scheduled,
+    };
+    if g.timers.insert(id, spec) {
+        Some(StubOutcome::Return(id))
+    } else {
+        Some(StubOutcome::Return(0))
+    }
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(receiver) != Some(NSTIMER_CLASS) {
+        return None;
+    }
+    if sel == "init" {
+        return Some(StubOutcome::Return(receiver));
+    }
+    if !g.timers.contains(receiver) {
+        return None;
+    }
+    match sel {
+        "invalidate" => {
+            g.timers.invalidate(receiver);
+            Some(StubOutcome::Return(0))
+        }
+        "isValid" => Some(StubOutcome::Return(u64::from(g.timers.is_valid(receiver)))),
+        "fireDate" => {
+            let when = g.timers.fire_date(receiver).unwrap_or(0.0);
+            let id = g.objc.alloc_object("NSDate");
+            g.dates.insert(id, when);
+            Some(StubOutcome::Return(id))
+        }
+        "setFireDate:" => {
+            if let Some(when) = g.dates.get(&a.args[2]).copied() {
+                let _ = g.timers.set_fire_date(receiver, when);
+            }
+            Some(StubOutcome::Return(0))
+        }
+        "timeInterval" => Some(StubOutcome::ReturnFloat(
+            g.timers.time_interval(receiver).unwrap_or(0.0).to_bits(),
+        )),
+        "tolerance" => Some(StubOutcome::ReturnFloat(
+            g.timers.tolerance(receiver).unwrap_or(0.0).to_bits(),
+        )),
+        "setTolerance:" => {
+            let _ = g.timers.set_tolerance(receiver, f64::from_bits(a.fp[0]));
+            Some(StubOutcome::Return(0))
+        }
+        "userInfo" => Some(StubOutcome::Return(
+            g.timers.user_info(receiver).unwrap_or(0),
+        )),
+        "fire" => {
+            let _ = g.timers.fire(receiver);
+            Some(StubOutcome::Return(0))
+        }
+        _ => None,
     }
 }

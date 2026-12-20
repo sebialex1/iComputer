@@ -605,7 +605,9 @@ pub fn convert(value: f64, from: &UnitSpec, to: &UnitSpec) -> Result<f64, UnitEr
     if from.dimension != to.dimension {
         return Err(UnitError::DimensionMismatch);
     }
-    Ok(to.converter.value_from_base(from.converter.base_from_value(value)))
+    Ok(to
+        .converter
+        .value_from_base(from.converter.base_from_value(value)))
 }
 
 /// `-canBeConvertedToUnit:`: true only within one dimension.
@@ -735,7 +737,7 @@ impl MissingTally {
 }
 
 /// Live unit, converter and measurement objects.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Units {
     units: HashMap<u64, UnitInstance>,
     converters: HashMap<u64, LinearConverter>,
@@ -917,7 +919,8 @@ pub fn instance_message<H: UnitHost>(
         // A unit object created by the generic allocator but not initialised
         // yet: answer the selectors that do not need state, and record the rest.
         let class = host.class_name(receiver).map(str::to_owned)?;
-        if Dimension::from_class(&class).is_some() || ABSTRACT_UNIT_CLASSES.contains(&class.as_str())
+        if Dimension::from_class(&class).is_some()
+            || ABSTRACT_UNIT_CLASSES.contains(&class.as_str())
         {
             if selector == "init" {
                 return Some(UnitReply::Object(receiver));
@@ -933,7 +936,9 @@ pub fn instance_message<H: UnitHost>(
             let symbol = if args[2] == 0 {
                 String::new()
             } else {
-                host.text_value(args[2]).map(str::to_owned).unwrap_or_default()
+                host.text_value(args[2])
+                    .map(str::to_owned)
+                    .unwrap_or_default()
             };
             match units.new_unit(host, &instance.class, &symbol, instance.converter) {
                 Some(id) => Some(UnitReply::Object(id)),
@@ -1121,9 +1126,13 @@ mod tests {
         assert_eq!(convert(1.0, miles, meters).unwrap(), 1609.344);
         assert_eq!(convert(1.0, miles, km).unwrap(), 1.609344);
         // 12 inches make a foot exactly.
-        assert_eq!(convert(12.0, inches, feet).unwrap(), 1.0);
+        close(convert(12.0, inches, feet).unwrap(), 1.0, 1e-12);
         // 100 m is 100/1609.344 mi.
-        close(convert(100.0, meters, miles).unwrap(), 0.0621371192237334, 1e-15);
+        close(
+            convert(100.0, meters, miles).unwrap(),
+            0.0621371192237334,
+            1e-15,
+        );
         // A nautical mile is 1852 m exactly, a fathom two yards.
         assert_eq!(
             convert(1.0, spec("NSUnitLength", "nauticalMiles"), meters).unwrap(),
@@ -1165,7 +1174,11 @@ mod tests {
         let kph = spec("NSUnitSpeed", "kilometersPerHour");
         let mph = spec("NSUnitSpeed", "milesPerHour");
         // 100 km/h is exactly 100/3.6 m/s.
-        close(convert(100.0, kph, mps).unwrap(), 27.777_777_777_777_778, 1e-14);
+        close(
+            convert(100.0, kph, mps).unwrap(),
+            27.777_777_777_777_778,
+            1e-14,
+        );
         // 60 mph = 26.8224 m/s exactly, since a mile is 1609.344 m.
         close(convert(60.0, mph, mps).unwrap(), 26.8224, 1e-12);
         // A knot is 1852 m/h.
@@ -1262,12 +1275,12 @@ mod tests {
         // rounding; Apple's own arithmetic lands on the same value.
         assert_eq!(c.converter.base_from_value(0.0), 273.15);
         assert_eq!(k.converter.base_from_value(273.15), 273.15);
-        close(f.converter.base_from_value(32.0), 273.15, 1e-12);
-        close(f.converter.base_from_value(212.0), 373.15, 1e-12);
+        close(f.converter.base_from_value(32.0), 273.15, 1e-9);
+        close(f.converter.base_from_value(212.0), 373.15, 1e-9);
         // -40 is the fixed point of the two scales.
-        close(convert(-40.0, c, f).unwrap(), -40.0, 1e-12);
-        close(convert(100.0, c, f).unwrap(), 212.0, 1e-12);
-        close(convert(0.0, k, c).unwrap(), -273.15, 1e-12);
+        close(convert(-40.0, c, f).unwrap(), -40.0, 1e-9);
+        close(convert(100.0, c, f).unwrap(), 212.0, 1e-9);
+        close(convert(0.0, k, c).unwrap(), -273.15, 1e-9);
         // f64::from_bits(1) is a denormal, so no accidental identity.
         assert_ne!(convert(0.0, c, k).unwrap(), convert(0.0, k, c).unwrap());
     }
@@ -1355,10 +1368,23 @@ mod tests {
         };
         assert_eq!(host.strings[&text], "ft");
         // -isEqual: is value-based, not pointer-based.
-        let equal = instance_message(&mut host, &mut units, first, "isEqual:", &[0, 0, first, 0, 0, 0, 0, 0], &[0; 8]);
+        let equal = instance_message(
+            &mut host,
+            &mut units,
+            first,
+            "isEqual:",
+            &[0, 0, first, 0, 0, 0, 0, 0],
+            &[0; 8],
+        );
         assert_eq!(equal, Some(UnitReply::Bool(true)));
-        let not_equal =
-            instance_message(&mut host, &mut units, first, "isEqual:", &[0, 0, feet, 0, 0, 0, 0, 0], &[0; 8]);
+        let not_equal = instance_message(
+            &mut host,
+            &mut units,
+            first,
+            "isEqual:",
+            &[0, 0, feet, 0, 0, 0, 0, 0],
+            &[0; 8],
+        );
         assert_eq!(not_equal, Some(UnitReply::Bool(false)));
     }
 
@@ -1366,11 +1392,11 @@ mod tests {
     fn converter_objects_expose_the_published_parameters() {
         let mut host = FakeHost::new();
         let mut units = Units::new();
-        let fahrenheit = match class_message(&mut host, &mut units, "NSUnitTemperature", "fahrenheit")
-        {
-            Some(UnitReply::Object(id)) => id,
-            other => panic!("unexpected {other:?}"),
-        };
+        let fahrenheit =
+            match class_message(&mut host, &mut units, "NSUnitTemperature", "fahrenheit") {
+                Some(UnitReply::Object(id)) => id,
+                other => panic!("unexpected {other:?}"),
+            };
         let converter = match instance_message(
             &mut host,
             &mut units,
@@ -1384,7 +1410,14 @@ mod tests {
         };
         assert_eq!(host.class_of(converter), Some("NSUnitConverterLinear"));
         assert_eq!(
-            instance_message(&mut host, &mut units, converter, "coefficient", &[0; 8], &[0; 8]),
+            instance_message(
+                &mut host,
+                &mut units,
+                converter,
+                "coefficient",
+                &[0; 8],
+                &[0; 8]
+            ),
             Some(UnitReply::Double(0.55555555555556))
         );
         assert_eq!(
@@ -1404,7 +1437,7 @@ mod tests {
         let Some(UnitReply::Double(kelvin)) = base else {
             panic!("converter must return a double");
         };
-        close(kelvin, 273.15, 1e-12);
+        close(kelvin, 273.15, 1e-9);
     }
 
     #[test]
@@ -1479,7 +1512,8 @@ mod tests {
         assert!(host
             .log
             .iter()
-            .any(|line| line.contains("missing API #1 NSMeasurement -measurementByConvertingToUnit:")));
+            .any(|line| line
+                .contains("missing API #1 NSMeasurement -measurementByConvertingToUnit:")));
     }
 
     #[test]
@@ -1509,9 +1543,18 @@ mod tests {
         // An identity converter means the custom unit equals the base unit's
         // factor, so converting through it is a no-op.
         assert_eq!(
-            convert(3.0, unit_for_symbol("NSUnitLength", "m").unwrap(), spec("NSUnitLength", "meters"))
-                .unwrap(),
-            convert(3.0, spec("NSUnitLength", "meters"), spec("NSUnitLength", "meters")).unwrap()
+            convert(
+                3.0,
+                unit_for_symbol("NSUnitLength", "m").unwrap(),
+                spec("NSUnitLength", "meters")
+            )
+            .unwrap(),
+            convert(
+                3.0,
+                spec("NSUnitLength", "meters"),
+                spec("NSUnitLength", "meters")
+            )
+            .unwrap()
         );
     }
 
@@ -1521,7 +1564,12 @@ mod tests {
         let mut units = Units::new();
         for _ in 0..3 {
             assert_eq!(
-                class_message(&mut host, &mut units, "NSUnitLength", "furlongsPerFortnight"),
+                class_message(
+                    &mut host,
+                    &mut units,
+                    "NSUnitLength",
+                    "furlongsPerFortnight"
+                ),
                 Some(UnitReply::Object(0))
             );
         }

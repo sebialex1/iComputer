@@ -61,7 +61,9 @@ mod foundation_nsstream_pair;
 mod foundation_nstask_refusal_path;
 mod foundation_nsthread;
 mod foundation_nsthread_detachnewthread;
+mod foundation_nstimer;
 mod foundation_nstimezone;
+mod foundation_nsunit;
 mod foundation_nsurlconnection_legacy;
 mod foundation_nsurlqueryitem;
 mod foundation_nsurlrequest_mutable_copy;
@@ -370,6 +372,8 @@ pub struct FrameworkState {
     map_tables: HashMap<u64, Arc<Mutex<foundation_nsmaptable::Table>>>,
     hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
     stream_pairs: foundation_nsstream_pair::Pairs,
+    timers: foundation_nstimer::Timers,
+    units: foundation_nsunit::Units,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -1230,6 +1234,34 @@ impl foundation_nscountedset::CountedSetHost for CountedSetCtx<'_> {
     }
 }
 
+/// Disjoint borrows of the framework fields `NSUnit`/`NSMeasurement` need.
+struct UnitCtx<'a> {
+    objc: &'a mut ObjcRuntime,
+    strings: &'a mut HashMap<u64, String>,
+    log: &'a mut Vec<String>,
+}
+
+impl foundation_nsunit::UnitHost for UnitCtx<'_> {
+    fn class_name(&self, object: u64) -> Option<&str> {
+        self.objc.object_class(object)
+    }
+    fn text_value(&self, object: u64) -> Option<&str> {
+        self.strings.get(&object).map(String::as_str)
+    }
+    fn alloc_object(&mut self, class_name: &str) -> u64 {
+        self.objc.alloc_object(class_name)
+    }
+    fn alloc_string(&mut self, text: &str) -> u64 {
+        let id = self.objc.alloc_object("NSString");
+        self.strings.insert(id, text.to_string());
+        id
+    }
+    fn log(&mut self, message: &str) {
+        eprintln!("[wineglass:nsunit] {message}");
+        self.log.push(message.to_string());
+    }
+}
+
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     {
         let st = state.clone();
@@ -1932,6 +1964,40 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nstimer::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    {
+                        let FrameworkState {
+                            objc,
+                            strings,
+                            log,
+                            units,
+                            ..
+                        } = &mut *g;
+                        let mut ctx = UnitCtx {
+                            objc,
+                            strings,
+                            log,
+                        };
+                        if let Some(reply) =
+                            foundation_nsunit::class_message(&mut ctx, units, &cls_name, &sel_name)
+                        {
+                            return match reply {
+                                foundation_nsunit::UnitReply::Object(id) => {
+                                    StubOutcome::Return(id)
+                                }
+                                foundation_nsunit::UnitReply::Bool(b) => {
+                                    StubOutcome::Return(u64::from(b))
+                                }
+                                foundation_nsunit::UnitReply::Double(v) => {
+                                    StubOutcome::ReturnFloat(v.to_bits())
+                                }
+                            };
+                        }
+                    }
                     if let Some(result) = foundation_nsmaptable::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -2380,6 +2446,43 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     &mut g, receiver, &sel_name, a,
                 ) {
                     return result;
+                }
+                if let Some(result) = foundation_nstimer::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                {
+                    let FrameworkState {
+                        objc,
+                        strings,
+                        log,
+                        units,
+                        ..
+                    } = &mut *g;
+                    let mut ctx = UnitCtx {
+                        objc,
+                        strings,
+                        log,
+                    };
+                    if let Some(reply) = foundation_nsunit::instance_message(
+                        &mut ctx,
+                        units,
+                        receiver,
+                        &sel_name,
+                        &a.args,
+                        &a.fp,
+                    ) {
+                        return match reply {
+                            foundation_nsunit::UnitReply::Object(id) => StubOutcome::Return(id),
+                            foundation_nsunit::UnitReply::Bool(b) => {
+                                StubOutcome::Return(u64::from(b))
+                            }
+                            foundation_nsunit::UnitReply::Double(v) => {
+                                StubOutcome::ReturnFloat(v.to_bits())
+                            }
+                        };
+                    }
                 }
                 if let Some(result) = foundation_nsmaptable::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
