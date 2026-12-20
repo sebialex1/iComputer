@@ -193,19 +193,19 @@ mod tests {
             id: "org.example.fixture".into(),
             root: "this-host-path-must-never-be-opened".into(),
             files: [
-                ("Info.plist".into(), vec![]),
-                ("art/ui/icon.png".into(), vec![1]),
-                ("art/ui/empty-file".into(), vec![]),
-                ("artistry/not-in-art".into(), vec![2]),
+                ("Info.plist".into(), Arc::new(vec![])),
+                ("art/ui/icon.png".into(), Arc::new(vec![1])),
+                ("art/ui/empty-file".into(), Arc::new(vec![])),
+                ("artistry/not-in-art".into(), Arc::new(vec![2])),
             ]
             .into_iter()
             .collect(),
         }
     }
 
-    fn args(receiver: u64, path: u64, is_dir: u64) -> StubArgs {
+    fn args(receiver: u64, path: u64, is_dir: u64) -> StubArgs<'static> {
         StubArgs {
-            name: "objc_msgSend".into(),
+            name: "objc_msgSend",
             args: [receiver, 0, path, is_dir, 0, 0, 0, 0],
             fp: [0; 8],
             call_site: 0,

@@ -331,13 +331,13 @@ mod tests {
     const SOLO: u64 = BASE + 0x80;
     const RECORD: u64 = BASE + 0x90;
 
-    fn fixture() -> (FrameworkState, GuestMemory, StubArgs) {
+    fn fixture() -> (FrameworkState, GuestMemory, StubArgs<'static>) {
         let mut g = FrameworkState::new();
         register_class(&mut g.objc);
         let mut mem = GuestMemory::new();
         mem.map_region(BASE, 0x1000);
         let a = StubArgs {
-            name: "objc_msgSend".to_owned(),
+            name: "objc_msgSend",
             args: [0; 8],
             fp: [0; 8],
             call_site: 0,

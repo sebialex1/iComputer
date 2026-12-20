@@ -266,9 +266,9 @@ mod tests {
     use std::sync::Arc;
     use wineglass_runtime::stubs::StubArgs;
 
-    fn args(x2: u64, x3: u64) -> StubArgs {
+    fn args(x2: u64, x3: u64) -> StubArgs<'static> {
         StubArgs {
-            name: "objc_msgSend".into(),
+            name: "objc_msgSend",
             args: [0, 0, x2, x3, 0, 0, 0, 0],
             fp: [0; 8],
             call_site: 0,

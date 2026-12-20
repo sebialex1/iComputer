@@ -42,8 +42,8 @@ extern "C" {
 }
 
 #[derive(Debug, Clone)]
-pub struct StubArgs {
-    pub name: String,
+pub struct StubArgs<'a> {
+    pub name: &'a str,
     pub args: [u64; 8],
     /// Scalar FP/SIMD argument registers d0..d7 (raw 64-bit bits).
     pub fp: [u64; 8],
@@ -105,13 +105,15 @@ pub enum StubOutcome {
 }
 
 pub type StubHandler = std::sync::Arc<
-    std::sync::Mutex<dyn FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send>,
+    std::sync::Mutex<
+        dyn FnMut(&StubArgs<'_>, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send,
+    >,
 >;
 
 /// Wrap a closure as a shareable stub handler.
 pub fn stub_handler<F>(f: F) -> StubHandler
 where
-    F: FnMut(&StubArgs, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send + 'static,
+    F: FnMut(&StubArgs<'_>, &mut GuestMemory, &mut Vec<u8>) -> StubOutcome + Send + 'static,
 {
     std::sync::Arc::new(std::sync::Mutex::new(f))
 }
@@ -215,32 +217,25 @@ impl StubRegistry {
     }
 
     pub fn has_handler(&self, name: &str) -> bool {
-        if self.handlers.contains_key(name) {
-            return true;
-        }
-        let stripped = name.strip_prefix('_').unwrap_or(name);
-        if self.handlers.contains_key(stripped) {
-            return true;
-        }
-        let underscored = format!("_{stripped}");
-        self.handlers.contains_key(&underscored)
+        Self::get_handler(&self.handlers, name).is_some()
     }
 
     /// Clone a registered import handler for a compatibility layer that needs
     /// to wrap an existing scoped service (e.g. bundle descriptors and sockets).
     pub fn registered_handler(&self, name: &str) -> Option<StubHandler> {
-        self.get_handler(name)
+        Self::get_handler(&self.handlers, name).cloned()
     }
-    fn get_handler(&self, name: &str) -> Option<StubHandler> {
-        if let Some(h) = self.handlers.get(name) {
-            return Some(h.clone());
+    fn get_handler<'a>(
+        handlers: &'a HashMap<String, StubHandler>,
+        name: &str,
+    ) -> Option<&'a StubHandler> {
+        if let Some(h) = handlers.get(name) {
+            return Some(h);
         }
-        let stripped = name.strip_prefix('_').unwrap_or(name);
-        if let Some(h) = self.handlers.get(stripped) {
-            return Some(h.clone());
+        match name.strip_prefix('_') {
+            Some(bare) => handlers.get(bare),
+            None => handlers.get(&format!("_{name}")),
         }
-        let underscored = format!("_{stripped}");
-        self.handlers.get(&underscored).cloned()
     }
 
     pub(crate) fn thread_startup_trace_enabled(&self) -> bool {
@@ -283,9 +278,9 @@ impl StubRegistry {
         memory: &mut GuestMemory,
     ) -> Option<StubOutcome> {
         self.log.record(name, args, call_site);
-        let handler = self.get_handler(name)?;
+        let handler = Self::get_handler(&self.handlers, name)?;
         let stub_args = StubArgs {
-            name: name.to_string(),
+            name,
             on_main_thread: self.on_main_thread,
             args,
             fp,
@@ -746,8 +741,7 @@ impl StubRegistry {
             "memcpy",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
-                let data = mem.read_bytes(src, n).unwrap_or_default();
-                let _ = mem.write_bytes(dst, &data);
+                let _ = mem.move_bytes(dst, src, n);
                 StubOutcome::Return(dst)
             }),
         );
@@ -755,8 +749,7 @@ impl StubRegistry {
             "memmove",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
-                let data = mem.read_bytes(src, n).unwrap_or_default();
-                let _ = mem.write_bytes(dst, &data);
+                let _ = mem.move_bytes(dst, src, n);
                 StubOutcome::Return(dst)
             }),
         );
@@ -802,17 +795,13 @@ impl StubRegistry {
         self.register(
             "memcmp",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let (p, q, n) = (a.args[0], a.args[1], a.args[2] as usize);
-                let x = mem.read_bytes(p, n).unwrap_or_default();
-                let y = mem.read_bytes(q, n).unwrap_or_default();
-                let mut r: i64 = 0;
-                for i in 0..n.min(x.len()).min(y.len()) {
-                    if x[i] != y[i] {
-                        r = x[i] as i64 - y[i] as i64;
-                        break;
-                    }
+                match mem.compare_bytes(a.args[0], a.args[1], a.args[2]) {
+                    Ok(value) => StubOutcome::Return(i64::from(value) as u64),
+                    Err(_) => StubOutcome::ReturnWithErrno {
+                        value: u64::MAX,
+                        errno: 14,
+                    },
                 }
-                StubOutcome::Return(r as u64)
             }),
         );
         self.register(
@@ -1433,7 +1422,11 @@ pub const HEAP_SIZE: u64 = 0x1000_0000; // 256 MiB of sparse guest address space
 
 pub struct HeapState {
     bump: u64,
-    freed: Vec<(u64, u64)>,
+    freed: std::collections::VecDeque<(u64, u64)>,
+    // May be stale above the true maximum; never lower. Tighten after a miss.
+    free_upper_bound: u64,
+    #[cfg(test)]
+    free_probes: u64,
     live: std::collections::HashMap<u64, u64>,
 }
 impl HeapState {
@@ -1441,22 +1434,51 @@ impl HeapState {
         Self {
             // Keep general allocations clear of framework metadata and objects.
             bump: HEAP_BASE + 0x10_0000,
-            freed: Vec::new(),
+            freed: std::collections::VecDeque::new(),
+            free_upper_bound: 0,
+            #[cfg(test)]
+            free_probes: 0,
             live: std::collections::HashMap::new(),
         }
     }
     fn round16(n: u64) -> u64 {
         ((n.max(1)) + 15) & !15u64
     }
+    fn push_free(&mut self, ptr: u64, size: u64) {
+        self.free_upper_bound = self.free_upper_bound.max(size);
+        self.freed.push_back((ptr, size));
+    }
+
+    fn first_fit(&mut self, want: u64) -> Option<usize> {
+        if self.free_upper_bound < want {
+            return None;
+        }
+        let mut largest = 0;
+        #[cfg(test)]
+        let probes = &mut self.free_probes;
+        let pos = self.freed.iter().position(|&(_, size)| {
+            #[cfg(test)]
+            {
+                *probes += 1;
+            }
+            largest = largest.max(size);
+            size >= want
+        });
+        if pos.is_none() {
+            self.free_upper_bound = largest;
+        }
+        pos
+    }
+
     pub fn alloc(&mut self, size: u64) -> u64 {
         if size > HEAP_SIZE {
             return 0;
         }
         let want = Self::round16(size);
-        if let Some(pos) = self.freed.iter().position(|(_, sz)| *sz >= want) {
-            let (ptr, sz) = self.freed.remove(pos);
+        if let Some(pos) = self.first_fit(want) {
+            let (ptr, sz) = self.freed.remove(pos).expect("first-fit index");
             if sz > want + 16 {
-                self.freed.push((ptr + want, sz - want));
+                self.push_free(ptr + want, sz - want);
             }
             self.live.insert(ptr, size);
             return ptr;
@@ -1474,7 +1496,7 @@ impl HeapState {
     }
     pub fn free(&mut self, ptr: u64) {
         if let Some(sz) = self.live.remove(&ptr) {
-            self.freed.push((ptr, Self::round16(sz)));
+            self.push_free(ptr, Self::round16(sz));
         }
     }
 }
@@ -1484,18 +1506,44 @@ impl Default for HeapState {
     }
 }
 
-fn guest_strlen(mem: &GuestMemory, ptr: u64) -> Option<u64> {
-    let mut n: u64 = 0;
-    loop {
-        if n > 1_000_000 {
-            return None;
-        }
-        let b = mem.read_bytes(ptr + n, 1).ok()?[0];
-        if b == 0 {
-            return Some(n);
-        }
-        n += 1;
+#[cfg(test)]
+#[test]
+fn heap_first_fit_keeps_free_order_and_skips_repeated_impossible_scans() {
+    let mut heap = HeapState::new();
+    let first = heap.alloc(16);
+    let largest = heap.alloc(128);
+    let second = heap.alloc(16);
+    let third = heap.alloc(16);
+    for ptr in [first, largest, second, third] {
+        heap.free(ptr);
     }
+    assert_eq!(heap.alloc(128), largest);
+    assert_eq!(heap.free_probes, 2);
+
+    // Stale 128-byte bound permits one scan, then shrinks to 16.
+    let before = heap.free_probes;
+    assert_ne!(heap.alloc(64), 0);
+    assert_eq!(heap.free_probes - before, 3);
+    let before = heap.free_probes;
+    for _ in 0..50 {
+        assert_ne!(heap.alloc(64), 0);
+    }
+    assert_eq!(heap.free_probes, before);
+
+    // Interior removals never change the first-fit order among remaining blocks.
+    assert_eq!(heap.alloc(16), first);
+    assert_eq!(heap.alloc(16), second);
+    assert_eq!(heap.alloc(16), third);
+
+    // Freeing a larger block raises the bound back to a useful value.
+    heap.free(largest);
+    assert_eq!(heap.alloc(32), largest);
+    assert_eq!(heap.alloc(32), largest + 32);
+}
+
+fn guest_strlen(mem: &GuestMemory, ptr: u64) -> Option<u64> {
+    // The limit is a maximum string length; include its possible terminator.
+    mem.find_nul(ptr, 1_000_001).ok().flatten()
 }
 fn guest_strcmp(mem: &GuestMemory, mut p: u64, mut q: u64) -> i64 {
     loop {
@@ -1725,6 +1773,77 @@ fn format_guest(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dispatch_borrows_call_name_and_resolves_current_handler_each_time() {
+        let mut registry = StubRegistry::new();
+        let mut memory = GuestMemory::new();
+        let name = String::from("_alias_probe");
+        let pointer = name.as_ptr() as usize;
+        let new_handler = |value| {
+            stub_handler(move |args, _, _| {
+                assert_eq!(args.name.as_ptr() as usize, pointer);
+                StubOutcome::Return(value)
+            })
+        };
+
+        registry.register("alias_probe", new_handler(1));
+        assert_eq!(
+            registry.dispatch(&name, [0; 8], 7, 0, 0, &mut memory),
+            Some(StubOutcome::Return(1))
+        );
+        registry.register("_alias_probe", new_handler(2));
+        assert_eq!(
+            registry.dispatch(&name, [1; 8], 8, 0, 0, &mut memory),
+            Some(StubOutcome::Return(2))
+        );
+        registry.register("_alias_probe", new_handler(3));
+        assert_eq!(
+            registry.dispatch(&name, [2; 8], 9, 0, 0, &mut memory),
+            Some(StubOutcome::Return(3))
+        );
+        assert_eq!(
+            registry.dispatch("_not_registered", [3; 8], 10, 0, 0, &mut memory),
+            None
+        );
+        let history = registry.log.snapshot();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].name, name);
+        assert_eq!(history[0].call_site, 7);
+        assert_eq!(history[2].args, [2; 8]);
+        assert_eq!(history[3].name, "_not_registered");
+    }
+
+    #[test]
+    fn memcmp_preserves_unsigned_order_and_rejects_unmapped_ranges() {
+        let mut r = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x3000);
+        mem.map_region(0x5000, 0x3000);
+        let mut call = |a, b, n, m: &mut GuestMemory| {
+            r.dispatch("_memcmp", [a, b, n, 0, 0, 0, 0, 0], 0, 0, 0, m)
+                .unwrap()
+        };
+        assert_eq!(call(0, 0, 0, &mut mem), StubOutcome::Return(0));
+        assert_eq!(call(0x1ffe, 0x5ffb, 6400, &mut mem), StubOutcome::Return(0));
+        mem.write_bytes(0x2001, &[250]).unwrap();
+        mem.write_bytes(0x5ffe, &[2]).unwrap();
+        assert_eq!(
+            call(0x1ffe, 0x5ffb, 6400, &mut mem),
+            StubOutcome::Return(248)
+        );
+        assert_eq!(
+            call(0x5ffb, 0x1ffe, 6400, &mut mem),
+            StubOutcome::Return((-248i64) as u64)
+        );
+        assert_eq!(
+            call(0x1ffe, 0x8000, 1, &mut mem),
+            StubOutcome::ReturnWithErrno {
+                value: u64::MAX,
+                errno: 14
+            }
+        );
+    }
+
     use super::*;
     use crate::memory::GuestMemory;
 
