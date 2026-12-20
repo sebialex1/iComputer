@@ -732,11 +732,15 @@ fn parse_response(input: &[u8]) -> Result<HttpResponse, NetworkError> {
         if body.len() > MAX_RESPONSE_BODY {
             return Err(io("HTTPS response exceeded byte limit"));
         }
-        return Ok(HttpResponse {
+        let mut response = HttpResponse {
             status_code: code,
             headers,
             body: body.to_vec(),
-        });
+        };
+        super::gzip_decode::decode_response(&mut response.headers, &mut response.body).map_err(
+            |error| NetworkError::Io(format!("invalid encoded HTTPS response: {error}")),
+        )?;
+        return Ok(response);
     }
     Err(io("too many informational HTTPS responses"))
 }

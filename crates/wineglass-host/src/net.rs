@@ -13,15 +13,19 @@ mod readiness;
 pub use readiness::TcpReady;
 mod tcp;
 pub use tcp::{BoundedTcp, DarwinNetError, TcpAccess, TcpFamily, TcpStatus, TCP_IO_MAX};
+mod body_bound;
+mod chunked;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 pub mod bounded_dns;
+pub mod gzip_decode;
 mod https;
 #[cfg(target_os = "android")]
 mod https_tls;
+pub mod ipv6_url;
 pub mod public_access;
 pub mod public_route;
 use std::time::Duration;
@@ -271,7 +275,12 @@ pub fn execute_http(
                 current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
                     loc.clone()
                 } else {
-                    format!("http://{}:{}{}", parsed.host, parsed.port, loc)
+                    format!(
+                        "http://{}:{}{}",
+                        crate::net::ipv6_url::bracket_host(&parsed.host),
+                        parsed.port,
+                        loc
+                    )
                 };
                 if resp.status_code == 303 {
                     method = "GET".into();
@@ -298,12 +307,7 @@ fn execute_plain_http(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let host_hdr =
-        if (url.scheme == "http" && url.port == 80) || (url.scheme == "https" && url.port == 443) {
-            url.host.clone()
-        } else {
-            format!("{}:{}", url.host, url.port)
-        };
+    let host_hdr = crate::net::ipv6_url::http_host_header(&url.scheme, &url.host, url.port);
     let mut wire = format!(
         "{method} {} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n",
         url.path_with_query()
@@ -324,10 +328,21 @@ fn execute_plain_http(
             .map_err(|e| NetworkError::Io(e.to_string()))?;
     }
 
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
+    let (head, leftover) = body_bound::read_head(&mut stream, body_bound::MAX_HEAD_BYTES)
         .map_err(|e| NetworkError::Io(e.to_string()))?;
+    let declared = body_bound::declared_length(&head);
+    let mut reader = std::io::Cursor::new(leftover).chain(&mut stream);
+    let bounded = body_bound::read_bounded(&mut reader, body_bound::MAX_BODY_BYTES, declared)
+        .map_err(|e| NetworkError::Io(e.to_string()))?;
+    if !bounded.deliverable() {
+        return Err(NetworkError::Io(
+            bounded
+                .fault()
+                .unwrap_or_else(|| "unusable response body".into()),
+        ));
+    }
+    let mut raw = head;
+    raw.extend_from_slice(bounded.bytes());
     parse_http_response(&raw)
 }
 
@@ -353,41 +368,22 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, NetworkError> {
     let body_raw = &raw[sep + 4..];
     let body = if headers
         .get("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false)
+        .is_some_and(|value| chunked::is_chunked(value))
     {
-        decode_chunked(body_raw)
+        chunked::decode(body_raw, chunked::DEFAULT_MAX_BODY)
+            .map_err(|error| NetworkError::Io(format!("malformed chunked HTTP response: {error}")))?
+            .body
     } else {
         body_raw.to_vec()
     };
-    Ok(HttpResponse {
+    let mut response = HttpResponse {
         status_code,
         headers,
         body,
-    })
-}
-
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let len_str = String::from_utf8_lossy(&data[..pos]);
-        let Ok(len) = usize::from_str_radix(len_str.trim(), 16) else {
-            break;
-        };
-        data = &data[pos + 2..];
-        if len == 0 || data.len() < len {
-            break;
-        }
-        out.extend_from_slice(&data[..len]);
-        data = &data[len..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    out
+    };
+    gzip_decode::decode_response(&mut response.headers, &mut response.body)
+        .map_err(|error| NetworkError::Io(format!("invalid encoded HTTP response: {error}")))?;
+    Ok(response)
 }
 
 /// Mediated guest BSD socket table.
