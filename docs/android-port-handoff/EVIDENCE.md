@@ -16,6 +16,36 @@ cd /home/mxxme/iComputer && cargo test --locked --workspace
 ```
 Result: exit 0. All reported suites finished `test result: ok`, no failures.
 
+## Signed APK built locally (structure verified)
+
+`scripts/build-apk.sh` produced
+`crates/wineglass-android/target/apk/wineglass-android-arm64-debug.apk`
+(146,125,286 bytes) with aapt2, d8, zipalign and apksigner — no Gradle.
+
+Verified independently by the orchestrator:
+
+```
+aapt2 dump badging wineglass-android-arm64-debug.apk
+  package: name='io.github.sebialex1.wineglass' versionCode='1' versionName='0.1.0'
+  sdkVersion:'26'
+  targetSdkVersion:'34'
+  application-label:'Wineglass'
+  launchable-activity: name='io.github.sebialex1.wineglass.WineglassActivity'
+
+apksigner verify --print-certs ...
+  Signer #1 certificate DN: CN=Wineglass Debug, O=Wineglass, C=US
+  (verify passed, no errors)
+
+unzip -l ...
+  146108320  lib/arm64-v8a/libwineglass_android.so
+       9212  classes.dex
+     2480  AndroidManifest.xml
+```
+
+Note: this APK was built at 16:31, before the 16:38 host fix that wired the
+import/clipboard/share actions into `platform.rs`, so it proves the packaging
+pipeline and APK structure, not the final code. The final artifact comes from CI.
+
 ## Android debug link (whole crate, after wiring import/clipboard/share)
 
 ```
