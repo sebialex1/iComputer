@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifest for the Wineglass APK.
+
+  The activity is a thin Java subclass of android.app.NativeActivity
+  (packaging/java) that owns the Storage Access Framework picker, the clipboard
+  and the share sheet. Everything else is native: the platform loads
+  lib/arm64-v8a/libwineglass_android.so through the android.app.lib_name
+  meta-data, which must match the shared library name without the "lib" prefix
+  and ".so" suffix, and calls into it with ANativeActivity_onCreate from the
+  android-activity crate.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.sebialex1.wineglass">
+
+    <application
+        android:label="Wineglass"
+        android:hasCode="true"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:theme="@style/WineglassTheme">
+
+        <activity
+            android:name="io.github.sebialex1.wineglass.WineglassActivity"
+            android:label="Wineglass"
+            android:exported="true"
+            android:configChanges="orientation|keyboard|keyboardHidden|navigation|screenLayout|screenSize|smallestScreenSize|uiMode|density"
+            android:launchMode="singleTask">
+
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="wineglass_android" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
