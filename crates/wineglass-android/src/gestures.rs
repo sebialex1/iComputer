@@ -6,6 +6,12 @@
 //! back-gesture from stealing edge touches. No recognizer is synthesised here.
 //! Pure logic (no Android types) so it is unit-testable on the desktop.
 
+/// The persisted, user-visible form of the exclusions below: which edges, and
+/// the dp geometry of the band. Declared here because the geometry it feeds is
+/// [`edge_exclusions`], and because the settings are only meaningful through it.
+#[path = "launcher/gesture_exclusion_settings.rs"]
+pub mod exclusion_settings;
+
 /// Android caps system-gesture exclusion at 200dp of height per edge.
 pub const MAX_EXCLUSION_DP: f32 = 200.0;
 
@@ -120,6 +126,80 @@ pub fn held_seconds(down_ns: i64, now_ns: i64) -> f64 {
     (now_ns - down_ns).max(0) as f64 / 1e9
 }
 
+/// The launcher's settings file, which is where the gesture choice lives: the
+/// same `launcher.json` the launcher writes, so there is one settings file and
+/// not a second place to look.
+pub const SETTINGS_FILE: &str = "launcher.json";
+
+/// The three fields of `launcher.json` this module reads. Unknown fields are
+/// ignored, so the rest of the launcher's preferences parse as usual.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct PersistedChoice {
+    /// `0` for no exclusion, `1` for both side edges.
+    gesture_edges: u8,
+    /// Width of the excluded strip along each chosen edge, in whole dp.
+    gesture_edge_dp: u16,
+    /// Height of the excluded band, in whole dp.
+    gesture_band_dp: u16,
+}
+
+/// The settings a persisted choice stands for. Whole dp on disk, because a
+/// slider does not need fractional dp and integral fields keep the settings
+/// comparable without an epsilon.
+pub fn settings_from_persisted(
+    edges: u8,
+    edge_dp: u16,
+    band_dp: u16,
+) -> exclusion_settings::GestureExclusionSettings {
+    exclusion_settings::GestureExclusionSettings {
+        edges: if edges == 1 {
+            exclusion_settings::Edges::Both
+        } else {
+            exclusion_settings::Edges::None
+        },
+        edge_dp: f32::from(edge_dp),
+        band_dp: f32::from(band_dp),
+    }
+}
+
+/// The gesture exclusion the user last saved, read from `launcher.json` in the
+/// app's files directory. No file, an unreadable file, a malformed file or a
+/// missing field all mean the default: exclusion off, which is what the build
+/// did before the setting existed.
+pub fn load_settings(files: &std::path::Path) -> exclusion_settings::GestureExclusionSettings {
+    let text = match std::fs::read_to_string(files.join(SETTINGS_FILE)) {
+        Ok(text) => text,
+        Err(_) => return exclusion_settings::GestureExclusionSettings::default(),
+    };
+    match serde_json::from_str::<PersistedChoice>(&text) {
+        Ok(choice) => settings_from_persisted(
+            choice.gesture_edges,
+            choice.gesture_edge_dp,
+            choice.gesture_band_dp,
+        ),
+        Err(_) => exclusion_settings::GestureExclusionSettings::default(),
+    }
+}
+
+/// The exclusion rects in pixels for a persisted settings value, which is the
+/// whole path from the user's choice to the numbers the platform takes: the
+/// settings decide whether there is anything to exclude and how much dp; this
+/// converts to pixels at the window's density and clamps to the platform limit.
+/// Empty when the user turned exclusion off, which is `setSystemGestureExclusionRects`
+/// being handed nothing rather than a band nobody asked for.
+pub fn exclusion_rects(
+    settings: &exclusion_settings::GestureExclusionSettings,
+    width: i32,
+    height: i32,
+    density: f32,
+) -> Vec<(i32, i32, i32, i32)> {
+    match settings.plan() {
+        Some(plan) => edge_exclusions(width, height, density, plan.edge_dp, plan.band_dp),
+        None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +254,54 @@ mod tests {
     fn long_press_uses_event_times() {
         assert!((held_seconds(1_000_000_000, 1_500_000_000) - 0.5).abs() < 1e-9);
         assert_eq!(held_seconds(5, 1), 0.0);
+    }
+
+    #[test]
+    fn persisted_edges_select_the_side_bands() {
+        // 0 is "off", which is the default the build had before the setting.
+        assert!(!settings_from_persisted(0, 24, 200).is_active());
+        let both = settings_from_persisted(1, 24, 200);
+        assert!(both.is_active());
+        assert!(both.edges.left() && both.edges.right());
+        assert_eq!(both.edge_dp, 24.0);
+        assert_eq!(both.band_dp, 200.0);
+        // An unknown value is off, not a guess at a third mode.
+        assert!(!settings_from_persisted(7, 24, 200).is_active());
+    }
+
+    #[test]
+    fn exclusion_rects_follow_the_settings_and_the_density() {
+        let off = settings_from_persisted(0, 24, 200);
+        assert!(exclusion_rects(&off, 1080, 2340, 3.0).is_empty());
+        let on = settings_from_persisted(1, 24, 200);
+        let rects = exclusion_rects(&on, 1080, 2340, 3.0);
+        assert_eq!(rects.len(), 2);
+        // 24dp at density 3 is 72 px, 200dp is 600 px, centred vertically.
+        assert_eq!(rects[0], (0, 870, 72, 1470));
+        assert_eq!(rects[1], (1008, 870, 1080, 1470));
+        // A window that has not been laid out yet has no rects to give.
+        assert!(exclusion_rects(&on, 0, 0, 3.0).is_empty());
+    }
+
+    #[test]
+    fn settings_are_read_back_from_the_launcher_file() {
+        let dir = std::env::temp_dir().join(format!("wg-gestures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // No file at all is the default: off.
+        assert!(!load_settings(&dir).is_active());
+        // The launcher's own file, with the other preferences alongside.
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"hidden":[],"accent":1,"gesture_edges":1,"gesture_edge_dp":18,"gesture_band_dp":120}"#,
+        )
+        .expect("write settings");
+        let loaded = load_settings(&dir);
+        assert!(loaded.is_active());
+        assert_eq!((loaded.edge_dp, loaded.band_dp), (18.0, 120.0));
+        // A corrupt file falls back to off rather than failing the host.
+        std::fs::write(dir.join(SETTINGS_FILE), "{not json").expect("write broken");
+        assert!(!load_settings(&dir).is_active());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

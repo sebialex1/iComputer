@@ -94,6 +94,15 @@ pub fn run(app: AndroidApp) {
     ) {
         wlog!(log, "launcher orientation failed: {error}");
     }
+    // The panel's refresh rate is what a guest's display link and
+    // `UIScreen.maximumFramesPerSecond` are built from, and the guest launch
+    // path never sees the activity the query needs. Asked here, once, and
+    // published where the guest state is built.
+    let refresh_hz = crate::display::refresh_rate::publish(&app);
+    wlog!(
+        log,
+        "display: {refresh_hz} Hz refresh rate published for the guest"
+    );
     let launcher = LauncherUi::new(data.clone());
     let mut host = Host {
         log,
@@ -170,18 +179,35 @@ impl Host {
 
     fn handle(&mut self, item: Lifecycle) {
         match item {
-            Lifecycle::WindowCreated => self.create_surface(),
+            Lifecycle::WindowCreated => {
+                self.create_surface();
+                // The exclusion rects are pixels in the window's view, so they
+                // can only be set once there is a window to set them on.
+                self.apply_gesture_exclusions();
+            }
             Lifecycle::WindowResized(width, height) => {
                 if width > 0 && height > 0 {
                     if let Some(gpu) = self.gpu.as_mut() {
                         gpu.resize(width, height);
                     }
+                    // A resize is a new view size, and the bands are centred on
+                    // the view's height, so they are recomputed rather than left
+                    // at the old window's geometry.
+                    self.apply_gesture_exclusions();
                     self.dirty = true;
                 }
             }
             Lifecycle::WindowDestroyed => self.drop_surface("window destroyed"),
             Lifecycle::Redraw => self.dirty = true,
             Lifecycle::Resume => {
+                // The panel's rate is not constant: adaptive panels drop from
+                // 120 Hz to 60 Hz with the content, so it is asked again here
+                // rather than trusted from startup.
+                let refresh_hz = crate::display::refresh_rate::publish(&self.app);
+                wlog!(
+                    self.log,
+                    "display: {refresh_hz} Hz refresh rate published for the guest"
+                );
                 // The device outlives a pause, but its surface does not: without
                 // one there is nothing to present to until the window is back.
                 if self.gpu.as_ref().map_or(true, |gpu| !gpu.has_surface()) {
@@ -213,6 +239,28 @@ impl Host {
                 self.destroyed = true;
             }
             Lifecycle::Input => self.read_input(),
+        }
+    }
+
+    /// Hands the guest's edge gesture bands to the platform, from the settings
+    /// the user saved in the launcher. Called when the window appears and on
+    /// every resize: the rects are the window's pixels, so a new window size is
+    /// new geometry. Nothing is logged when exclusion is off, because off is the
+    /// default and a line per resize would be noise.
+    fn apply_gesture_exclusions(&mut self) {
+        let settings = crate::gestures::load_settings(&self.data.paths.files);
+        let active = settings.is_active();
+        match crate::display::apply_gesture_exclusions(&self.app, &settings) {
+            Ok(count) => {
+                if active {
+                    wlog!(
+                        self.log,
+                        "{}: {count} exclusion rects set on the window",
+                        settings.describe()
+                    );
+                }
+            }
+            Err(error) => wlog!(self.log, "gesture exclusion not applied: {error}"),
         }
     }
 

@@ -33,6 +33,13 @@ pub(crate) struct Preferences {
     /// whenever the app comes back so new files show up on their own.
     pub folder_label: Option<String>,
     pub folder_tree: Option<String>,
+    /// How much of each screen edge belongs to the guest instead of the system
+    /// back gesture: `0` for no exclusion, `1` for both side edges, plus the
+    /// band geometry in whole dp. Read by `crate::gestures`, which applies it to
+    /// the window; whole dp keeps the file readable and the settings comparable.
+    pub gesture_edges: u8,
+    pub gesture_edge_dp: u16,
+    pub gesture_band_dp: u16,
 }
 
 impl Default for Preferences {
@@ -47,6 +54,9 @@ impl Default for Preferences {
             columns: 4,
             folder_label: None,
             folder_tree: None,
+            gesture_edges: 0,
+            gesture_edge_dp: 24,
+            gesture_band_dp: 200,
         }
     }
 }

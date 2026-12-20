@@ -147,6 +147,90 @@ pub fn fit_viewport(surface: (u32, u32), content: (u32, u32), inset: (u32, u32, 
     FitRect { x: l + (aw - w) / 2, y: t + (ah - h) / 2, width: w, height: h }
 }
 
+/// Applies the guest's edge gesture exclusion bands to the activity's decor
+/// view, so the system back gesture does not consume guest touches that start
+/// at a screen edge. Returns how many rectangles were handed to the platform;
+/// the bands themselves come from [`crate::gestures::exclusion_rects`], which
+/// is where the dp geometry, the density conversion and the 200dp clamp live.
+///
+/// `View.setSystemGestureExclusionRects` is API 29 (`Build.VERSION_CODES.Q`).
+/// Below that there is no system gesture to exclude, so the call is reported as
+/// unavailable instead of being attempted and throwing.
+pub(crate) fn apply_gesture_exclusions(
+    app: &AndroidApp,
+    settings: &crate::gestures::exclusion_settings::GestureExclusionSettings,
+) -> Result<usize, String> {
+    let sdk = AndroidApp::sdk_version();
+    if sdk < 29 {
+        return Err(format!(
+            "gesture exclusion needs API 29, this device reports API {sdk}"
+        ));
+    }
+    let mut applied = 0usize;
+    with_activity(app, "gesture exclusion", |env, activity| {
+        let window = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        let decor = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        // The rects are in the view's own pixels, so the view's size and its
+        // density are the ones to convert the dp geometry with.
+        let width = env.call_method(&decor, "getWidth", "()I", &[])?.i()?;
+        let height = env.call_method(&decor, "getHeight", "()I", &[])?.i()?;
+        let resources = env
+            .call_method(
+                &decor,
+                "getResources",
+                "()Landroid/content/res/Resources;",
+                &[],
+            )?
+            .l()?;
+        let metrics = env
+            .call_method(
+                &resources,
+                "getDisplayMetrics",
+                "()Landroid/util/DisplayMetrics;",
+                &[],
+            )?
+            .l()?;
+        let density = env.get_field(&metrics, "density", "F")?.f()?;
+        let rects = crate::gestures::exclusion_rects(settings, width, height, density);
+        let list = env.new_object(
+            "java/util/ArrayList",
+            "(I)V",
+            &[JValue::Int(rects.len() as i32)],
+        )?;
+        for (left, top, right, bottom) in &rects {
+            let rect = env.new_object(
+                "android/graphics/Rect",
+                "(IIII)V",
+                &[
+                    JValue::Int(*left),
+                    JValue::Int(*top),
+                    JValue::Int(*right),
+                    JValue::Int(*bottom),
+                ],
+            )?;
+            env.call_method(
+                &list,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(&rect)],
+            )?;
+        }
+        env.call_method(
+            &decor,
+            "setSystemGestureExclusionRects",
+            "(Ljava/util/List;)V",
+            &[JValue::Object(&list)],
+        )?;
+        applied = rects.len();
+        Ok(())
+    })?;
+    Ok(applied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,3 +305,11 @@ mod tests {
         assert_eq!(fit_viewport((100, 100), (10, 10), (60, 0, 60, 0)).width, 0);
     }
 }
+
+/// The display's refresh rate: asked of the platform and converted to the whole
+/// frames per second the guest is given. Its own module because the conversion
+/// has its own rules and tests; [`crate::platform`] publishes the answer at
+/// startup and on every resume, since the guest launch path never sees the
+/// activity the query needs.
+#[path = "input_display_refresh_rate_query.rs"]
+pub(crate) mod refresh_rate;
