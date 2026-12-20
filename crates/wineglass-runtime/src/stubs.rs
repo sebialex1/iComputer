@@ -69,6 +69,7 @@ pub enum StubOutcome {
     Sort,
     Pthread,
     CxxThreadKey,
+    JumpBuffer(bool),
     TlvBootstrap,
     TlvAtExit,
     ErrnoAddress,
@@ -424,6 +425,12 @@ impl StubRegistry {
             }),
         );
         self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
+        for name in ["setjmp", "longjmp"] {
+            self.register(
+                name,
+                stub_handler(move |_, _, _| StubOutcome::JumpBuffer(name == "longjmp")),
+            );
+        }
         self.register(
             "_tlv_bootstrap",
             stub_handler(|_, _, _| StubOutcome::TlvBootstrap),

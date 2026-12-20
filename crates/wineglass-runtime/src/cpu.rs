@@ -687,6 +687,37 @@ impl Machine {
                     self.cpu.pc = call_site;
                     return Ok(None);
                 }
+                Some(StubOutcome::JumpBuffer(restore)) => {
+                    // Opaque guest buffer for the AAPCS64 nonvolatile registers, LR and SP.
+                    let mut data = [0u8; 168];
+                    if restore {
+                        data.copy_from_slice(&self.memory.read_bytes(args[0], 168)?);
+                    }
+                    let cpu = &mut self.cpu;
+                    let saved = cpu.x[19..31]
+                        .iter_mut()
+                        .chain([&mut cpu.sp])
+                        .chain(&mut cpu.fp[8..16]);
+                    for (word, reg) in data.chunks_exact_mut(8).zip(saved) {
+                        if restore {
+                            *reg = u64::from_le_bytes(word.try_into().unwrap());
+                        } else {
+                            word.copy_from_slice(&reg.to_le_bytes());
+                        }
+                    }
+                    if !restore {
+                        self.memory.write_bytes(args[0], &data)?;
+                    }
+                    cpu.x[0] = if !restore {
+                        0
+                    } else if args[1] as u32 == 0 {
+                        1
+                    } else {
+                        args[1] as u32 as u64
+                    };
+                    cpu.pc = cpu.x[30];
+                    return Ok(None);
+                }
                 Some(StubOutcome::TlvBootstrap) => {
                     self.cpu.x[0] = self.macho_tlv_address(args[0])?;
                     self.cpu.pc = call_site;
@@ -2750,6 +2781,48 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn guest_nonlocal_jump_restores_registers_and_returns_nonzero() {
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x3000);
+        let stubs = [("_setjmp", 0x5000), ("_longjmp", 0x5010)]
+            .into_iter()
+            .map(|(name, stub_addr)| ResolvedImport {
+                name: name.into(),
+                stub_addr,
+                known: true,
+                library: None,
+            })
+            .collect();
+        let mut m = Machine::new(
+            CpuState::new(0x5000, 0x3900),
+            mem,
+            StubRegistry::with_builtins(),
+            stubs,
+        );
+        m.cpu.x[0] = 0x2000;
+        m.cpu.x[19] = 123;
+        m.cpu.x[30] = 0x1100;
+        m.cpu.fp[8] = 42;
+        assert_eq!(m.step_instruction().unwrap(), None);
+        assert_eq!(m.cpu.x[0], 0);
+        assert_eq!(m.cpu.pc, 0x1100);
+        m.cpu.pc = 0x5010;
+        m.cpu.x[0] = 0x2000;
+        m.cpu.x[1] = 0;
+        m.cpu.x[19] = 0;
+        m.cpu.x[30] = 0x1200;
+        m.cpu.sp = 0x3200;
+        m.cpu.fp[8] = 0;
+        assert_eq!(m.step_instruction().unwrap(), None);
+        assert_eq!(m.cpu.x[0], 1);
+        assert_eq!(m.cpu.x[19], 123);
+        assert_eq!(m.cpu.x[30], 0x1100);
+        assert_eq!(m.cpu.pc, 0x1100);
+        assert_eq!(m.cpu.sp, 0x3900);
+        assert_eq!(m.cpu.fp[8], 42);
+    }
 
     #[test]
     fn exclusive_pairs_preserve_and_consume_the_reservation() {
