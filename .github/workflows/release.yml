@@ -98,7 +98,11 @@ jobs:
           if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
             cp /etc/apt/sources.list.d/ubuntu.sources "$sources/"
           else
-            grep -E '^deb .*ubuntu' /etc/apt/sources.list | grep -v 'packages.microsoft.com' > "$sources/ubuntu.list"
+            # Some Jammy images have only commented entries in sources.list.
+            . /etc/os-release
+            for pocket in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
+              echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu/ $pocket main universe"
+            done > "$sources/ubuntu.list"
           fi
           chmod 755 "$sources"
           apt_opts=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$sources" -o Acquire::Retries=3)
