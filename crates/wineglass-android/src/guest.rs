@@ -1,0 +1,763 @@
+//! Guest session: loads an imported bundle and runs the Wineglass interpreter
+//! on a worker thread while the UI thread keeps presenting frames.
+//!
+//! The Android build runs the same loader, framework stubs and interpreter as
+//! the desktop runtime. The only Android-specific parts are where the guest's
+//! display and touch callbacks come from: this module forwards them through the
+//! same shell sinks the desktop window uses.
+//!
+//! Startup follows `wineglass-cli`'s `run` sequence step for step: bundle
+//! validation, Mach-O parse, built-in + framework stubs, load plan, mapping,
+//! `__objc_classlist` indexing, static initializers, the bounded `main` run,
+//! then the same 60 Hz display-callback warmup before the first scene is
+//! handed to the shell. Execution is interpreter-only: Android forbids running
+//! code from app data, so nothing here maps guest code as executable or JITs it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Context, Result};
+use wineglass_frameworks::{
+    AppContainer, AudioBridge, DisplayProfile, FrameworkState, GuestTouch, GuestTouchPhase,
+};
+use wineglass_graphics::{
+    FrameMailbox, GuestFrameUpdate, SceneNode, ShellConfig, ShellMode, SurfacePointer,
+    SurfacePointerPhase, SurfacePointerSink,
+};
+
+use crate::appdata::Data;
+use crate::logfile::Log;
+use crate::wlog;
+
+/// Interactive startup budget, identical to the CLI's bundled `run` case.
+const MAX_INTERACTIVE_STARTUP_STEPS: u64 = 500_000_000;
+/// Budget for a bare Mach-O binary (no bundle), as in the CLI.
+const RAW_BINARY_STARTUP_STEPS: u64 = 10_000_000;
+/// The CLI samples a few display ticks before it takes the first scene.
+const WARMUP_TICKS: u32 = 4;
+/// Per-callback ceilings copied from the CLI's interactive path.
+const WARMUP_CALLBACK_STEPS: u64 = 12_000_000;
+const DISPLAY_CALLBACK_STEPS: u64 = 192_000_000;
+const TOUCH_CALLBACK_STEPS: u64 = 12_000_000;
+const ACTIVATION_CALLBACK_STEPS: u64 = 12_000_000;
+const CONTAINER_LIMIT: u64 = 512 * 1024 * 1024;
+
+pub struct GuestStart {
+    pub bundle: PathBuf,
+    pub name: String,
+}
+
+pub struct GuestSession {
+    commands: Sender<Command>,
+    done: Arc<Mutex<Option<GuestExit>>>,
+    pointer: Option<SurfacePointerSink>,
+    log: Log,
+}
+
+pub enum GuestExit {
+    Closed,
+    Failed(String),
+}
+
+enum Command {
+    Touch(SurfacePointer),
+    Shutdown,
+}
+
+impl GuestSession {
+    /// Starts the guest worker. Returns the shell configuration describing the
+    /// live guest surface, plus the session handle.
+    pub fn start(
+        start: GuestStart,
+        frames: FrameMailbox,
+        data: &Data,
+    ) -> Result<(Self, ShellConfig), String> {
+        let log = data.log.clone();
+        match Self::launch(start, frames, data) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                wlog!(log, "guest start failed: {error}");
+                Err(error)
+            }
+        }
+    }
+
+    fn launch(
+        start: GuestStart,
+        frames: FrameMailbox,
+        data: &Data,
+    ) -> Result<(Self, ShellConfig), String> {
+        let log = data.log.clone();
+        wlog!(
+            log,
+            "guest startup: {} from {}",
+            start.name,
+            start.bundle.display()
+        );
+        let started = Instant::now();
+
+        // 1. Bundle: validate Info.plist, executable and embedded libraries.
+        let (bytes, container) = load_bundle(&start.bundle, data)
+            .map_err(|error| format!("bundle {}: {error:#}", start.bundle.display()))?;
+        let bundled = container.is_some();
+        // 2. Mach-O parse (same entry point as the CLI).
+        let macho = wineglass_macho::parse(&bytes)
+            .map_err(|error| format!("Mach-O parse failed: {error}"))?;
+        wlog!(
+            log,
+            "guest image: {} segments, {} imports, {} linked libraries",
+            macho.segments.len(),
+            macho.imports.len(),
+            macho.libraries.len()
+        );
+
+        let landscape = container.as_ref().is_some_and(|c| c.landscape);
+        let hidden = container.as_ref().is_some_and(|c| c.hidden);
+        let fw_state = Arc::new(Mutex::new(FrameworkState::new()));
+        {
+            let mut state = fw_state.lock().unwrap();
+            state.landscape = landscape;
+            state.display_profile = DisplayProfile::default();
+            state.display_density = 1;
+            state.container = container;
+            state.offline = false;
+        }
+
+        // 3. Stubs: built-ins, framework bridge, then guest audio (disabled
+        //    unless a host output provider is available).
+        let mut stubs = wineglass_runtime::StubRegistry::with_builtins();
+        wineglass_frameworks::install_framework_stubs(&mut stubs, fw_state.clone());
+        let audio = AudioBridge::new(crate::audio::host_output_available());
+        wlog!(log, "guest audio enabled: {}", audio.enabled());
+        wineglass_frameworks::install_guest_audio(&mut stubs, &fw_state, audio.clone());
+
+        // 4. Load plan and mapping.
+        let plan = wineglass_loader::build_plan(&macho, &stubs)
+            .map_err(|error| format!("load plan failed: {error}"))?;
+        if !plan.missing_imports.is_empty() {
+            wlog!(
+                log,
+                "guest has {} unresolved imports (bound to failing stubs): {:?}",
+                plan.missing_imports.len(),
+                plan.missing_imports.iter().take(8).collect::<Vec<_>>()
+            );
+        }
+        let mut machine = wineglass_loader::load(&macho, &bytes, stubs)
+            .map_err(|error| format!("mapping guest image failed: {error}"))?;
+        for section in macho
+            .sections
+            .iter()
+            .filter(|s| s.name == "__objc_classlist")
+        {
+            fw_state
+                .lock()
+                .unwrap()
+                .index_classes(&machine.memory, section.addr, section.size);
+        }
+        machine.trace = false;
+
+        // 5. Static initializers, then the bounded guest entry-point run.
+        let (limit, includes_initializers) = if bundled {
+            (MAX_INTERACTIVE_STARTUP_STEPS, true)
+        } else {
+            (RAW_BINARY_STARTUP_STEPS, false)
+        };
+        let remaining = if includes_initializers {
+            limit.saturating_sub(machine.steps)
+        } else {
+            limit
+        };
+        wlog!(
+            log,
+            "guest startup budget: {remaining} steps (initializers: {includes_initializers})"
+        );
+        let outcome = wineglass_loader::initialize(&macho, &mut machine)
+            .and_then(|_| machine.run(remaining));
+        match &outcome {
+            Ok(run) => wlog!(
+                log,
+                "guest entry returned code={} steps={} missing={}",
+                run.exit_code,
+                run.steps,
+                run.missing_imports.len()
+            ),
+            Err(error) => wlog!(
+                log,
+                "guest execution blocked: {error} ({} steps, pc=0x{:x})",
+                machine.steps,
+                machine.cpu.pc
+            ),
+        }
+        let outcome = match outcome {
+            Ok(run) => run,
+            Err(error) => {
+                return Err(format!(
+                    "guest execution failed: {error} ({} steps, pc=0x{:x})",
+                    machine.steps, machine.cpu.pc
+                ));
+            }
+        };
+        if bundled && fw_state.lock().unwrap().app_launched {
+            if fw_state.lock().unwrap().key_window.is_none() {
+                return Err(
+                    "launch blocker: UIApplicationMain returned without a key UIWindow".into(),
+                );
+            }
+        }
+
+        // 6. Same activation bookkeeping as the CLI: the window the guest
+        //    launched with becomes the target for applicationDidBecomeActive.
+        let activation_window = {
+            let mut state = fw_state.lock().unwrap();
+            if state.observe_uikit_launch_return(&mut machine.memory) {
+                state.key_window
+            } else {
+                None
+            }
+        };
+
+        // 7. Warmup: the CLI drives a few 60 Hz display callbacks before it
+        //    takes the first scene, so a guest that draws on its first tick
+        //    still has something to present.
+        let mut display_time = 0.0;
+        if fw_state.lock().unwrap().has_active_display_links() {
+            for tick in 1..=WARMUP_TICKS {
+                let time = f64::from(tick) / 60.0;
+                display_time = time;
+                let callbacks = fw_state.lock().unwrap().next_display_callbacks(time);
+                for callback in callbacks {
+                    let args = [callback.target, callback.selector, callback.sender];
+                    if let Err(error) =
+                        machine.call_guest(callback.imp, &args, &[], WARMUP_CALLBACK_STEPS)
+                    {
+                        return Err(format!(
+                            "launch blocker: guest display callback failed: {error} ({} steps, pc=0x{:x})",
+                            machine.steps, machine.cpu.pc
+                        ));
+                    }
+                }
+                if fw_state.lock().unwrap().guest_draw_batches() > 0 {
+                    break;
+                }
+            }
+        }
+
+        // 8. First scene for the shell.
+        fw_state.lock().unwrap().prepare_scene_layout();
+        let (initial_scene, initial_actions) = fw_state
+            .lock()
+            .unwrap()
+            .to_scene_and_actions()
+            .ok_or_else(|| {
+                "launch blocker: guest did not build a live UIKit scene (no UIWindow)"
+                    .to_string()
+            })?;
+        wlog!(
+            log,
+            "guest UI ready: {} interactive actions, startup {:.0} ms",
+            initial_actions.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+
+        // The mailbox is only driven when the first scene is a real surface
+        // with draw batches, exactly like the CLI's live loop.
+        let mut last_draws = match &initial_scene {
+            SceneNode::Surface { draws, .. } => Some(draws.clone()),
+            _ => None,
+        };
+        let mailbox = last_draws.is_some().then(|| frames.clone());
+
+        // 9. Live loop on a worker thread, as in the CLI. The machine and the
+        //    framework state are not Send-shared elsewhere; all guest calls
+        //    happen on this one thread.
+        let (commands, command_rx) = mpsc::channel::<Command>();
+        let done = Arc::new(Mutex::new(None::<GuestExit>));
+        let worker_done = done.clone();
+        let worker_fw = fw_state.clone();
+        let worker_mailbox = mailbox.clone();
+        let worker_log = log.clone();
+        let missing_imports = outcome.missing_imports.clone();
+        let last_stub = outcome
+            .stub_log
+            .last()
+            .map(|call| format!("{} call_site=0x{:x}", call.name, call.call_site));
+        let _unused = initial_actions;
+        std::thread::Builder::new()
+            .name("wineglass-guest".into())
+            .spawn(move || {
+                let exit = run_live(
+                    &worker_log,
+                    &worker_fw,
+                    &mut machine,
+                    worker_mailbox,
+                    &command_rx,
+                    activation_window,
+                    display_time,
+                    last_draws.take(),
+                );
+                if let GuestExit::Failed(error) = &exit {
+                    wlog!(worker_log, "guest worker stopped: {error}");
+                }
+                if let Ok(mut slot) = worker_done.lock() {
+                    *slot = Some(exit);
+                }
+            })
+            .map_err(|error| format!("cannot spawn guest worker: {error}"))?;
+
+        // The pointer sink only exists when the guest publishes frames, which
+        // mirrors the CLI's `frames.as_ref().map(...)` gate.
+        let pointer: Option<SurfacePointerSink> = mailbox.as_ref().map(|_| {
+            let commands = commands.clone();
+            let sink: SurfacePointerSink = Arc::new(move |pointer| {
+                let _ = commands.send(Command::Touch(pointer));
+            });
+            sink
+        });
+
+        let config = ShellConfig {
+            title: start.name,
+            subtitle: "live UIKit guest".to_string(),
+            mode: ShellMode::GuestScene {
+                hide_status: hidden,
+                scene: initial_scene,
+                on_action: Arc::new(Mutex::new(|_id: &str| None)),
+                on_text: None,
+                missing_imports,
+                last_stub,
+            },
+        };
+        Ok((
+            Self {
+                commands,
+                done,
+                pointer,
+                log,
+            },
+            config,
+        ))
+    }
+
+    pub fn pointer_sink(&self) -> Option<SurfacePointerSink> {
+        self.pointer.clone()
+    }
+
+    /// Polls the worker. `Some` means the guest finished and the host should
+    /// return to the launcher.
+    pub fn poll(&mut self) -> Option<GuestExit> {
+        self.done.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    pub fn shutdown(&mut self) {
+        if self
+            .done
+            .lock()
+            .map(|slot| slot.is_none())
+            .unwrap_or(false)
+        {
+            wlog!(self.log, "guest shutdown requested");
+        }
+        let _ = self.commands.send(Command::Shutdown);
+    }
+}
+
+/// The live guest loop: 60 Hz display callbacks, frame publication and touch
+/// delivery, on the worker thread that owns the machine.
+#[allow(clippy::too_many_arguments)]
+fn run_live(
+    log: &Log,
+    fw: &Arc<Mutex<FrameworkState>>,
+    machine: &mut wineglass_runtime::Machine,
+    mailbox: Option<FrameMailbox>,
+    commands: &std::sync::mpsc::Receiver<Command>,
+    activation_window: Option<u64>,
+    display_time: f64,
+    mut last_draws: Option<Arc<Vec<wineglass_graphics::scene::Draw>>>,
+) -> GuestExit {
+    let epoch = Instant::now();
+    let mut tick_enabled = mailbox.is_some();
+    let mut frame_sequence = 0u64;
+
+    // The Android surface is already up when the guest starts, so this is the
+    // platform's equivalent of the CLI's first focused-and-presented window.
+    if let Some(expected_window) = activation_window {
+        let call = fw
+            .lock()
+            .unwrap()
+            .prepare_application_did_become_active(expected_window, true);
+        if let Some(call) = call {
+            match machine.call_guest_callback(
+                call.imp,
+                &call.args,
+                &[],
+                ACTIVATION_CALLBACK_STEPS,
+            ) {
+                Ok(_) => wlog!(log, "guest applicationDidBecomeActive returned"),
+                Err(error) => wlog!(log, "guest foreground activation failed: {error}"),
+            }
+        }
+    }
+
+    loop {
+        if tick_enabled {
+            let time = display_time + epoch.elapsed().as_secs_f64();
+            let callbacks = fw.lock().unwrap().next_display_callbacks(time);
+            let needs_frame = !callbacks.is_empty();
+            let callback_started = Instant::now();
+            for callback in callbacks {
+                let args = [callback.target, callback.selector, callback.sender];
+                if let Err(error) =
+                    machine.call_guest_callback(callback.imp, &args, &[], DISPLAY_CALLBACK_STEPS)
+                {
+                    return GuestExit::Failed(format!(
+                        "guest display callback failed: {error} ({} steps, pc=0x{:x})",
+                        machine.steps, machine.cpu.pc
+                    ));
+                }
+            }
+            if needs_frame {
+                let elapsed = callback_started.elapsed();
+                let next = fw.lock().unwrap().to_scene_and_actions();
+                if let Some((frame @ SceneNode::Surface { .. }, _)) = next {
+                    if let SceneNode::Surface { draws, .. } = &frame {
+                        if !last_draws
+                            .as_ref()
+                            .is_some_and(|last| Arc::ptr_eq(last, draws))
+                        {
+                            last_draws = Some(draws.clone());
+                            frame_sequence = frame_sequence.saturating_add(1);
+                            if let Some(mailbox) = &mailbox {
+                                mailbox.publish(GuestFrameUpdate {
+                                    scene: frame,
+                                    sequence: frame_sequence,
+                                    produced_at: Instant::now(),
+                                    callback_time: elapsed,
+                                });
+                            }
+                        }
+                    }
+                }
+                if elapsed > Duration::from_millis(40) {
+                    wlog!(
+                        log,
+                        "slow guest display callback {:.1} ms",
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+            }
+        }
+
+        let display_wait = if tick_enabled {
+            let now = display_time + epoch.elapsed().as_secs_f64();
+            fw.lock()
+                .unwrap()
+                .next_display_deadline(now)
+                .map(|deadline| Duration::from_secs_f64((deadline - now).max(0.0)))
+        } else {
+            None
+        };
+
+        match commands.recv_timeout(display_wait.unwrap_or(Duration::from_secs(3600))) {
+            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                return GuestExit::Closed;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Command::Touch(pointer)) => {
+                deliver_touch(log, fw, machine, pointer, epoch, display_time);
+            }
+        }
+    }
+}
+
+fn deliver_touch(
+    log: &Log,
+    fw: &Arc<Mutex<FrameworkState>>,
+    machine: &mut wineglass_runtime::Machine,
+    pointer: SurfacePointer,
+    epoch: Instant,
+    display_time: f64,
+) {
+    let phase = match pointer.phase {
+        SurfacePointerPhase::Down => GuestTouchPhase::Began,
+        SurfacePointerPhase::Move => GuestTouchPhase::Moved,
+        SurfacePointerPhase::Up => GuestTouchPhase::Ended,
+        SurfacePointerPhase::Cancel => GuestTouchPhase::Cancelled,
+    };
+    // Same clock rule as the CLI: a synthetic/overflowed move must not advance
+    // the gesture clock beyond a subsequently received release.
+    let timestamp = if phase == GuestTouchPhase::Moved && pointer.received_at.is_none() {
+        f64::NAN
+    } else {
+        display_time
+            + match pointer.received_at {
+                Some(received) => received.saturating_duration_since(epoch),
+                None => Instant::now().saturating_duration_since(epoch),
+            }
+            .as_secs_f64()
+    };
+    let call = fw.lock().unwrap().prepare_touch(GuestTouch {
+        phase,
+        x: f64::from(pointer.x),
+        y: f64::from(pointer.y),
+        timestamp,
+    });
+    if let Some(call) = call {
+        match machine.call_guest_callback(call.imp, &call.args, &[], TOUCH_CALLBACK_STEPS) {
+            Ok(_) if matches!(phase, GuestTouchPhase::Began | GuestTouchPhase::Ended) => {
+                wlog!(
+                    log,
+                    "guest received {phase:?} ({:.1},{:.1})",
+                    pointer.x,
+                    pointer.y
+                )
+            }
+            Err(error) => wlog!(log, "guest touch callback failed: {error}"),
+            _ => {}
+        }
+    }
+    fw.lock().unwrap().finish_touch();
+}
+
+// ---------------------------------------------------------------------------
+// Bundle loading. Ported from the CLI's bundle read/validation path, but the
+// per-app container lives in Android scoped storage instead of a desktop
+// user-data directory.
+// ---------------------------------------------------------------------------
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+fn insert(files: &mut Files, name: &str, reader: impl Read, budget: &mut u64) -> Result<()> {
+    ensure!(
+        files.len() < 50000
+            && name.len() < 4096
+            && !name.contains(['\\', ':', '\0'])
+            && name.split('/').all(|c| !matches!(c, "" | "." | "..")),
+        "unsafe or excessive bundle entry {name:?}"
+    );
+    let mut bytes = Vec::new();
+    reader.take(*budget + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= *budget,
+        "bundle exceeds 512 MiB in-memory limit"
+    );
+    *budget -= bytes.len() as u64;
+    ensure!(
+        files.insert(name.into(), bytes).is_none(),
+        "duplicate entry {name}"
+    );
+    Ok(())
+}
+
+fn directory(root: &Path) -> Result<Files> {
+    let mut pending = vec![root.to_owned()];
+    let mut files = Files::new();
+    let mut budget = CONTAINER_LIMIT;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let path = entry.path();
+            if ty.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            ensure!(
+                ty.is_file(),
+                "unsupported link or special file {}",
+                path.display()
+            );
+            let name = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("non-UTF8 path")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            insert(&mut files, &name, fs::File::open(path)?, &mut budget)?;
+        }
+    }
+    Ok(files)
+}
+
+fn archive(reader: impl Read + std::io::Seek) -> Result<Files> {
+    let mut zip = zip::ZipArchive::new(reader).context("invalid IPA zip")?;
+    let mut roots = zip.file_names().filter_map(|n| {
+        let mut parts = n.strip_prefix("Payload/")?.split('/');
+        let app = parts.next()?;
+        (app.ends_with(".app") && parts.next() == Some("Info.plist") && parts.next().is_none())
+            .then(|| format!("Payload/{app}/"))
+    });
+    let prefix = roots
+        .next()
+        .context("missing Payload/<App>.app/Info.plist")?;
+    ensure!(roots.next().is_none(), "ambiguous IPA with multiple apps");
+    drop(roots);
+    let mut files = Files::new();
+    let mut budget = CONTAINER_LIMIT;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.name().strip_prefix(&prefix).map(str::to_owned) else {
+            continue;
+        };
+        ensure!(!entry.is_symlink(), "unsupported IPA symlink {name}");
+        insert(&mut files, &name, &mut entry, &mut budget)?;
+    }
+    Ok(files)
+}
+
+fn image(bytes: &[u8], kind: u32) -> Result<wineglass_macho::MachO> {
+    let m = wineglass_macho::parse(bytes)?;
+    ensure!(
+        m.platform == Some(2),
+        "expected iphoneos (platform 2), found {:?}",
+        m.platform
+    );
+    ensure!(
+        m.file_type == kind,
+        "wrong Mach-O file type {}, expected {kind}",
+        m.file_type
+    );
+    Ok(m)
+}
+
+fn info(bytes: &[u8]) -> Result<(String, String, bool, bool)> {
+    let plist = plist::Value::from_reader(Cursor::new(bytes))?;
+    let d = plist
+        .as_dictionary()
+        .context("Info.plist must be a dictionary")?;
+    let field = |key: &str| {
+        d.get(key)
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .with_context(|| format!("missing {key}"))
+    };
+    let id = field("CFBundleIdentifier")?;
+    ensure!(
+        id.len() <= 200
+            && id
+                .split('.')
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+        "unsafe CFBundleIdentifier"
+    );
+    let exe = field("CFBundleExecutable")?;
+    ensure!(
+        !exe.contains(['/', '\\', ':']) && !matches!(exe.as_str(), "." | ".."),
+        "invalid CFBundleExecutable"
+    );
+    if let Some(platforms) = d.get("CFBundleSupportedPlatforms") {
+        ensure!(
+            platforms
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("iPhoneOS"))),
+            "Info.plist does not support iPhoneOS"
+        );
+    }
+    let first = d
+        .get("UIInterfaceOrientation")
+        .and_then(|v| v.as_string())
+        .or_else(|| {
+            d.get("UISupportedInterfaceOrientations")?
+                .as_array()?
+                .first()?
+                .as_string()
+        });
+    let landscape = first.is_some_and(|s| s.starts_with("UIInterfaceOrientationLandscape"));
+    let hidden = d
+        .get("UIStatusBarHidden")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+    Ok((id, exe, landscape, hidden))
+}
+
+fn inspect_resources(files: &Files, mut log: impl FnMut(String)) -> Result<()> {
+    let mut indexed = 0;
+    for (name, data) in files {
+        if name.ends_with(".dylib")
+            || name
+                .rsplit_once(".framework/")
+                .is_some_and(|(base, leaf)| base.rsplit('/').next() == Some(leaf))
+        {
+            image(data, 6).with_context(|| format!("embedded library {name}"))?;
+            log(format!(
+                "validated embedded library {name}, dynamic linking unsupported"
+            ));
+        }
+        if name.contains(".storyboardc/")
+            || matches!(
+                name.rsplit('.').next(),
+                Some("car" | "xcassets" | "storyboard" | "xib" | "nib" | "png" | "jpg" | "jpeg" | "heic")
+            )
+        {
+            indexed += 1;
+        }
+    }
+    if indexed != 0 {
+        log(format!(
+            "indexed {indexed} image/UI resource entries (decoding not checked)"
+        ));
+    }
+    Ok(())
+}
+
+fn load_bundle(path: &Path, data: &Data) -> Result<(Vec<u8>, Option<AppContainer>)> {
+    let log = data.log.clone();
+    let mut files = match path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ipa" => archive(fs::File::open(path)?)?,
+        "app" => directory(path)?,
+        _ => return Ok((fs::read(path)?, None)),
+    };
+    let (id, exe, landscape, hidden) =
+        info(files.get("Info.plist").context("missing Info.plist")?)?;
+    let bytes = files
+        .remove(&exe)
+        .with_context(|| format!("missing executable {exe}"))?;
+    let main = image(&bytes, 2).with_context(|| exe.clone())?;
+    inspect_resources(&files, |line| wlog!(log, "[bundle] {line}"))?;
+    for lib in &main.libraries {
+        if let Some(rel) = lib
+            .strip_prefix("@rpath/")
+            .map(|v| format!("Frameworks/{v}"))
+            .or_else(|| lib.strip_prefix("@executable_path/").map(String::from))
+        {
+            if files.contains_key(&rel) {
+                bail!("unsupported embedded dynamic link {lib}")
+            }
+            if !lib.starts_with("@rpath/libswift") {
+                bail!("missing framework or dylib {lib}")
+            }
+        }
+    }
+    // Scoped storage: the container is inside this app's own files directory.
+    let root = data.paths.files.join("containers").join(format!("app-{id}"));
+    for sub in ["Documents", "Library", "Library/Preferences", "tmp"] {
+        fs::create_dir_all(root.join(sub))?;
+    }
+    wlog!(
+        log,
+        "[bundle] {id} / {exe}, {} resources, container {}",
+        files.len(),
+        root.display()
+    );
+    Ok((
+        bytes,
+        Some(AppContainer {
+            id,
+            root,
+            files,
+            landscape,
+            hidden,
+        }),
+    ))
+}

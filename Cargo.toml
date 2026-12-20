@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/wineglass-android"]
 members = [
     "crates/wineglass-host",
     "crates/wineglass-macho",

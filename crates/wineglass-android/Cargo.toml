@@ -1,0 +1,45 @@
+[package]
+name = "wineglass-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "wineglass_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+wineglass-macho = { path = "../wineglass-macho" }
+wineglass-runtime = { path = "../wineglass-runtime" }
+wineglass-loader = { path = "../wineglass-loader" }
+wineglass-objc = { path = "../wineglass-objc" }
+wineglass-frameworks = { path = "../wineglass-frameworks" }
+wineglass-graphics = { path = "../wineglass-graphics" }
+wineglass-host = { path = "../wineglass-host" }
+anyhow = "1.0.105"
+zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+plist = "1.10.5"
+png = "0.18.1"
+flate2 = "1.1.11"
+crc32fast = "1.5.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+wgpu = "0.20.1"
+egui = "0.28.1"
+egui-wgpu = "0.28.1"
+pollster = "0.3"
+raw-window-handle = "0.6"
+android-activity = { version = "0.5.2", features = ["native-activity"] }
+ndk = { version = "0.8", default-features = false }
+jni = "0.21.1"
+log = "0.4"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package.wineglass-runtime]
+opt-level = 2
+
+[profile.release]
+lto = "thin"

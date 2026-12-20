@@ -25,7 +25,7 @@ struct StatusPollTiming {
 }
 
 #[derive(Default)]
-struct UiTiming {
+pub(crate) struct UiTiming {
     input: Duration,
     status: Duration,
     status_polls: StatusPollTiming,
@@ -69,7 +69,7 @@ pub struct SurfacePointer {
 // Keep clocks alongside egui-winit's events, not a second input route.
 // Movement floods cannot consume the separately bounded button-edge budget.
 #[derive(Default)]
-struct PointerEventTimes {
+pub(crate) struct PointerEventTimes {
     times: Vec<(usize, Instant)>,
     moves: usize,
     edges: usize,
@@ -248,7 +248,7 @@ pub fn probe_vulkan() -> Option<String> {
     ))
 }
 
-struct ShellApp {
+pub(crate) struct ShellApp {
     window_preferences: WindowPreferences,
     native_guest_textures: crate::guest_texture::GuestTextures,
     textures: std::cell::RefCell<
@@ -257,8 +257,8 @@ struct ShellApp {
             (std::sync::Weak<crate::scene::Texture>, egui::TextureHandle),
         >,
     >,
-    config: ShellConfig,
-    egui_ctx: egui::Context,
+    pub(crate) config: ShellConfig,
+    pub(crate) egui_ctx: egui::Context,
     started: Instant,
     skip_boot: bool,
     taps: u64,
@@ -275,7 +275,7 @@ struct ShellApp {
     debug: DebugInfo,
     phone_rect: Option<egui::Rect>,
     phone_scale: f32,
-    surface_pointer: Option<SurfacePointerSink>,
+    pub(crate) surface_pointer: Option<SurfacePointerSink>,
     captured_pointer: Option<SurfacePointer>,
 }
 
@@ -284,7 +284,7 @@ impl ShellApp {
         Self::with_window_preferences(config, WindowPreferences::default())
     }
 
-    fn with_window_preferences(config: ShellConfig, window_preferences: WindowPreferences) -> Self {
+    pub(crate) fn with_window_preferences(config: ShellConfig, window_preferences: WindowPreferences) -> Self {
         let guest_state = match &config.mode {
             ShellMode::Guest {
                 exit_code: Some(c),
@@ -354,7 +354,7 @@ impl ShellApp {
         }
     }
 
-    fn prepare_guest_sampler_textures(
+    pub(crate) fn prepare_guest_sampler_textures(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -582,7 +582,7 @@ impl ShellApp {
         }
     }
 
-    fn ui(&mut self, ctx: &egui::Context, trace: bool, times: &PointerEventTimes) -> UiTiming {
+    pub(crate) fn ui(&mut self, ctx: &egui::Context, trace: bool, times: &PointerEventTimes) -> UiTiming {
         let start = trace_start(trace);
         self.handle_pointer_and_keys();
         let input = trace_elapsed(start);
@@ -1785,7 +1785,7 @@ impl FrameMailbox {
         }
     }
 
-    fn take_for_redraw(&self) -> Option<GuestFrameUpdate> {
+    pub(crate) fn take_for_redraw(&self) -> Option<GuestFrameUpdate> {
         let mut state = self.state.lock().unwrap();
         if state.signal == FrameSignal::RedrawRequested {
             state.signal = FrameSignal::Idle;

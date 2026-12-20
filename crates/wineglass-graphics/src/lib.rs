@@ -7,13 +7,15 @@
 //! phone-sized surface (390x844 logical points by default). Console output
 //! is debug-only; the window is the product surface.
 
+mod embedded;
 mod guest_texture;
 #[cfg(any(windows, test))]
 mod log_close_event;
 pub mod scene;
 pub mod shell;
-mod window_preferences;
+pub(crate) mod window_preferences;
 
+pub use embedded::EmbeddedShell;
 pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};
 pub use shell::{
     probe_vulkan, render_offscreen_rgba, render_offscreen_rgba_with_mock_status, run_shell,
