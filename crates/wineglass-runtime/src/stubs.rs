@@ -21,6 +21,7 @@ mod libcxx_threads;
 mod log_buffer;
 mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
+mod inet;
 pub(crate) mod pthread_attrs;
 mod scanf;
 use crate::memory::GuestMemory;
@@ -339,6 +340,7 @@ impl StubRegistry {
         self.data_words
             .insert("mach_task_self_".into(), MACH_TASK_SELF_PORT);
         scanf::install(self);
+        inet::install(self);
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
         self.register(
