@@ -1651,6 +1651,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(result) = display_link::class_message(&mut g, &cls_name, &sel_name, a, mem) {
                         return result;
                     }
+                    if let Some(result) = foundation_http::class_message(&mut g, &cls_name, &sel_name, a) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -1899,6 +1902,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
 
+                if let Some(result) = foundation_http::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
                 }

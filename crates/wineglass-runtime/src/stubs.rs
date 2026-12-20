@@ -22,8 +22,11 @@ mod log_buffer;
 mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
 mod inet;
+mod net_extra;
+mod procinfo;
 pub(crate) mod pthread_attrs;
 mod scanf;
+mod stdio_extra;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
 
@@ -235,7 +238,18 @@ impl StubRegistry {
         }
         match name.strip_prefix('_') {
             Some(bare) => handlers.get(bare),
-            None => handlers.get(&format!("_{name}")),
+            None => {
+                let mut buf = [0u8; 128];
+                let n = name.len() + 1;
+                if n <= buf.len() {
+                    buf[0] = b'_';
+                    buf[1..n].copy_from_slice(name.as_bytes());
+                    // Valid UTF-8: '_' followed by a valid &str.
+                    handlers.get(std::str::from_utf8(&buf[..n]).unwrap_or(""))
+                } else {
+                    handlers.get(&format!("_{name}"))
+                }
+            }
         }
     }
 
@@ -340,7 +354,10 @@ impl StubRegistry {
         self.data_words
             .insert("mach_task_self_".into(), MACH_TASK_SELF_PORT);
         scanf::install(self);
+        stdio_extra::install(self);
         inet::install(self);
+        net_extra::install(self);
+        procinfo::install(self);
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
         self.register(
@@ -1307,13 +1324,21 @@ impl StubRegistry {
                 if tp == 0 {
                     return StubOutcome::Return(u64::MAX);
                 }
-                // Darwin: CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 6
-                let (secs, nanos) = if clk_id == 6 || clk_id == 4 {
-                    let ns = wineglass_host::monotonic_nanos();
-                    (ns / 1_000_000_000, (ns % 1_000_000_000) as u64)
-                } else {
-                    let t = wineglass_host::unix_time();
-                    (t.secs as u64, t.nanos as u64)
+                // Darwin: REALTIME=0, MONOTONIC_RAW=4, MONOTONIC_RAW_APPROX=5,
+                // MONOTONIC=6, UPTIME_RAW=8, UPTIME_RAW_APPROX=9. The clockid
+                // is a 32-bit clockid_t; anything else is EINVAL.
+                let (secs, nanos) = match clk_id as u32 {
+                    4 | 5 | 6 | 8 | 9 => {
+                        let ns = wineglass_host::monotonic_nanos();
+                        (ns / 1_000_000_000, ns % 1_000_000_000)
+                    }
+                    0 => {
+                        let t = wineglass_host::unix_time();
+                        (t.secs as u64, t.nanos as u64)
+                    }
+                    _ => {
+                        return StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 22 };
+                    }
                 };
                 let _ = mem.write_u64(tp, secs);
                 let _ = mem.write_u64(tp + 8, nanos);
@@ -2535,14 +2560,32 @@ mod tests {
 /// This is the cheap way to see which libc/network/crypto entry points a guest
 /// really reaches (and which of them have no host implementation).
 fn first_call_trace(name: &str, handled: bool) {
+    use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     const MAX_NAMES: usize = 1500;
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static SATURATED: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static LOCAL: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    }
+    if SATURATED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Thread-local fast path: no lock and no allocation for names already seen.
+    if LOCAL.with(|l| l.borrow().contains(name)) {
+        return;
+    }
+    LOCAL.with(|l| l.borrow_mut().insert(name.to_owned()));
     let Ok(mut seen) = SEEN.get_or_init(Default::default).lock() else {
         return;
     };
-    if seen.len() >= MAX_NAMES || !seen.insert(name.to_owned()) {
+    if seen.len() >= MAX_NAMES {
+        SATURATED.store(true, Ordering::Relaxed);
+        return;
+    }
+    if !seen.insert(name.to_owned()) {
         return;
     }
     drop(seen);
@@ -2557,6 +2600,9 @@ fn first_call_trace(name: &str, handled: bool) {
 fn worker_call_trace(name: &str, args: [u64; 8], call_site: u64, handled: bool) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
+    if N.load(Ordering::Relaxed) >= 12000 {
+        return;
+    }
     if matches!(
         name,
         "_pthread_mutex_lock"

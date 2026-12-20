@@ -37,9 +37,10 @@ mod vector_widen;
 
 use crate::memory::{GuestMemory, MemoryError};
 use crate::stubs::{ResolvedImport, StubOutcome, StubRegistry};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
+
+const SLICE_CAP: u32 = 1024;
 
 pub use performance::SlowCallbackReport;
 
@@ -304,7 +305,7 @@ pub struct Machine {
     pub memory: GuestMemory,
     pub stubs: StubRegistry,
     stub_range: std::ops::RangeInclusive<u64>,
-    stub_map: BTreeMap<u64, std::sync::Arc<ResolvedImport>>,
+    stub_map: std::collections::HashMap<u64, std::sync::Arc<ResolvedImport>>,
     pub steps: u64,
     /// When true, log every executed instruction (debugging aid).
     pub trace: bool,
@@ -328,16 +329,17 @@ impl Machine {
         stubs: StubRegistry,
         resolved: Vec<ResolvedImport>,
     ) -> Self {
-        let stub_map: BTreeMap<_, _> = resolved
+        let stub_map: std::collections::HashMap<_, _> = resolved
             .into_iter()
             .map(|r| (r.stub_addr, std::sync::Arc::new(r)))
             .collect();
+        let stub_lo = stub_map.keys().copied().min().unwrap_or(u64::MAX);
+        let stub_hi = stub_map.keys().copied().max().unwrap_or(0);
         Self {
             cpu,
             memory,
             stubs,
-            stub_range: stub_map.keys().next().copied().unwrap_or(u64::MAX)
-                ..=stub_map.keys().next_back().copied().unwrap_or(0),
+            stub_range: stub_lo..=stub_hi,
             stub_map,
             steps: 0,
             trace: false,
@@ -758,11 +760,11 @@ impl Machine {
                 let watchdog_room = if watchdog.is_some() {
                     1024 - (iterations.wrapping_sub(1) & 1023)
                 } else {
-                    64
+                    SLICE_CAP
                 };
                 let until = self.next_thread_slice.min(step_limit.unwrap_or(u64::MAX));
                 let count =
-                    u64::from(watchdog_room.min(64)).min(until.saturating_sub(self.steps)) as u32;
+                    u64::from(watchdog_room.min(SLICE_CAP)).min(until.saturating_sub(self.steps)) as u32;
                 let done = self.try_unobserved_slice(count)?;
                 if done != 0 {
                     if watchdog.is_some() {
@@ -1366,6 +1368,12 @@ impl Machine {
     }
 
     fn execute_legacy(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
+        // Branch/system encodings all have bits 28:26 == 0b101; skip those
+        // tests entirely for data-processing and other groups.
+        'branches: {
+        if (w >> 26) & 7 != 0b101 {
+            break 'branches;
+        }
         // NOP
         if w == 0xD503_201F {
             return Ok(());
@@ -1456,6 +1464,7 @@ impl Machine {
                 self.cpu.pc = pc.wrapping_add(imm as u64);
             }
             return Ok(());
+        }
         }
         // ADRP / ADR
         if (w & 0x9F00_0000) == 0x9000_0000 || (w & 0x9F00_0000) == 0x1000_0000 {

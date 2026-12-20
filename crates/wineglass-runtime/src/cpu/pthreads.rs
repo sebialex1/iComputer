@@ -17,6 +17,7 @@ const EINVAL: u64 = 22;
 const EPERM: u64 = 1;
 const ESRCH: u64 = 3;
 const ENOTSUP: u64 = 45;
+const DESTROYED_MUTEX_SIGNATURE: u64 = 0x0000_dead_6d75_7478;
 const MAX_THREADS: usize = 64;
 const MAX_TLS_KEYS: u64 = 128;
 const TLS_DESTRUCTOR_PASSES: u8 = 4;
@@ -524,6 +525,9 @@ impl Machine {
                 } else {
                     self.threads.locks.remove(&a);
                     self.threads.destroyed_locks.insert(a);
+                    // Poison the signature (as Darwin does) so a later object
+                    // constructed at the same address is distinguishable.
+                    self.memory.write_u64(a, DESTROYED_MUTEX_SIGNATURE)?;
                     0
                 }
             }
@@ -675,8 +679,14 @@ impl Machine {
         if self.threads.locks.contains_key(&addr) {
             return true;
         }
+        // A destroyed address stays invalid only while its poisoned signature
+        // is intact. libc++ std::mutex is constexpr-constructed (no init call)
+        // and ~mutex calls destroy, so heap reuse must revive the address.
         if self.threads.destroyed_locks.contains(&addr) {
-            return false;
+            if self.memory.read_u64(addr) == Ok(DESTROYED_MUTEX_SIGNATURE) {
+                return false;
+            }
+            self.threads.destroyed_locks.remove(&addr);
         }
         // Darwin static normal initializer. Accept the old runtime's zero-filled
         // representation too, but bind it to a real mutex the first time.

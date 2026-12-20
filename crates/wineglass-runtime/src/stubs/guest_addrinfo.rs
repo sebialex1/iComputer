@@ -216,9 +216,6 @@ impl Request {
         let mut queried_dns = false;
         let (candidate_addresses, canonical) = match node.as_deref() {
             None => {
-                if hints.flags & AI_ADDRCONFIG != 0 {
-                    return Err(Error::BadFlags);
-                }
                 let passive = hints.flags & AI_PASSIVE != 0;
                 let v4 = if passive {
                     Ipv4Addr::UNSPECIFIED
@@ -242,9 +239,6 @@ impl Request {
             }
             Some(name) => {
                 if let Ok(ip) = name.parse::<IpAddr>() {
-                    if hints.flags & AI_ADDRCONFIG != 0 {
-                        return Err(Error::BadFlags);
-                    }
                     let canonical = (hints.flags & AI_CANONNAME != 0).then(|| ip.to_string());
                     (vec![SocketAddr::new(ip, port)], canonical)
                 } else {
@@ -253,13 +247,15 @@ impl Request {
                     }
                     // std's OS resolver does not expose a canonical DNS name.
                     // Do not return input text as if it were the CNAME result.
-                    if hints.flags & AI_CANONNAME != 0 {
-                        return Err(Error::BadFlags);
-                    }
+                    // AI_CANONNAME on a DNS name: leave the canonical name unset.
                     // Public lookup already filters for a configured, usable
                     // egress route, also meeting the named AI_ADDRCONFIG case.
                     queried_dns = true;
-                    (lookup(name, port)?, None)
+                    // Prefer IPv4 for AF_UNSPEC: Android guests rarely have
+                    // working IPv6 and libcurl tries entries in list order.
+                    let mut found = lookup(name, port)?;
+                    found.sort_by_key(|addr| addr.is_ipv6());
+                    (found, None)
                 }
             }
         };

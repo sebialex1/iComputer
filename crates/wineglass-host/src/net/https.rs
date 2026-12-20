@@ -401,7 +401,7 @@ pub(super) fn serialize_request(hop: &Hop) -> Vec<u8> {
     }
     let host = match hop.url.host_str() {
         Some(host) if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
-        Some(host) => host.to_owned(),
+        Some(host) => host.trim_end_matches('.').to_owned(),
         None => hop.address.to_string(),
     };
     let authority = if hop.port == 443 {
@@ -410,13 +410,6 @@ pub(super) fn serialize_request(hop: &Hop) -> Vec<u8> {
         format!("{host}:{}", hop.port)
     };
     let mut head = format!("{} {target} HTTP/1.1\r\nHost: {authority}\r\n", hop.method);
-    if !hop
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-    {
-        head.push_str("User-Agent: Wineglass/1.0\r\n");
-    }
     if !hop
         .headers
         .iter()
@@ -801,7 +794,7 @@ mod tests {
         assert!(text.contains("Host: [2001:db8::1]\r\n"));
         assert!(!text.contains(":443\r\n"));
         assert!(!text.contains("Content-Length"));
-        assert!(text.contains("User-Agent: Wineglass/1.0\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("user-agent"));
     }
     #[test]
     fn host_allowlist_receives_canonical_name_and_port_before_dns() {

@@ -123,8 +123,12 @@ impl Reference {
         if offline {
             return Some(0);
         }
-        let Target::Address(address) = self.target else {
-            return None;
+        let address = match self.target {
+            Target::Address(address) => address,
+            // A hostname is never resolved here (no DNS); report it as
+            // reachable when either default route exists, as iOS does for
+            // an online device, instead of failing GetFlags outright.
+            Target::UnresolvedName => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         };
         if !address.is_unspecified()
             && !permit_local
@@ -138,7 +142,13 @@ impl Reference {
                 return status;
             }
         }
-        let status = wineglass_host::reachability::has_route(address).map(|routable| {
+        let routed = match (self.target, wineglass_host::reachability::has_route(address)) {
+            (Target::UnresolvedName, Some(false) | None) => {
+                wineglass_host::reachability::has_route(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+            }
+            (_, r) => r,
+        };
+        let status = routed.map(|routable| {
             if routable {
                 REACHABLE
             } else {

@@ -38,6 +38,8 @@ pub struct GuestMemory {
     code_cache_fills: u64,
     pages: page_index::PageIndex,
     mapped: Vec<(u64, u64)>, // [start, end)
+    /// prefix_end[i] = max end over mapped[..=i]; makes is_mapped O(log n).
+    prefix_end: Vec<u64>,
     scratch: HashMap<u64, u64>,
 }
 
@@ -61,6 +63,15 @@ impl GuestMemory {
         let end = start.saturating_add(size);
         self.mapped.push((start, end));
         self.mapped.sort();
+        self.rebuild_prefix();
+    }
+    fn rebuild_prefix(&mut self) {
+        self.prefix_end.clear();
+        let mut m = 0;
+        for &(_, e) in &self.mapped {
+            m = m.max(e);
+            self.prefix_end.push(m);
+        }
     }
     /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
     pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
@@ -105,6 +116,7 @@ impl GuestMemory {
             .binary_search(&(start, end))
             .expect("live scratch region");
         self.mapped.remove(idx);
+        self.rebuild_prefix();
         for page in (start..end).step_by(PAGE_SIZE as usize) {
             self.pages.remove(&page);
             self.code.invalidate(page / PAGE_SIZE);
@@ -122,7 +134,36 @@ impl GuestMemory {
             Some(e) => e,
             None => return false,
         };
-        self.mapped.iter().any(|(s, e)| addr >= *s && end <= *e)
+        // Regions sorted by start: those with start <= addr form a prefix; a
+        // region contains the range iff the prefix's max end covers it.
+        let n = self.mapped.partition_point(|&(s, _)| s <= addr);
+        n > 0 && end <= self.prefix_end[n - 1]
+    }
+    /// Single-page fast write: one mapping check, one page lookup, no Vec.
+    #[inline]
+    fn write_small<const N: usize>(&mut self, addr: u64, bytes: [u8; N]) -> MemResult<()> {
+        let off = (addr & (PAGE_SIZE - 1)) as usize;
+        if off + N > PAGE_SIZE as usize {
+            return self.write_bytes(addr, &bytes);
+        }
+        if !self.is_mapped(addr, N as u64) {
+            return Err(MemoryError::Unmapped { addr, len: N as u64 });
+        }
+        if let Some((base, len)) = self.reservation {
+            if addr < base + len as u64 && base < addr + N as u64 {
+                self.reservation = None;
+            }
+        }
+        self.code.invalidate(addr / PAGE_SIZE);
+        let p = self.page_mut(addr);
+        p[off..off + N].copy_from_slice(&bytes);
+        Ok(())
+    }
+    pub fn write_u8(&mut self, addr: u64, v: u8) -> MemResult<()> {
+        self.write_small(addr, [v])
+    }
+    pub fn write_u16(&mut self, addr: u64, v: u16) -> MemResult<()> {
+        self.write_small(addr, v.to_le_bytes())
     }
     fn page_mut(&mut self, addr: u64) -> &mut Box<[u8; 4096]> {
         self.pages.get_or_alloc(addr & !(PAGE_SIZE - 1))
@@ -369,6 +410,9 @@ impl GuestMemory {
     pub fn read_u8(&self, addr: u64) -> MemResult<u8> {
         Ok(self.read_array::<1>(addr)?[0])
     }
+    pub fn read_u16(&self, addr: u64) -> MemResult<u16> {
+        Ok(u16::from_le_bytes(self.read_array(addr)?))
+    }
     pub fn read_u32(&self, addr: u64) -> MemResult<u32> {
         Ok(u32::from_le_bytes(self.read_array(addr)?))
     }
@@ -389,10 +433,10 @@ impl GuestMemory {
         }
     }
     pub fn write_u32(&mut self, addr: u64, v: u32) -> MemResult<()> {
-        self.write_bytes(addr, &v.to_le_bytes())
+        self.write_small(addr, v.to_le_bytes())
     }
     pub fn write_u64(&mut self, addr: u64, v: u64) -> MemResult<()> {
-        self.write_bytes(addr, &v.to_le_bytes())
+        self.write_small(addr, v.to_le_bytes())
     }
     /// Find a raw NUL within at most count mapped guest bytes, from addr.
     /// No UTF-8 conversion, allocations or reads beyond the first NUL.
@@ -753,5 +797,34 @@ mod string_perf_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fastpath_tests {
+    use super::*;
+    #[test]
+    fn overlapping_regions_and_typed_writes() {
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 0x10000);
+        m.map_region(0x2000, 0x1000);
+        m.map_region(0x40000, 0x1000);
+        assert!(m.is_mapped(0x5000, 0x100));
+        assert!(!m.is_mapped(0x11000, 1));
+        assert!(!m.is_mapped(0x30000, 1));
+        assert!(m.is_mapped(0x40ff8, 8));
+        assert!(!m.is_mapped(0x40ff8, 9));
+        m.write_u8(0x1000, 7).unwrap();
+        m.write_u16(0x1002, 0xbeef).unwrap();
+        m.write_u32(0x1ffe, 0x01020304).unwrap(); // page-crossing
+        m.write_u64(0x3000, 0x1122334455667788).unwrap();
+        assert_eq!(m.read_u8(0x1000).unwrap(), 7);
+        assert_eq!(m.read_u16(0x1002).unwrap(), 0xbeef);
+        assert_eq!(m.read_u32(0x1ffe).unwrap(), 0x01020304);
+        assert_eq!(m.read_u64(0x3000).unwrap(), 0x1122334455667788);
+        assert!(m.write_u16(0x30000, 1).is_err());
+        m.reservation = Some((0x3000, 8));
+        m.write_u8(0x3004, 1).unwrap();
+        assert!(m.reservation.is_none());
     }
 }

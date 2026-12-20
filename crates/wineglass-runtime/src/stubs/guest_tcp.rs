@@ -154,9 +154,24 @@ fn install_transport<T: Transport>(
         "poll",
     ] {
         let sockets = provider.clone();
-        let handler = stub_handler(move |a, mem, _| {
+        // Non-TCP descriptors (stdio, bundle files, pipes) keep the earlier
+        // handler for fd-option calls instead of failing with EBADF.
+        let prior_fd_op = if matches!(op, "fcntl" | "setsockopt" | "getsockopt") {
+            reg.registered_handler(op)
+        } else {
+            None
+        };
+        let handler = stub_handler(move |a, mem, out| {
             if matches!(op, "select" | "poll") {
                 return query_readiness(&sockets, op, a, mem);
+            }
+            if matches!(op, "fcntl" | "setsockopt" | "getsockopt")
+                && !BoundedTcp::handles(a.args[0] as i32)
+            {
+                return match &prior_fd_op {
+                    Some(prior) => prior.lock().unwrap()(a, mem, out),
+                    None => outcome(Err(EBADF)),
+                };
             }
             outcome(sockets.lock().unwrap().call(op, a, mem))
         });

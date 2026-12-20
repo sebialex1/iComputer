@@ -19,6 +19,11 @@ const POLLHUP: u16 = 0x0010;
 const POLLNVAL: u16 = 0x0020;
 const POLLRDNORM: u16 = 0x0040;
 const POLL_READ: u16 = POLLIN | POLLRDNORM;
+const POLLPRI: u16 = 0x0002;
+const POLLRDBAND: u16 = 0x0080;
+const POLLWRBAND: u16 = 0x0100;
+// Priority/band readiness never fires on a TCP stream here, but curl asks for it.
+const POLL_NEVER: u16 = POLLPRI | POLLRDBAND | POLLWRBAND;
 const POLL_TERMINAL: u16 = POLLERR | POLLHUP | POLLNVAL;
 
 fn timeval_duration(mem: &GuestMemory, ptr: u64) -> Result<Option<Duration>, u32> {
@@ -131,7 +136,7 @@ fn poll_at(
         let events = u16::from_le_bytes(item[4..6].try_into().unwrap());
         let mut revents = 0;
         if fd >= 0 {
-            if events & !(POLL_READ | POLLOUT | POLL_TERMINAL) != 0 {
+            if events & !(POLL_READ | POLLOUT | POLL_TERMINAL | POLL_NEVER) != 0 {
                 return Err(ENOTSUP);
             }
             match probe(fd, events & POLL_READ != 0, events & POLLOUT != 0) {
@@ -225,7 +230,7 @@ impl Snapshot {
                 for item in data.chunks_exact(POLLFD_BYTES) {
                     let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
                     let events = u16::from_le_bytes(item[4..6].try_into().unwrap());
-                    if fd >= 0 && events & !(POLL_READ | POLLOUT | POLL_TERMINAL) != 0 {
+                    if fd >= 0 && events & !(POLL_READ | POLLOUT | POLL_TERMINAL | POLL_NEVER) != 0 {
                         return Err(ENOTSUP);
                     }
                 }

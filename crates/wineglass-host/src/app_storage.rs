@@ -73,7 +73,11 @@ pub fn read(root: &Path, path: &str) -> io::Result<Vec<u8>> {
     {
         windows::read(root, dirs, leaf)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix::read(root, dirs, leaf)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (root, dirs, leaf);
         Err(io::ErrorKind::Unsupported.into())
@@ -91,10 +95,98 @@ pub fn atomic_write(root: &Path, path: &str, data: &[u8]) -> io::Result<()> {
     {
         windows::atomic_write(root, dirs, leaf, data)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix::atomic_write(root, dirs, leaf, data)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (root, dirs, leaf);
         Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Linux/Android: symlinks are refused at every level below the container
+/// root, files open with O_NOFOLLOW, and saves are temp + fsync + rename +
+/// directory fsync so a kill mid-save leaves the old or the new file.
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::{Read, Write},
+        os::unix::fs::OpenOptionsExt,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn directory(root: &Path, dirs: &[&str]) -> io::Result<PathBuf> {
+        let mut path = root.to_path_buf();
+        for d in dirs {
+            path.push(d);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(path)
+    }
+
+    pub(super) fn read(root: &Path, dirs: &[&str], leaf: &str) -> io::Result<Vec<u8>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(directory(root, dirs)?.join(leaf))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn atomic_write(
+        root: &Path,
+        dirs: &[&str],
+        leaf: &str,
+        data: &[u8],
+    ) -> io::Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let dir = directory(root, dirs)?;
+        let destination = dir.join(leaf);
+        // Never replace a symlink or a non-regular destination.
+        match fs::symlink_metadata(&destination) {
+            Ok(m) if !m.is_file() => return Err(io::ErrorKind::PermissionDenied.into()),
+            Ok(_) | Err(_) => {}
+        }
+        let temp = dir.join(format!(
+            ".wineglass-save-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            fs::rename(&temp, &destination)?;
+            if let Ok(d) = File::open(&dir) {
+                let _ = d.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 }
 
@@ -414,7 +506,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn app_storage_reopens_and_replaces_exact_opaque_bytes() {
         let f = Fixture::new();

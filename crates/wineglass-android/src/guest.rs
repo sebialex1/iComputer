@@ -553,18 +553,44 @@ fn run_live(
             None
         };
 
+        // Take the first command (waiting for the next display deadline), then
+        // everything already queued, so a slow guest frame never makes input
+        // wait one frame per queued event.
+        let mut batch: Vec<Command> = Vec::new();
         match commands.recv_timeout(display_wait.unwrap_or(Duration::from_secs(3600))) {
-            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                return GuestExit::Closed;
-            }
+            Ok(command) => batch.push(command),
+            Err(RecvTimeoutError::Disconnected) => return GuestExit::Closed,
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(Command::Touch(pointer)) => {
-                deliver_touch(log, fw, machine, pointer, epoch, display_time);
+        }
+        while let Ok(command) = commands.try_recv() {
+            batch.push(command);
+        }
+        // Coalesce runs of Move samples to the newest one. Down/Up/Cancel keep
+        // their order so taps and releases are never lost.
+        let mut coalesced: Vec<Command> = Vec::with_capacity(batch.len());
+        for command in batch {
+            if let Command::Touch(pointer) = &command {
+                if matches!(pointer.phase, SurfacePointerPhase::Move) {
+                    if let Some(Command::Touch(previous)) = coalesced.last() {
+                        if matches!(previous.phase, SurfacePointerPhase::Move) {
+                            coalesced.pop();
+                        }
+                    }
+                }
             }
-            Ok(Command::Text(text)) => deliver_text(log, fw, machine, text),
-            Ok(Command::TextReset) => {
-                fw.lock().unwrap().reset_keyboard_baseline();
-                wlog!(log, "keyboard: new editing session, diff baseline cleared");
+            coalesced.push(command);
+        }
+        for command in coalesced {
+            match command {
+                Command::Shutdown => return GuestExit::Closed,
+                Command::Touch(pointer) => {
+                    deliver_touch(log, fw, machine, pointer, epoch, display_time);
+                }
+                Command::Text(text) => deliver_text(log, fw, machine, text),
+                Command::TextReset => {
+                    fw.lock().unwrap().reset_keyboard_baseline();
+                    wlog!(log, "keyboard: new editing session, diff baseline cleared");
+                }
             }
         }
     }

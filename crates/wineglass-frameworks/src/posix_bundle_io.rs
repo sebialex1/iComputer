@@ -40,9 +40,11 @@ const MAX_ENTROPY_READ: u64 = 4096;
 /// Entry path marking a host-randomness descriptor (never a bundle key).
 const ENTROPY_PATH: &str = "\0entropy";
 const EIO: u32 = 5;
+/// Per-call cap for SecRandomCopyBytes / CCRandomGenerateBytes.
+const MAX_ENTROPY_FILL: u64 = 1 << 20;
 
 fn is_entropy_device(raw: &str) -> bool {
-    matches!(raw, "/dev/urandom" | "/dev/random")
+    matches!(raw, "/dev/urandom" | "/dev/random" | "/dev/srandom")
 }
 
 fn host_random(buf: &mut [u8]) -> bool {
@@ -321,6 +323,52 @@ pub(super) fn install(
         }),
     );
 
+    // pread: entropy ignores the offset; bundle files read without moving it.
+    let prior = reg.registered_handler("pread");
+    let prior_nocancel = reg.registered_handler("pread$NOCANCEL").or_else(|| prior.clone());
+    for (name, fallback) in [("pread", prior), ("pread$NOCANCEL", prior_nocancel)] {
+        let files = descriptors.clone();
+        let fw = state.clone();
+        reg.register(
+            name,
+            stub_handler(move |a, mem, out| {
+                let Some(index) = slot(a.args[0] as i32) else {
+                    return if let Some(handler) = &fallback {
+                        handler.lock().unwrap()(a, mem, out)
+                    } else {
+                        fail(EBADF)
+                    };
+                };
+                let fw = fw.lock().unwrap();
+                let table = files.0.lock().unwrap();
+                let Some(entry) = table[index].as_ref() else {
+                    return fail(EBADF);
+                };
+                let count = a.args[2];
+                if count > i64::MAX as u64 || (a.args[3] as i64) < 0 {
+                    return fail(EINVAL);
+                }
+                if entry.path == ENTROPY_PATH {
+                    return fail(29); // ESPIPE: character device is not seekable
+                }
+                let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path))
+                else {
+                    return fail(EBADF);
+                };
+                let start = a.args[3];
+                if count == 0 || start >= bytes.len() as u64 {
+                    return StubOutcome::Return(0);
+                }
+                let n = count.min(MAX_READ).min(bytes.len() as u64 - start) as usize;
+                let start = start as usize;
+                if a.args[1] == 0 || mem.write_bytes(a.args[1], &bytes[start..start + n]).is_err() {
+                    return fail(EFAULT);
+                }
+                StubOutcome::Return(n as u64)
+            }),
+        );
+    }
+
     install_entropy_stubs(reg);
 
     reg.register(
@@ -370,6 +418,44 @@ fn install_entropy_stubs(reg: &mut StubRegistry) {
             }
             if len > 0 && (a.args[0] == 0 || mem.write_bytes(a.args[0], &buf).is_err()) {
                 return fail(EFAULT);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+    // int SecRandomCopyBytes(SecRandomRef, size_t count, void *bytes): 0 / -1.
+    reg.register(
+        "SecRandomCopyBytes",
+        stub_handler(|a, mem, _| {
+            let len = a.args[1];
+            if len > MAX_ENTROPY_FILL {
+                return fail(EINVAL);
+            }
+            let mut buf = vec![0u8; len as usize];
+            if !host_random(&mut buf) {
+                return StubOutcome::Return(u64::MAX);
+            }
+            if len > 0 && (a.args[2] == 0 || mem.write_bytes(a.args[2], &buf).is_err()) {
+                return fail(EFAULT);
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+    // CCRNGStatus CCRandomGenerateBytes(void *bytes, size_t count): 0 ok.
+    reg.register(
+        "CCRandomGenerateBytes",
+        stub_handler(|a, mem, _| {
+            const K_CC_PARAM_ERROR: u64 = -4300i64 as u64;
+            const K_CC_RNG_FAILURE: u64 = -4302i64 as u64;
+            let len = a.args[1];
+            if len > MAX_ENTROPY_FILL || (len > 0 && a.args[0] == 0) {
+                return StubOutcome::Return(K_CC_PARAM_ERROR);
+            }
+            let mut buf = vec![0u8; len as usize];
+            if !host_random(&mut buf) {
+                return StubOutcome::Return(K_CC_RNG_FAILURE);
+            }
+            if len > 0 && mem.write_bytes(a.args[0], &buf).is_err() {
+                return StubOutcome::Return(K_CC_PARAM_ERROR);
             }
             StubOutcome::Return(0)
         }),
@@ -785,6 +871,73 @@ mod tests {
         }
         assert!(
             matches!(call(&mut r, &mut m, "arc4random", 0, 0, 0), StubOutcome::Return(v) if v <= u64::from(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn entropy_srandom_pread_egd_and_other_devices() {
+        let (mut r, mut m, _) = fixture();
+        m.map_region(0x5000, 0x2000);
+        m.write_bytes(0x1300, b"/dev/srandom\0").unwrap();
+        m.write_bytes(0x1340, b"/dev/urandom\0").unwrap();
+        m.write_bytes(0x1380, b"/var/run/egd-pool\0").unwrap();
+        m.write_bytes(0x13c0, b"/dev/egd-pool\0").unwrap();
+        m.write_bytes(0x1500, b"/dev/null\0/dev/zero\0/dev/tty\0/dev/stdin\0").unwrap();
+        assert_eq!(call(&mut r, &mut m, "open", 0x1380, 0, 0), fail(ENOENT));
+        assert_eq!(call(&mut r, &mut m, "open", 0x13c0, 0, 0), fail(ENOENT));
+        for at in [0x1500u64, 0x150a, 0x1515, 0x151e] {
+            assert_eq!(call(&mut r, &mut m, "open", at, 0, 0), fail(ENOENT));
+        }
+        let StubOutcome::Return(fd) = call(&mut r, &mut m, "open", 0x1300, 0, 0) else {
+            panic!("srandom open");
+        };
+        // fstat looks like a character device (S_IFCHR).
+        m.write_bytes(0x6000, &[0xff; 144]).unwrap();
+        assert_eq!(call(&mut r, &mut m, "fstat", fd, 0x6000, 0), StubOutcome::Return(0));
+        let mode = u16::from_le_bytes(m.read_bytes(0x6004, 2).unwrap().try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o020000);
+        // Never EOF, non-constant across calls, bounded per call.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            assert_eq!(
+                call(&mut r, &mut m, "read", fd, 0x5000, 32),
+                StubOutcome::Return(32)
+            );
+            seen.insert(m.read_bytes(0x5000, 32).unwrap());
+        }
+        assert_eq!(seen.len(), 8);
+        assert_eq!(
+            call(&mut r, &mut m, "read", fd, 0x5000, u64::MAX >> 1),
+            StubOutcome::Return(MAX_ENTROPY_READ)
+        );
+        assert_eq!(call(&mut r, &mut m, "read", fd, 0x5000, u64::MAX), fail(EINVAL));
+        assert_eq!(call(&mut r, &mut m, "close", fd, 0, 0), StubOutcome::Return(0));
+        assert_eq!(call(&mut r, &mut m, "read", fd, 0x5000, 8), fail(EBADF));
+        // pread on a bundle file does not move the offset.
+        let StubOutcome::Return(b) = call(&mut r, &mut m, "open", 0x1000, 0, 0) else {
+            panic!();
+        };
+        assert_eq!(call(&mut r, &mut m, "pread", b, 0x5000, 2), StubOutcome::Return(2));
+        let _ = r.dispatch("pread", [b, 0x5000, 3, 2, 0, 0, 0, 0], 0, 0, 0, &mut m);
+        assert_eq!(m.read_bytes(0x5000, 3).unwrap(), b"cde");
+        // Secure-random frameworks entry points.
+        assert_eq!(
+            call(&mut r, &mut m, "SecRandomCopyBytes", 0, 48, 0x5000),
+            StubOutcome::Return(0)
+        );
+        assert!(m.read_bytes(0x5000, 48).unwrap().iter().any(|b| *b != 0));
+        assert_eq!(
+            call(&mut r, &mut m, "SecRandomCopyBytes", 0, (1 << 20) + 1, 0x5000),
+            fail(EINVAL)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "CCRandomGenerateBytes", 0x5800, 48, 0),
+            StubOutcome::Return(0)
+        );
+        assert!(m.read_bytes(0x5800, 48).unwrap().iter().any(|b| *b != 0));
+        assert_eq!(
+            call(&mut r, &mut m, "CCRandomGenerateBytes", 0, 4, 0),
+            StubOutcome::Return(-4300i64 as u64)
         );
     }
 }
