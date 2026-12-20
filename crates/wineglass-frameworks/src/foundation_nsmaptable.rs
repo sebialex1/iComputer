@@ -103,7 +103,7 @@ impl KeyEquality for Identity {}
 /// Receiver for behaviour the emulator cannot reproduce. The production
 /// implementation forwards to `wineglass_objc::missing::MissingApiLog::
 /// record_selector`, which ranks and deduplicates the call.
-pub trait MissingSink {
+pub trait MissingSink: Send {
     /// `selector` was requested but is not honoured; the table applied the
     /// documented safe default.
     fn record_selector(&mut self, class: &str, selector: &str);
@@ -460,11 +460,11 @@ mod tests {
     const VALUE_2: u64 = 0x4000;
 
     #[derive(Default)]
-    struct Recorder(Rc<RefCell<Vec<String>>>);
+    struct Recorder(Arc<Mutex<Vec<String>>>);
 
     impl MissingSink for Recorder {
         fn record_selector(&mut self, class: &str, selector: &str) {
-            self.0.borrow_mut().push(format!("{class} {selector}"));
+            self.0.lock().unwrap().push(format!("{class} {selector}"));
         }
     }
 
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_reported_and_fall_back_to_a_safe_default() {
-        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Recorder(seen.clone());
         let table = Table::new(
             OPAQUE_MEMORY | C_STRING_PERSONALITY | COPY_IN,
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(table.key_memory(), Memory::Strong);
         assert_eq!(table.value_memory(), Memory::Strong);
         assert_eq!(table.personality(), Personality::ObjectPointer);
-        let recorded = seen.borrow().clone();
+        let recorded = seen.lock().unwrap().clone();
         assert_eq!(
             recorded,
             vec![
@@ -705,5 +705,71 @@ mod tests {
         assert_eq!(table.count(), 1);
         copy.set_object(KEY_B, VALUE_2).unwrap();
         assert_eq!(table.count(), 1);
+    }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use std::sync::{Arc, Mutex};
+use wineglass_runtime::stubs::StubArgs;
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if class != CLASS {
+        return None;
+    }
+    match name {
+        "mapTableWithKeyOptions:valueOptions:" => {
+            let id = g.objc.alloc_object(CLASS);
+            g.map_tables.insert(
+                id,
+                Arc::new(Mutex::new(Table::new(a.args[2], a.args[3], None))),
+            );
+            Some(StubOutcome::Return(id))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    object: u64,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(object) != Some(CLASS) {
+        return None;
+    }
+    if name.starts_with("init") {
+        g.map_tables
+            .entry(object)
+            .or_insert_with(|| Arc::new(Mutex::new(Table::new(0, 0, None))));
+        return Some(StubOutcome::Return(object));
+    }
+    let arc = g.map_tables.get(&object)?.clone();
+    let mut table = arc.lock().unwrap_or_else(|e| e.into_inner());
+    match name {
+        "setObject:forKey:" => {
+            let _ = table.set_object(a.args[3], a.args[2]);
+            Some(StubOutcome::Return(0))
+        }
+        "objectForKey:" => Some(StubOutcome::Return(
+            table.object_for_key(a.args[2]).unwrap_or(0),
+        )),
+        "removeObjectForKey:" => {
+            let _ = table.remove_object_for_key(a.args[2]);
+            Some(StubOutcome::Return(0))
+        }
+        "removeAllObjects" => {
+            table.remove_all_objects();
+            Some(StubOutcome::Return(0))
+        }
+        "count" => Some(StubOutcome::Return(table.count() as u64)),
+        _ => None,
     }
 }

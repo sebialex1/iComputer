@@ -110,7 +110,7 @@ impl KeyEquality for Identity {}
 /// Receiver for behaviour the emulator cannot reproduce. The production
 /// implementation forwards to `wineglass_objc::missing::MissingApiLog::record_selector`,
 /// which ranks and deduplicates the call.
-pub trait MissingSink {
+pub trait MissingSink: Send {
     /// `selector` was requested but is not honoured; the table applied the
     /// documented safe default.
     fn record_selector(&mut self, class: &str, selector: &str);
@@ -566,21 +566,22 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
-        entries: Rc<RefCell<Vec<String>>>,
+        entries: Arc<Mutex<Vec<String>>>,
     }
 
     impl MissingSink for Recorder {
         fn record_selector(&mut self, class: &str, selector: &str) {
             self.entries
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(format!("{class}:{selector}"));
         }
     }
 
-    fn recording_table(options: u64) -> (HashTable, Rc<RefCell<Vec<String>>>) {
-        let entries = Rc::new(RefCell::new(Vec::new()));
+    fn recording_table(options: u64) -> (HashTable, Arc<Mutex<Vec<String>>>) {
+        let entries = Arc::new(Mutex::new(Vec::new()));
         let sink = Recorder {
-            entries: Rc::clone(&entries),
+            entries: entries.clone(),
         };
         (HashTable::new(options, Some(Box::new(sink))), entries)
     }
@@ -623,7 +624,7 @@ mod tests {
         assert_eq!(opaque.memory(), Memory::Strong);
         assert_eq!(opaque.personality(), Personality::ObjectPointer);
         opaque.pointer_functions();
-        let recorded = log.borrow().clone();
+        let recorded = log.lock().unwrap().clone();
         assert_eq!(
             recorded,
             vec![
@@ -819,7 +820,8 @@ mod tests {
         assert_eq!(table.add(MAX_ENTRIES as u64 + 1), Err(SetError::Full));
         assert_eq!(table.count(), MAX_ENTRIES);
         assert!(log
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .any(|entry| entry == "NSHashTable:addObject:member-limit"));
         // Freeing a slot admits a new member again.
@@ -1015,7 +1017,7 @@ mod tests {
         let (mut table, log) = recording_table(STRONG_MEMORY);
         table.report_unsupported("NSHashInsertIfAbsent");
         table.report_unsupported("encodeWithCoder:");
-        let recorded = log.borrow().clone();
+        let recorded = log.lock().unwrap().clone();
         assert_eq!(
             recorded,
             vec![
@@ -1025,5 +1027,139 @@ mod tests {
         );
         // Reporting does not change the table.
         assert_eq!(table.count(), 0);
+    }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use std::sync::{Arc, Mutex};
+use wineglass_runtime::stubs::StubArgs;
+
+fn nsarray(g: &mut FrameworkState, items: Vec<u64>) -> u64 {
+    let id = g.objc.alloc_object("NSArray");
+    g.arrays.insert(id, items);
+    id
+}
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if class != CLASS {
+        return None;
+    }
+    let table = match name {
+        "hashTableWithOptions:" => HashTable::new(a.args[2], None),
+        "weakObjects" => HashTable::weak_objects(),
+        "hashTableWithWeakObjects" => HashTable::hash_table_with_weak_objects(),
+        "hashTableWithStrongObjects" => HashTable::hash_table_with_strong_objects(),
+        _ => return None,
+    };
+    let id = g.objc.alloc_object(CLASS);
+    g.hash_tables.insert(id, Arc::new(Mutex::new(table)));
+    Some(StubOutcome::Return(id))
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    object: u64,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(object) != Some(CLASS) {
+        return None;
+    }
+    if name.starts_with("init") {
+        g.hash_tables
+            .entry(object)
+            .or_insert_with(|| Arc::new(Mutex::new(HashTable::new(0, None))));
+        return Some(StubOutcome::Return(object));
+    }
+    let arc = g.hash_tables.get(&object)?.clone();
+    if matches!(name, "copy" | "copyWithZone:") {
+        let copied = arc.lock().unwrap_or_else(|e| e.into_inner()).copy_table();
+        let id = g.objc.alloc_object(CLASS);
+        g.hash_tables.insert(id, Arc::new(Mutex::new(copied)));
+        return Some(StubOutcome::Return(id));
+    }
+    let other_arc = match name {
+        "unionHashTable:"
+        | "minusHashTable:"
+        | "intersectHashTable:"
+        | "intersectsHashTable:"
+        | "isSubsetOfHashTable:"
+        | "isEqualToHashTable:" => Some(g.hash_tables.get(&a.args[2])?.clone()),
+        _ => None,
+    };
+    let mut table = arc.lock().unwrap_or_else(|e| e.into_inner());
+    match name {
+        "count" => Some(StubOutcome::Return(table.count() as u64)),
+        "containsObject:" | "member:" => Some(StubOutcome::Return(if name == "member:" {
+            table.member(a.args[2]).unwrap_or(0)
+        } else {
+            u64::from(table.contains(a.args[2]))
+        })),
+        "anyObject" => Some(StubOutcome::Return(table.any_object().unwrap_or(0))),
+        "allObjects" => {
+            let items = table.all_objects();
+            drop(table);
+            Some(StubOutcome::Return(nsarray(g, items)))
+        }
+        "setRepresentation" => {
+            let items = table.set_representation();
+            drop(table);
+            Some(StubOutcome::Return(nsarray(g, items)))
+        }
+        "addObject:" => {
+            let _ = table.add(a.args[2]);
+            Some(StubOutcome::Return(0))
+        }
+        "removeObject:" => {
+            let _ = table.remove(a.args[2]);
+            Some(StubOutcome::Return(0))
+        }
+        "removeAllObjects" => {
+            table.remove_all();
+            Some(StubOutcome::Return(0))
+        }
+        "unionHashTable:" | "minusHashTable:" | "intersectHashTable:" => {
+            let other_arc = other_arc?;
+            if Arc::ptr_eq(&arc, &other_arc) {
+                if name == "minusHashTable:" {
+                    table.remove_all();
+                }
+                return Some(StubOutcome::Return(0));
+            }
+            let other = other_arc.lock().unwrap_or_else(|e| e.into_inner());
+            match name {
+                "unionHashTable:" => {
+                    table.union(&other);
+                }
+                "minusHashTable:" => {
+                    table.minus(&other);
+                }
+                _ => {
+                    table.intersect(&other);
+                }
+            }
+            Some(StubOutcome::Return(0))
+        }
+        "intersectsHashTable:" | "isSubsetOfHashTable:" | "isEqualToHashTable:" => {
+            let other_arc = other_arc?;
+            if Arc::ptr_eq(&arc, &other_arc) {
+                return Some(StubOutcome::Return(1));
+            }
+            let other = other_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match name {
+                "intersectsHashTable:" => table.intersects(&other),
+                "isSubsetOfHashTable:" => table.is_subset_of(&other),
+                _ => table.is_equal_to(&other),
+            };
+            Some(StubOutcome::Return(u64::from(result)))
+        }
+        _ => None,
     }
 }

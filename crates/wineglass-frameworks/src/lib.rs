@@ -33,6 +33,7 @@ mod foundation_nscache;
 mod foundation_nscondition;
 mod foundation_nscountedset;
 mod foundation_nsformatter_base;
+mod foundation_nshashtable;
 mod foundation_nshttpurlresponse_headers;
 mod foundation_nsindexpath;
 mod foundation_nsindexset;
@@ -42,6 +43,7 @@ mod foundation_nskeyedarchiver;
 mod foundation_nskeyedunarchiver;
 mod foundation_nslock;
 mod foundation_nsmachport;
+mod foundation_nsmaptable;
 mod foundation_nsnotificationcenter;
 mod foundation_nsnull;
 mod foundation_nsoperationqueue;
@@ -364,6 +366,8 @@ pub struct FrameworkState {
     pipes: foundation_nspipe::Pipes,
     counted_sets: foundation_nscountedset::CountedSets,
     query_items: HashMap<u64, foundation_nsurlqueryitem::QueryItem>,
+    map_tables: HashMap<u64, Arc<Mutex<foundation_nsmaptable::Table>>>,
+    hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -1926,6 +1930,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nsmaptable::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nshashtable::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -2357,6 +2371,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
                 if let Some(result) = foundation_nsurlqueryitem::instance_message(
                     &mut g, receiver, &sel_name, a,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsmaptable::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nshashtable::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
                 }
