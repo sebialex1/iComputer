@@ -95,7 +95,10 @@ pub enum Value {
     /// Keys sorted, so decoding is deterministic and comparable in tests.
     Dict(Vec<(String, Value)>),
     /// An object that carried a `$class` reference.
-    Object { class: String, fields: Vec<(String, Value)> },
+    Object {
+        class: String,
+        fields: Vec<(String, Value)>,
+    },
 }
 
 impl Value {
@@ -152,7 +155,9 @@ impl Value {
                 if let Some(flag) = self.field("NS.boolval").and_then(Value::as_bool) {
                     return Some(flag);
                 }
-                self.field("NS.intval").and_then(Value::as_int).map(|v| v != 0)
+                self.field("NS.intval")
+                    .and_then(Value::as_int)
+                    .map(|v| v != 0)
             }
             _ => None,
         }
@@ -169,7 +174,11 @@ impl Value {
                 .field("NS.dblval")
                 .and_then(Value::as_real)
                 .or_else(|| self.field("NS.fval").and_then(Value::as_real))
-                .or_else(|| self.field("NS.intval").and_then(Value::as_int).map(|v| v as f64)),
+                .or_else(|| {
+                    self.field("NS.intval")
+                        .and_then(Value::as_int)
+                        .map(|v| v as f64)
+                }),
             _ => None,
         }
     }
@@ -213,7 +222,9 @@ impl std::fmt::Display for ArchiveError {
 /// name the class that wrote the object, and a caller may ask for another
 /// class to stand in for it.
 pub fn substitute_class(map: &HashMap<String, String>, archived: &str) -> String {
-    map.get(archived).cloned().unwrap_or_else(|| archived.to_string())
+    map.get(archived)
+        .cloned()
+        .unwrap_or_else(|| archived.to_string())
 }
 
 /// Converts an archived `NSDate` (`NS.time`, seconds since 2001-01-01 UTC) to
@@ -291,9 +302,7 @@ impl KeyedArchive {
                 return Err(ArchiveError::UnsupportedVersion(version));
             }
         }
-        let objects = dict
-            .get("$objects")
-            .ok_or(ArchiveError::MissingObjects)?;
+        let objects = dict.get("$objects").ok_or(ArchiveError::MissingObjects)?;
         let objects = match objects {
             Plist::Array(items) => items.clone(),
             _ => return Err(ArchiveError::ObjectsNotArray),
@@ -347,9 +356,13 @@ impl KeyedArchive {
     pub fn root_field(&self, key: &str) -> Result<Option<Value>, ArchiveError> {
         let root = self.root()?;
         match &root {
-            Value::Dict(entries) | Value::Object { fields: entries, .. } => {
-                Ok(entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-            }
+            Value::Dict(entries)
+            | Value::Object {
+                fields: entries, ..
+            } => Ok(entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())),
             _ => Ok(None),
         }
     }
@@ -807,7 +820,9 @@ fn decode_key(g: &mut FrameworkState, reader: u64, key: &str, a: &StubArgs) -> u
             return 0;
         }
         None => {
-            log(format!("decode on {reader:#x} that was never opened for reading"));
+            log(format!(
+                "decode on {reader:#x} that was never opened for reading"
+            ));
             return 0;
         }
     };
@@ -856,9 +871,9 @@ pub(super) fn class_message(
         // error out-parameter when the data is not a keyed archive.
         "unarchiveTopLevelObjectWithData:error:" => {
             let parsed = match archived_data(g, a.args[2]) {
-                Some(data) => KeyedArchive::parse(
-                    g.data_blobs.get(&data).map(Vec::as_slice).unwrap_or(&[]),
-                ),
+                Some(data) => {
+                    KeyedArchive::parse(g.data_blobs.get(&data).map(Vec::as_slice).unwrap_or(&[]))
+                }
                 None => Err(ArchiveError::NotDictionary),
             };
             match parsed {
@@ -983,9 +998,9 @@ fn reader_message(
     let value = match sel {
         "initForReadingWithData:" => {
             let parsed = match archived_data(g, a.args[2]) {
-                Some(data) => KeyedArchive::parse(
-                    g.data_blobs.get(&data).map(Vec::as_slice).unwrap_or(&[]),
-                ),
+                Some(data) => {
+                    KeyedArchive::parse(g.data_blobs.get(&data).map(Vec::as_slice).unwrap_or(&[]))
+                }
                 None => {
                     log(format!(
                         "initForReadingWithData: of {:#x} is not data",
@@ -996,16 +1011,13 @@ fn reader_message(
             };
             match parsed {
                 Ok(archive) => {
-                    readers()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(
-                            reader,
-                            Reader {
-                                archive,
-                                secure: false,
-                            },
-                        );
+                    readers().lock().unwrap_or_else(|p| p.into_inner()).insert(
+                        reader,
+                        Reader {
+                            archive,
+                            secure: false,
+                        },
+                    );
                     reader
                 }
                 Err(error) => {
@@ -1142,7 +1154,8 @@ mod core_tests {
             ("$top", dictionary(top)),
         ]);
         let mut bytes = Vec::new();
-        root.to_writer_binary(&mut bytes).expect("writes a binary plist");
+        root.to_writer_binary(&mut bytes)
+            .expect("writes a binary plist");
         bytes
     }
 
@@ -1180,7 +1193,10 @@ mod core_tests {
     #[test]
     fn null_object_and_null_string_decode_to_nil() {
         let bytes = archive(
-            vec![Plist::String("$null".into()), dictionary(vec![("a", uid(0))])],
+            vec![
+                Plist::String("$null".into()),
+                dictionary(vec![("a", uid(0))]),
+            ],
             vec![("root", uid(1))],
         );
         let parsed = KeyedArchive::parse(&bytes).expect("parses");
@@ -1188,7 +1204,10 @@ mod core_tests {
             parsed.root().expect("root resolves"),
             Value::Dict(vec![("a".into(), Value::Null)])
         );
-        assert_eq!(parsed.top("root").expect("top reads"), Some(Value::Dict(vec![("a".into(), Value::Null)])));
+        assert_eq!(
+            parsed.top("root").expect("top reads"),
+            Some(Value::Dict(vec![("a".into(), Value::Null)]))
+        );
         assert_eq!(parsed.top("absent").expect("top reads"), None);
     }
 
@@ -1304,11 +1323,7 @@ mod core_tests {
                 dictionary(vec![("NS.intval", Plist::Integer(9.into()))]),
                 dictionary(vec![("NS.boolval", Plist::Boolean(true))]),
                 dictionary(vec![("NS.dblval", Plist::Real(2.5))]),
-                dictionary(vec![
-                    ("i", uid(1)),
-                    ("b", uid(2)),
-                    ("d", uid(3)),
-                ]),
+                dictionary(vec![("i", uid(1)), ("b", uid(2)), ("d", uid(3))]),
             ],
             vec![("root", uid(4))],
         );
@@ -1358,14 +1373,20 @@ mod core_tests {
         let reference = dictionary(vec![("CF$UID", Plist::Integer(2.into()))]);
         assert_eq!(uid_of(&reference), Some(2));
         assert_eq!(uid_of(&Plist::String("2".into())), None);
-        assert_eq!(uid_of(&dictionary(vec![("other", Plist::Integer(2.into()))])), None);
+        assert_eq!(
+            uid_of(&dictionary(vec![("other", Plist::Integer(2.into()))])),
+            None
+        );
     }
 
     #[test]
     fn wrong_archiver_and_bad_layout_are_rejected() {
         let wrong = dictionary(vec![
             ("$archiver", Plist::String("NSKeyedUnarchiver".into())),
-            ("$objects", Plist::Array(vec![Plist::String("$null".into())])),
+            (
+                "$objects",
+                Plist::Array(vec![Plist::String("$null".into())]),
+            ),
             ("$top", dictionary(vec![("root", uid(0))])),
         ]);
         let mut bytes = Vec::new();
@@ -1389,7 +1410,10 @@ mod core_tests {
         let future = dictionary(vec![
             ("$archiver", Plist::String("NSKeyedArchiver".into())),
             ("$version", Plist::Integer(200_000.into())),
-            ("$objects", Plist::Array(vec![Plist::String("$null".into())])),
+            (
+                "$objects",
+                Plist::Array(vec![Plist::String("$null".into())]),
+            ),
             ("$top", dictionary(vec![("root", uid(0))])),
         ]);
         let mut bytes = Vec::new();
@@ -1408,10 +1432,7 @@ mod core_tests {
 
     #[test]
     fn object_reference_out_of_range_is_an_error() {
-        let bytes = archive(
-            vec![Plist::String("$null".into())],
-            vec![("root", uid(9))],
-        );
+        let bytes = archive(vec![Plist::String("$null".into())], vec![("root", uid(9))]);
         let parsed = KeyedArchive::parse(&bytes).expect("parses");
         assert_eq!(parsed.root(), Err(ArchiveError::BadReference(9)));
     }
@@ -1419,10 +1440,7 @@ mod core_tests {
     #[test]
     fn self_referential_archive_stops_at_the_depth_limit() {
         let bytes = archive(
-            vec![
-                Plist::String("$null".into()),
-                Plist::Array(vec![uid(1)]),
-            ],
+            vec![Plist::String("$null".into()), Plist::Array(vec![uid(1)])],
             vec![("root", uid(1))],
         );
         let parsed = KeyedArchive::parse(&bytes).expect("parses");
@@ -1519,9 +1537,19 @@ mod tests {
         let mut mem = GuestMemory::default();
         let data = data_object(&mut g, save_archive());
         let a = args(data, 0);
-        let root = returned(class_message(&mut g, CLASS, "unarchiveObjectWithData:", &a, &mut mem));
+        let root = returned(class_message(
+            &mut g,
+            CLASS,
+            "unarchiveObjectWithData:",
+            &a,
+            &mut mem,
+        ));
         assert_ne!(root, 0);
-        let pairs = g.dictionaries.get(&root).expect("root is a dictionary").clone();
+        let pairs = g
+            .dictionaries
+            .get(&root)
+            .expect("root is a dictionary")
+            .clone();
         let value = |key: &str| {
             pairs
                 .iter()
@@ -1582,7 +1610,13 @@ mod tests {
 
         let a = args(data, 0);
         assert_eq!(
-            returned(instance_message(&mut g, reader, "initForReadingWithData:", &a, &mut mem)),
+            returned(instance_message(
+                &mut g,
+                reader,
+                "initForReadingWithData:",
+                &a,
+                &mut mem
+            )),
             reader
         );
 
@@ -1665,11 +1699,23 @@ mod tests {
             1
         );
         assert_eq!(
-            returned(instance_message(&mut g, reader, "allowsKeyedCoding", &secure, &mut mem)),
+            returned(instance_message(
+                &mut g,
+                reader,
+                "allowsKeyedCoding",
+                &secure,
+                &mut mem
+            )),
             1
         );
         assert_eq!(
-            returned(instance_message(&mut g, reader, "finishDecoding", &secure, &mut mem)),
+            returned(instance_message(
+                &mut g,
+                reader,
+                "finishDecoding",
+                &secure,
+                &mut mem
+            )),
             0
         );
         assert_eq!(
@@ -1706,7 +1752,13 @@ mod tests {
         let data = data_object(&mut g, bytes);
         let a = args(data, 0);
         assert_eq!(
-            returned(class_message(&mut g, CLASS, "unarchiveObjectWithData:", &a, &mut mem)),
+            returned(class_message(
+                &mut g,
+                CLASS,
+                "unarchiveObjectWithData:",
+                &a,
+                &mut mem
+            )),
             0
         );
         let log = missing_log().lock().unwrap_or_else(|p| p.into_inner());

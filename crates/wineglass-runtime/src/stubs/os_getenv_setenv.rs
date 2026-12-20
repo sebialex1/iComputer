@@ -88,7 +88,8 @@ impl Environment {
 
     /// Value of `name` as a string, for logging and tests.
     pub fn value_of(&self, name: &str) -> Option<&str> {
-        self.find(name).map(|index| self.entries[index].value.as_str())
+        self.find(name)
+            .map(|index| self.entries[index].value.as_str())
     }
 
     /// Address of the value of `name`, which is what the guest's `getenv`
@@ -220,9 +221,7 @@ impl Environment {
     /// against Darwin's headers can observe it.
     fn find(&self, name: &str) -> Option<usize> {
         let head = name.split_once('=').map_or(name, |(head, _)| head);
-        self.entries
-            .iter()
-            .position(|entry| entry.name == head)
+        self.entries.iter().position(|entry| entry.name == head)
     }
 
     /// Copy `value` into a fresh guest block and return its address.
@@ -385,7 +384,8 @@ mod tests {
     fn setenv_with_overwrite_replaces_the_value_and_frees_the_old_block() {
         let heap = &mut FakeHeap::new();
         let mut env = Environment::new();
-        env.setenv(Some("TMPDIR"), Some("/tmp"), true, heap).unwrap();
+        env.setenv(Some("TMPDIR"), Some("/tmp"), true, heap)
+            .unwrap();
         let old = env.getenv(Some("TMPDIR")).unwrap();
         env.setenv(Some("TMPDIR"), Some("/var/tmp"), true, heap)
             .unwrap();
@@ -487,7 +487,10 @@ mod tests {
         let old = env.getenv(Some("K")).unwrap();
         // Allow exactly the first allocation: the overwrite has to fail.
         heap.budget = Some(1);
-        assert_eq!(env.setenv(Some("K"), Some("new"), true, &mut heap), Err(ENOMEM));
+        assert_eq!(
+            env.setenv(Some("K"), Some("new"), true, &mut heap),
+            Err(ENOMEM)
+        );
         assert_eq!(env.value_of("K"), Some("old"), "value survived the failure");
         assert_eq!(env.getenv(Some("K")), Some(old));
         assert_eq!(heap.bytes_at(old), b"old\0");
@@ -549,7 +552,10 @@ mod tests {
         let mut env = Environment::seeded(
             &[
                 ("HOME", "/var/mobile/Containers/Data/Application/0000-1111"),
-                ("TMPDIR", "/var/mobile/Containers/Data/Application/0000-1111/tmp/"),
+                (
+                    "TMPDIR",
+                    "/var/mobile/Containers/Data/Application/0000-1111/tmp/",
+                ),
                 ("LANG", "en_US.UTF-8"),
             ],
             heap,

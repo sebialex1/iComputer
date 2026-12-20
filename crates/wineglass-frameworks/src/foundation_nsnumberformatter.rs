@@ -182,13 +182,13 @@ impl Decimal {
         let negative = value.is_sign_negative() && value != 0.0;
         let text = format!("{}", value.abs());
         let mut parts = text.splitn(2, '.');
-        let int = parts.next().unwrap_or("0").trim_start_matches('0').to_string();
-        let int = if int.is_empty() { "0".to_string() } else { int };
-        let frac = parts
+        let int = parts
             .next()
-            .unwrap_or("")
-            .trim_end_matches('0')
+            .unwrap_or("0")
+            .trim_start_matches('0')
             .to_string();
+        let int = if int.is_empty() { "0".to_string() } else { int };
+        let frac = parts.next().unwrap_or("").trim_end_matches('0').to_string();
         Some(Self {
             negative,
             int,
@@ -288,12 +288,12 @@ impl Decimal {
         let point = self.int.len();
         let kept = &digits[..keep_total];
         let dropped = &digits[keep_total..];
-        let (mut kept_digits, mut kept_point) = if should_increment(kept, dropped, self.negative, mode)
-        {
-            increment(kept, point)
-        } else {
-            (kept.to_vec(), point)
-        };
+        let (mut kept_digits, mut kept_point) =
+            if should_increment(kept, dropped, self.negative, mode) {
+                increment(kept, point)
+            } else {
+                (kept.to_vec(), point)
+            };
         // Digits dropped from the left of the decimal point leave zeroes, not a
         // smaller number: 1234.5 to 3 significant digits is 1230.
         while kept_digits.len() < kept_point {
@@ -873,8 +873,12 @@ pub fn note_missing(feature: &str) {
         return;
     }
     match missing_rank(feature) {
-        Some(rank) => eprintln!("[wineglass:nsnumberformatter] missing-api rank={rank} feature={feature}"),
-        None => eprintln!("[wineglass:nsnumberformatter] missing-api rank=unknown feature={feature}"),
+        Some(rank) => {
+            eprintln!("[wineglass:nsnumberformatter] missing-api rank={rank} feature={feature}")
+        }
+        None => {
+            eprintln!("[wineglass:nsnumberformatter] missing-api rank=unknown feature={feature}")
+        }
     }
 }
 
@@ -935,7 +939,10 @@ mod tests {
     /// The documented style table for en_US, one assertion per style.
     #[test]
     fn documented_style_table_en_us() {
-        assert_eq!(format(&styled(Style::None), Number::Float(1234.5678)), "1235");
+        assert_eq!(
+            format(&styled(Style::None), Number::Float(1234.5678)),
+            "1235"
+        );
         assert_eq!(
             format(&styled(Style::Decimal), Number::Float(1234.5678)),
             "1,234.568"
@@ -991,11 +998,7 @@ mod tests {
         for (mode, tie, tie_neg, just_over, just_under) in cases {
             let mut formatter = styled(Style::None);
             formatter.set_rounding_mode(mode);
-            assert_eq!(
-                format(&formatter, Number::Float(2.5)),
-                tie,
-                "{mode:?} 2.5"
-            );
+            assert_eq!(format(&formatter, Number::Float(2.5)), tie, "{mode:?} 2.5");
             assert_eq!(
                 format(&formatter, Number::Float(-2.5)),
                 tie_neg,
@@ -1116,20 +1119,32 @@ mod tests {
     #[test]
     fn parsing_family() {
         let formatter = styled(Style::Decimal);
-        assert_eq!(formatter.number_from_string("1234.5"), Some(Number::Float(1234.5)));
-        assert_eq!(formatter.number_from_string("1,234"), Some(Number::Int(1234)));
+        assert_eq!(
+            formatter.number_from_string("1234.5"),
+            Some(Number::Float(1234.5))
+        );
+        assert_eq!(
+            formatter.number_from_string("1,234"),
+            Some(Number::Int(1234))
+        );
         assert_eq!(formatter.number_from_string("-42"), Some(Number::Int(-42)));
         assert_eq!(formatter.number_from_string("+7"), Some(Number::Int(7)));
         let percent = styled(Style::Percent);
         assert_eq!(percent.number_from_string("12%"), Some(Number::Float(0.12)));
         let currency = styled(Style::Currency);
-        assert_eq!(currency.number_from_string("$1,234.50"), Some(Number::Float(1234.5)));
+        assert_eq!(
+            currency.number_from_string("$1,234.50"),
+            Some(Number::Float(1234.5))
+        );
         let mut french = styled(Style::Decimal);
         let mut locale = LocaleSymbols::default();
         locale.decimal_separator = ",".into();
         locale.grouping_separator = " ".into();
         french.set_locale(locale);
-        assert_eq!(french.number_from_string("1 234,5"), Some(Number::Float(1234.5)));
+        assert_eq!(
+            french.number_from_string("1 234,5"),
+            Some(Number::Float(1234.5))
+        );
         assert_eq!(formatter.number_from_string(""), None);
         assert_eq!(formatter.number_from_string("abc"), None);
         assert_eq!(formatter.number_from_string("1.2.3"), None);
@@ -1154,7 +1169,10 @@ mod tests {
     fn non_finite_values_are_refused() {
         let formatter = styled(Style::Decimal);
         assert_eq!(formatter.string_from_number(Number::Float(f64::NAN)), None);
-        assert_eq!(formatter.string_from_number(Number::Float(f64::INFINITY)), None);
+        assert_eq!(
+            formatter.string_from_number(Number::Float(f64::INFINITY)),
+            None
+        );
     }
 
     /// Negative zero prints without a sign, as Foundation does.
@@ -1175,4 +1193,194 @@ mod tests {
             assert_eq!(parsed, Some(Number::Float(value)), "round trip {text}");
         }
     }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(receiver) != Some("NSNumberFormatter") {
+        return None;
+    }
+    if sel == "init" {
+        g.number_formatters.insert(receiver, NumberFormatter::new());
+        return Some(StubOutcome::Return(receiver));
+    }
+    let mut fmt = g
+        .number_formatters
+        .get(&receiver)
+        .cloned()
+        .unwrap_or_else(NumberFormatter::new);
+    let outcome = match sel {
+        "setNumberStyle:" => {
+            fmt.set_style(Style::from_raw(a.args[2] as i64));
+            Some(StubOutcome::Return(0))
+        }
+        "numberStyle" => Some(StubOutcome::Return(fmt.style().as_raw() as u64)),
+        "setMinimumIntegerDigits:" => {
+            fmt.set_minimum_integer_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "minimumIntegerDigits" => Some(StubOutcome::Return(fmt.minimum_integer_digits() as u64)),
+        "setMaximumIntegerDigits:" => {
+            fmt.set_maximum_integer_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "maximumIntegerDigits" => Some(StubOutcome::Return(fmt.maximum_integer_digits() as u64)),
+        "setMinimumFractionDigits:" => {
+            fmt.set_minimum_fraction_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "minimumFractionDigits" => Some(StubOutcome::Return(fmt.minimum_fraction_digits() as u64)),
+        "setMaximumFractionDigits:" => {
+            fmt.set_maximum_fraction_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "maximumFractionDigits" => Some(StubOutcome::Return(fmt.maximum_fraction_digits() as u64)),
+        "setUsesGroupingSeparator:" => {
+            fmt.set_uses_grouping_separator(a.args[2] != 0);
+            Some(StubOutcome::Return(0))
+        }
+        "usesGroupingSeparator" => Some(StubOutcome::Return(u64::from(
+            fmt.uses_grouping_separator(),
+        ))),
+        "setGroupingSize:" => {
+            fmt.set_grouping_size(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "groupingSize" => Some(StubOutcome::Return(fmt.grouping_size() as u64)),
+        "setSecondaryGroupingSize:" => {
+            fmt.set_secondary_grouping_size(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "secondaryGroupingSize" => Some(StubOutcome::Return(fmt.secondary_grouping_size() as u64)),
+        "setUsesSignificantDigits:" => {
+            fmt.set_uses_significant_digits(a.args[2] != 0);
+            Some(StubOutcome::Return(0))
+        }
+        "usesSignificantDigits" => Some(StubOutcome::Return(u64::from(
+            fmt.uses_significant_digits(),
+        ))),
+        "setMinimumSignificantDigits:" => {
+            fmt.set_minimum_significant_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "minimumSignificantDigits" => {
+            Some(StubOutcome::Return(fmt.minimum_significant_digits() as u64))
+        }
+        "setMaximumSignificantDigits:" => {
+            fmt.set_maximum_significant_digits(a.args[2] as i64);
+            Some(StubOutcome::Return(0))
+        }
+        "maximumSignificantDigits" => {
+            Some(StubOutcome::Return(fmt.maximum_significant_digits() as u64))
+        }
+        "setAlwaysShowsDecimalSeparator:" => {
+            fmt.set_always_shows_decimal_separator(a.args[2] != 0);
+            Some(StubOutcome::Return(0))
+        }
+        "alwaysShowsDecimalSeparator" => Some(StubOutcome::Return(u64::from(
+            fmt.always_shows_decimal_separator(),
+        ))),
+        "setRoundingMode:" => {
+            fmt.set_rounding_mode(RoundingMode::from_raw(a.args[2] as i64));
+            Some(StubOutcome::Return(0))
+        }
+        "roundingMode" => Some(StubOutcome::Return(fmt.rounding_mode().as_raw() as u64)),
+        "setPositivePrefix:" => {
+            let v = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            fmt.set_positive_prefix(v);
+            Some(StubOutcome::Return(0))
+        }
+        "positivePrefix" => {
+            let text = fmt.positive_prefix();
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "setPositiveSuffix:" => {
+            let v = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            fmt.set_positive_suffix(v);
+            Some(StubOutcome::Return(0))
+        }
+        "positiveSuffix" => {
+            let text = fmt.positive_suffix();
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "setNegativePrefix:" => {
+            let v = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            fmt.set_negative_prefix(v);
+            Some(StubOutcome::Return(0))
+        }
+        "negativePrefix" => {
+            let text = fmt.negative_prefix();
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "setNegativeSuffix:" => {
+            let v = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            fmt.set_negative_suffix(v);
+            Some(StubOutcome::Return(0))
+        }
+        "negativeSuffix" => {
+            let text = fmt.negative_suffix();
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "stringFromNumber:" => {
+            let text = g
+                .decimals
+                .get(&a.args[2])
+                .and_then(|s| s.parse::<f64>().ok());
+            Some(StubOutcome::Return(
+                match text.and_then(|v| fmt.string_from_number(Number::Float(v))) {
+                    Some(text) => g.ns_string(text),
+                    None => 0,
+                },
+            ))
+        }
+        "numberFromString:" => {
+            let input = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            Some(StubOutcome::Return(match fmt.number_from_string(&input) {
+                Some(Number::Int(v)) => {
+                    let id = g.objc.alloc_object("NSNumber");
+                    g.decimals.insert(id, v.to_string());
+                    id
+                }
+                Some(Number::UInt(v)) => {
+                    let id = g.objc.alloc_object("NSNumber");
+                    g.decimals.insert(id, v.to_string());
+                    id
+                }
+                Some(Number::Float(v)) => {
+                    let id = g.objc.alloc_object("NSNumber");
+                    g.decimals.insert(id, v.to_string());
+                    id
+                }
+                None => 0,
+            }))
+        }
+        _ => None,
+    };
+    if outcome.is_some() {
+        g.number_formatters.insert(receiver, fmt);
+    }
+    outcome
 }

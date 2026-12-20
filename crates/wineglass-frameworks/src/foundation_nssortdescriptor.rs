@@ -77,7 +77,9 @@ impl Compare {
     fn compare_text(self, a: &str, b: &str) -> Ordering {
         match self {
             Self::Ordinal | Self::Localized => a.encode_utf16().cmp(b.encode_utf16()),
-            Self::Folded | Self::LocalizedFolded => fold(a).encode_utf16().cmp(fold(b).encode_utf16()),
+            Self::Folded | Self::LocalizedFolded => {
+                fold(a).encode_utf16().cmp(fold(b).encode_utf16())
+            }
             Self::LocalizedStandard => numeric_aware(&fold(a), &fold(b)),
         }
     }
@@ -107,10 +109,7 @@ fn numeric_aware(a: &str, b: &str) -> Ordering {
             }
             let da: String = a[si..i].iter().collect();
             let db: String = b[sj..j].iter().collect();
-            let (da, db) = (
-                da.trim_start_matches('0'),
-                db.trim_start_matches('0'),
-            );
+            let (da, db) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
             let ord = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
             if ord != Ordering::Equal {
                 return ord;
@@ -315,9 +314,7 @@ fn note_missing(api: &str, reason: &str) {
     let mut slots = missing_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let slot = slots
-        .iter()
-        .position(|((a, r), _)| a == api && r == reason);
+    let slot = slots.iter().position(|((a, r), _)| a == api && r == reason);
     let index = match slot {
         Some(index) => {
             slots[index].1 += 1;
@@ -332,11 +329,7 @@ fn note_missing(api: &str, reason: &str) {
         return;
     }
     let calls = slots[index].1;
-    let rank = slots
-        .iter()
-        .filter(|(_, other)| *other > calls)
-        .count()
-        + 1;
+    let rank = slots.iter().filter(|(_, other)| *other > calls).count() + 1;
     let total = slots.len();
     eprintln!(
         "[wineglass:missing-api] rank={rank}/{total} calls={calls} api={api} reason={reason}"
@@ -352,7 +345,10 @@ pub(super) fn missing_summary(top: usize) -> String {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut ranked: Vec<_> = slots.iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut out = format!("NSSortDescriptor unsupported paths: {} distinct\n", ranked.len());
+    let mut out = format!(
+        "NSSortDescriptor unsupported paths: {} distinct\n",
+        ranked.len()
+    );
     for (i, ((api, reason), calls)) in ranked.iter().take(top).enumerate() {
         out.push_str(&format!("#{} calls={} {api} ({reason})\n", i + 1, calls));
     }
@@ -388,9 +384,16 @@ fn object_value(g: &FrameworkState, object: u64) -> SortValue {
     // A modelled container or an object type with no scalar value (UIImage,
     // NSData, ...) cannot be ordered; Foundation would raise instead.
     if g.dictionaries.contains_key(&object) || g.arrays.contains_key(&object) {
-        note_missing("-[NSSortDescriptor compareObject:toObject:]", "container value has no order");
+        note_missing(
+            "-[NSSortDescriptor compareObject:toObject:]",
+            "container value has no order",
+        );
     } else {
-        let class = g.objc.object_class(object).unwrap_or("<unknown>").to_string();
+        let class = g
+            .objc
+            .object_class(object)
+            .unwrap_or("<unknown>")
+            .to_string();
         note_missing(
             "-[NSSortDescriptor compareObject:toObject:]",
             &format!("value class {class} not modelled"),
@@ -451,7 +454,11 @@ pub(super) fn class_message(
         return None;
     }
     let (key, ascending, compare) = match name {
-        "sortDescriptorWithKey:ascending:" => (key_arg(g, a.args[2], mem), a.args[3] != 0, Some(Compare::Ordinal)),
+        "sortDescriptorWithKey:ascending:" => (
+            key_arg(g, a.args[2], mem),
+            a.args[3] != 0,
+            Some(Compare::Ordinal),
+        ),
         "sortDescriptorWithKey:ascending:selector:" => {
             let selector = g
                 .objc
@@ -503,7 +510,10 @@ pub(super) fn instance_message(
     match name {
         "initWithKey:ascending:" => {
             let key = key_arg(g, a.args[2], mem);
-            store(object, SortDescriptor::new(key, a.args[3] != 0, Some(Compare::Ordinal)));
+            store(
+                object,
+                SortDescriptor::new(key, a.args[3] != 0, Some(Compare::Ordinal)),
+            );
             Some(StubOutcome::Return(object))
         }
         "initWithKey:ascending:selector:" => {
@@ -542,9 +552,7 @@ pub(super) fn instance_message(
         }
         "key" => {
             let key = load(object).and_then(|d| d.key);
-            Some(StubOutcome::Return(
-                key.map_or(0, |key| g.ns_string(key)),
-            ))
+            Some(StubOutcome::Return(key.map_or(0, |key| g.ns_string(key))))
         }
         "ascending" => {
             let ascending = load(object).is_some_and(|d| d.ascending);
@@ -598,7 +606,11 @@ pub(super) fn sorted_array(
 ) -> Option<Vec<u64>> {
     let mut parsed = Vec::with_capacity(descriptors.len());
     for id in descriptors {
-        let descriptor = if is_descriptor(g, *id) { load(*id) } else { None };
+        let descriptor = if is_descriptor(g, *id) {
+            load(*id)
+        } else {
+            None
+        };
         let Some(descriptor) = descriptor else {
             note_missing(
                 "-[NSArray sortedArrayUsingDescriptors:]",
@@ -651,11 +663,20 @@ mod tests {
         let b = text("apple");
         assert_eq!(a.compare(&b, Compare::Ordinal), Ordering::Less);
         // Uppercase sorts before lowercase in UTF-16 order.
-        assert_eq!(text("A").compare(&text("a"), Compare::Ordinal), Ordering::Less);
+        assert_eq!(
+            text("A").compare(&text("a"), Compare::Ordinal),
+            Ordering::Less
+        );
         // An astral character is a surrogate pair (D83D DE00), so it sorts
         // below a BMP character in the U+E000..U+FFFF range.
-        assert_eq!(text("😀").compare(&text("\u{ffff}"), Compare::Ordinal), Ordering::Less);
-        assert_eq!(text("same").compare(&text("same"), Compare::Ordinal), Ordering::Equal);
+        assert_eq!(
+            text("😀").compare(&text("\u{ffff}"), Compare::Ordinal),
+            Ordering::Less
+        );
+        assert_eq!(
+            text("same").compare(&text("same"), Compare::Ordinal),
+            Ordering::Equal
+        );
     }
 
     #[test]
@@ -664,22 +685,34 @@ mod tests {
             text("Zebra").compare(&text("apple"), Compare::Folded),
             Ordering::Greater
         );
-        assert_eq!(text("ABC").compare(&text("abc"), Compare::Folded), Ordering::Equal);
+        assert_eq!(
+            text("ABC").compare(&text("abc"), Compare::Folded),
+            Ordering::Equal
+        );
     }
 
     #[test]
     fn localized_standard_compare_is_numeric_aware() {
         let two = text("Level 2");
         let ten = text("Level 10");
-        assert_eq!(two.compare(&ten, Compare::LocalizedStandard), Ordering::Less);
-        assert_eq!(ten.compare(&two, Compare::LocalizedStandard), Ordering::Greater);
+        assert_eq!(
+            two.compare(&ten, Compare::LocalizedStandard),
+            Ordering::Less
+        );
+        assert_eq!(
+            ten.compare(&two, Compare::LocalizedStandard),
+            Ordering::Greater
+        );
         // Leading zeros never change the value.
         assert_eq!(
             text("file 007").compare(&text("file 7"), Compare::LocalizedStandard),
             Ordering::Equal
         );
         // Purely numeric tails compare as numbers, not strings.
-        assert_eq!(text("9").compare(&text("10"), Compare::LocalizedStandard), Ordering::Less);
+        assert_eq!(
+            text("9").compare(&text("10"), Compare::LocalizedStandard),
+            Ordering::Less
+        );
     }
 
     #[test]
@@ -712,7 +745,8 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(
-            SortValue::Date(1_700_000_000.0).compare(&SortValue::Date(1_600_000_000.0), Compare::Ordinal),
+            SortValue::Date(1_700_000_000.0)
+                .compare(&SortValue::Date(1_600_000_000.0), Compare::Ordinal),
             Ordering::Greater
         );
         // Mixed kinds have no order and must not reorder.
@@ -729,9 +763,18 @@ mod tests {
             Compare::Folded,
             Compare::LocalizedStandard,
         ] {
-            assert_eq!(SortValue::Nil.compare(&text("x"), selector), Ordering::Equal);
-            assert_eq!(text("x").compare(&SortValue::Nil, selector), Ordering::Equal);
-            assert_eq!(SortValue::Nil.compare(&SortValue::Nil, selector), Ordering::Equal);
+            assert_eq!(
+                SortValue::Nil.compare(&text("x"), selector),
+                Ordering::Equal
+            );
+            assert_eq!(
+                text("x").compare(&SortValue::Nil, selector),
+                Ordering::Equal
+            );
+            assert_eq!(
+                SortValue::Nil.compare(&SortValue::Nil, selector),
+                Ordering::Equal
+            );
         }
     }
 
@@ -782,7 +825,10 @@ mod tests {
     fn sort_is_stable_for_fully_equal_rows() {
         let only = descriptor(None, true, Compare::Ordinal);
         let rows = vec![vec![text("x")], vec![text("x")], vec![text("x")]];
-        assert_eq!(sorted_order(std::slice::from_ref(&only), &rows), vec![0, 1, 2]);
+        assert_eq!(
+            sorted_order(std::slice::from_ref(&only), &rows),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -794,7 +840,10 @@ mod tests {
             vec![SortValue::Nil],
         ];
         // Absent keys compare equal, so nothing moves.
-        assert_eq!(sorted_order(std::slice::from_ref(&by_name), &rows), vec![0, 1, 2]);
+        assert_eq!(
+            sorted_order(std::slice::from_ref(&by_name), &rows),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -802,7 +851,10 @@ mod tests {
         let blocked = SortDescriptor::new(Some("name".to_string()), true, None);
         assert_eq!(blocked.order(&text("a"), &text("b")), Ordering::Equal);
         let rows = vec![vec![text("b")], vec![text("a")]];
-        assert_eq!(sorted_order(std::slice::from_ref(&blocked), &rows), vec![0, 1]);
+        assert_eq!(
+            sorted_order(std::slice::from_ref(&blocked), &rows),
+            vec![0, 1]
+        );
     }
 
     /// Deterministic xorshift so the property tests are reproducible.
@@ -844,7 +896,11 @@ mod tests {
         let strings = sample_strings(90);
         for selector in ALL_SELECTORS {
             for a in &strings {
-                assert_eq!(text(a).compare(&text(a), selector), Ordering::Equal, "{selector:?} {a:?}");
+                assert_eq!(
+                    text(a).compare(&text(a), selector),
+                    Ordering::Equal,
+                    "{selector:?} {a:?}"
+                );
             }
             for a in &strings {
                 for b in &strings {
@@ -887,8 +943,7 @@ mod tests {
         let strings = sample_strings(120);
         for selector in ALL_SELECTORS {
             let only = descriptor(None, true, selector);
-            let rows: Vec<Vec<SortValue>> =
-                strings.iter().map(|s| vec![text(s)]).collect();
+            let rows: Vec<Vec<SortValue>> = strings.iter().map(|s| vec![text(s)]).collect();
             let order = sorted_order(std::slice::from_ref(&only), &rows);
             assert_eq!(order.len(), rows.len());
             for pair in order.windows(2) {

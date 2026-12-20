@@ -178,7 +178,13 @@ mod tests {
     #[test]
     fn a_24_mhz_counter_reduces_to_125_over_3() {
         let tb = Timebase::for_hz(24_000_000).unwrap();
-        assert_eq!(tb, Timebase { numer: 125, denom: 3 });
+        assert_eq!(
+            tb,
+            Timebase {
+                numer: 125,
+                denom: 3
+            }
+        );
         // One tick is exactly 125/3 ns; 24 ticks are exactly 1000 ns.
         assert_eq!(tb.ticks_to_nanos(24), 1_000);
         assert_eq!(tb.ticks_to_nanos(1), 41, "floored, as the fraction implies");
@@ -191,7 +197,10 @@ mod tests {
         );
         assert_eq!(
             Timebase::for_hz(1_000).unwrap(),
-            Timebase { numer: 1_000_000, denom: 1 }
+            Timebase {
+                numer: 1_000_000,
+                denom: 1
+            }
         );
         assert_eq!(Timebase::for_hz(0), None, "zero frequency has no fraction");
     }
@@ -201,13 +210,20 @@ mod tests {
         let tb = Timebase::for_hz(24_000_000).unwrap();
         assert_eq!(tb.ticks_to_nanos(u64::MAX), u64::MAX, "saturated");
         // Nanoseconds to ticks divides by 125, so the largest input still fits.
-        assert_eq!(tb.nanos_to_ticks(u64::MAX), (u64::MAX as u128 * 3 / 125) as u64);
+        assert_eq!(
+            tb.nanos_to_ticks(u64::MAX),
+            (u64::MAX as u128 * 3 / 125) as u64
+        );
         assert_eq!(tb.nanos_to_ticks(u64::MAX), 442_721_857_769_029_238);
         // A fraction whose denominator exceeds its numerator multiplies upward
         // and saturates there.
         let stretching = Timebase { numer: 1, denom: 3 };
         assert_eq!(stretching.nanos_to_ticks(u64::MAX), u64::MAX, "saturated");
-        assert_eq!(stretching.nanos_to_ticks(1_000), 3_000, "exact when it fits");
+        assert_eq!(
+            stretching.nanos_to_ticks(1_000),
+            3_000,
+            "exact when it fits"
+        );
         // A zero denominator is unusable and cannot divide by zero.
         let broken = Timebase { numer: 1, denom: 0 };
         assert!(!broken.is_usable());

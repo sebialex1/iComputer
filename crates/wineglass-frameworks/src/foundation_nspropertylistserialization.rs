@@ -95,11 +95,9 @@ pub(super) fn class_message(
         "propertyListFromData:mutabilityOption:format:errorDescription:" => {
             read_deprecated(g, a, mem)
         }
-        "propertyList:isValidForFormat:" => StubOutcome::Return(u64::from(is_valid_for_format(
-            g,
-            a.args[2],
-            a.args[3],
-        ))),
+        "propertyList:isValidForFormat:" => {
+            StubOutcome::Return(u64::from(is_valid_for_format(g, a.args[2], a.args[3])))
+        }
         _ => return None,
     })
 }
@@ -724,7 +722,10 @@ impl<'a> XmlReader<'a> {
                 } else {
                     self.read_text("real")?
                 };
-                let value = text.trim().parse::<f64>().map_err(|_| ParseError::BadNumber)?;
+                let value = text
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| ParseError::BadNumber)?;
                 // Property lists carry finite reals only.
                 value
                     .is_finite()
@@ -794,7 +795,10 @@ fn decode_entities(text: &str) -> Result<String, ParseError> {
             _ => {
                 // Numeric character references are legal XML and appear in
                 // hand-edited property lists.
-                let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                let code = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex, 16).ok()
                 } else if let Some(dec) = entity.strip_prefix('#') {
                     dec.parse::<u32>().ok()
@@ -812,8 +816,7 @@ fn decode_entities(text: &str) -> Result<String, ParseError> {
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -918,7 +921,11 @@ fn parse_iso8601(text: &str) -> Option<f64> {
     }
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
@@ -926,7 +933,10 @@ fn parse_iso8601(text: &str) -> Option<f64> {
     let mut rest = &text[19..];
     let mut fraction = 0.0;
     if let Some(stripped) = rest.strip_prefix('.') {
-        let digits: String = stripped.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = stripped
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if digits.is_empty() {
             return None;
         }
@@ -954,7 +964,11 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
-    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
     let day_of_era = shifted - era * 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -1032,7 +1046,9 @@ impl BinaryBuilder {
                 out.extend_from_slice(&real.to_be_bytes());
                 Ok(self.push(Node::Bytes(out)))
             }
-            Plist::Boolean(flag) => Ok(self.push(Node::Bytes(vec![if *flag { 0x09 } else { 0x08 }]))),
+            Plist::Boolean(flag) => {
+                Ok(self.push(Node::Bytes(vec![if *flag { 0x09 } else { 0x08 }])))
+            }
             Plist::Data(bytes) => {
                 let mut out = data_header(0x40, 0x4F, bytes.len())?;
                 out.extend_from_slice(bytes);
@@ -1221,7 +1237,12 @@ fn parse_binary(bytes: &[u8]) -> Result<Plist, ParseError> {
 }
 
 impl<'a> BinaryReader<'a> {
-    fn object(&self, index: usize, depth: usize, path: &mut Vec<usize>) -> Result<Plist, ParseError> {
+    fn object(
+        &self,
+        index: usize,
+        depth: usize,
+        path: &mut Vec<usize>,
+    ) -> Result<Plist, ParseError> {
         if depth >= MAX_DEPTH {
             return Err(ParseError::TooDeep);
         }
@@ -1387,10 +1408,7 @@ impl<'a> BinaryReader<'a> {
             return Ok((nibble, start + 1));
         }
         // The 0x_F marker stores the count as an integer object right after it.
-        let count_marker = *self
-            .bytes
-            .get(start + 1)
-            .ok_or(ParseError::Truncated)?;
+        let count_marker = *self.bytes.get(start + 1).ok_or(ParseError::Truncated)?;
         if count_marker >> 4 != 0x1 {
             return Err(ParseError::BadLength);
         }
@@ -1563,7 +1581,11 @@ fn object_from_plist(
         Plist::String(text) => Ok(g.ns_string(text.clone())),
         Plist::Boolean(flag) => Ok(number_object(
             g,
-            if *flag { "1".to_string() } else { "0".to_string() },
+            if *flag {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
         )),
         Plist::Integer(number) => Ok(number_object(g, number.to_string())),
         Plist::Real(real) => Ok(number_object(g, format_real(*real))),
@@ -1662,7 +1684,8 @@ fn record_missing(selector: &'static str, reason: &'static str) {
         // Already reported; repeat hits only raise the recorded count.
         return;
     }
-    let mut ranked: Vec<(MissingKey, u64)> = counts.iter().map(|(key, calls)| (*key, *calls)).collect();
+    let mut ranked: Vec<(MissingKey, u64)> =
+        counts.iter().map(|(key, calls)| (*key, *calls)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let position = ranked
         .iter()
@@ -1681,7 +1704,13 @@ fn record_missing(selector: &'static str, reason: &'static str) {
 }
 
 /// Log-shaped missing-API line; kept pure so its format is testable.
-fn format_missing(rank: usize, distinct: usize, calls: u64, selector: &str, reason: &str) -> String {
+fn format_missing(
+    rank: usize,
+    distinct: usize,
+    calls: u64,
+    selector: &str,
+    reason: &str,
+) -> String {
     // Impact mirrors the shared missing-API score: an unsupported property-list
     // path costs the caller both the call and its result.
     let impact = calls * 2;
@@ -1819,22 +1848,35 @@ mod tests {
             Some("wineglass")
         );
         assert_eq!(
-            g.decimals.get(&lookup(&g, read, "version").unwrap()).map(String::as_str),
+            g.decimals
+                .get(&lookup(&g, read, "version").unwrap())
+                .map(String::as_str),
             Some("3")
         );
         assert_eq!(
-            g.decimals.get(&lookup(&g, read, "ratio").unwrap()).map(String::as_str),
+            g.decimals
+                .get(&lookup(&g, read, "ratio").unwrap())
+                .map(String::as_str),
             Some("1.5")
         );
-        let tags = g.arrays.get(&lookup(&g, read, "tags").unwrap()).cloned().unwrap();
+        let tags = g
+            .arrays
+            .get(&lookup(&g, read, "tags").unwrap())
+            .cloned()
+            .unwrap();
         assert_eq!(tags.len(), 2);
         assert_eq!(g.strings.get(&tags[0]).map(String::as_str), Some("a"));
         assert_eq!(g.strings.get(&tags[1]).map(String::as_str), Some("b"));
         assert_eq!(
-            g.data_blobs.get(&lookup(&g, read, "blob").unwrap()).map(Vec::as_slice),
+            g.data_blobs
+                .get(&lookup(&g, read, "blob").unwrap())
+                .map(Vec::as_slice),
             Some([1u8, 2, 3].as_slice())
         );
-        assert_eq!(g.dates.get(&lookup(&g, read, "when").unwrap()).copied(), Some(1_700_000_000.0));
+        assert_eq!(
+            g.dates.get(&lookup(&g, read, "when").unwrap()).copied(),
+            Some(1_700_000_000.0)
+        );
     }
 
     #[test]
@@ -1869,7 +1911,9 @@ mod tests {
         assert_ne!(read, 0);
         assert_eq!(mem.read_u64(0x1000).unwrap(), FORMAT_BINARY);
         assert_eq!(
-            g.decimals.get(&lookup(&g, read, "version").unwrap()).map(String::as_str),
+            g.decimals
+                .get(&lookup(&g, read, "version").unwrap())
+                .map(String::as_str),
             Some("3")
         );
         assert_eq!(
@@ -1894,7 +1938,8 @@ mod tests {
             ),
         ]);
         let xml = parse_xml(&write_xml(&value)).expect("XML parses");
-        let binary = parse_binary(&write_binary(&value).expect("binary writes")).expect("binary parses");
+        let binary =
+            parse_binary(&write_binary(&value).expect("binary writes")).expect("binary parses");
         assert_eq!(xml, value);
         assert_eq!(binary, value);
     }
@@ -1915,7 +1960,10 @@ mod tests {
         assert_eq!(outcome, StubOutcome::Return(0));
         let error = mem.read_u64(0x2000).unwrap();
         assert_ne!(error, 0, "documented NSError out parameter");
-        assert_eq!(g.errors.get(&error).map(|(code, _)| *code), Some(READ_CORRUPT));
+        assert_eq!(
+            g.errors.get(&error).map(|(code, _)| *code),
+            Some(READ_CORRUPT)
+        );
         // A NULL error pointer must fail cleanly without writing anywhere.
         assert_eq!(
             send(
@@ -1956,7 +2004,10 @@ mod tests {
         );
         assert_eq!(outcome, StubOutcome::Return(0));
         let error = mem.read_u64(0x3000).unwrap();
-        assert_eq!(g.errors.get(&error).map(|(code, _)| *code), Some(WRITE_INVALID));
+        assert_eq!(
+            g.errors.get(&error).map(|(code, _)| *code),
+            Some(WRITE_INVALID)
+        );
         // The same selector accepts XML, so the refusal is format-specific.
         assert_ne!(
             send(
@@ -1984,7 +2035,10 @@ mod tests {
             StubOutcome::Return(0)
         );
         let error = mem.read_u64(0x3100).unwrap();
-        assert_eq!(g.errors.get(&error).map(|(code, _)| *code), Some(WRITE_INVALID));
+        assert_eq!(
+            g.errors.get(&error).map(|(code, _)| *code),
+            Some(WRITE_INVALID)
+        );
     }
 
     #[test]
@@ -2037,7 +2091,10 @@ mod tests {
             StubOutcome::Return(id) => id,
             other => panic!("unexpected {other:?}"),
         };
-        assert!(g.data_blobs.get(&data).is_some(), "deprecated write yields NSData");
+        assert!(
+            g.data_blobs.get(&data).is_some(),
+            "deprecated write yields NSData"
+        );
         let read = match send(
             &mut g,
             "propertyListFromData:mutabilityOption:format:errorDescription:",
@@ -2124,10 +2181,14 @@ mod tests {
         let mut g = new_state();
         let mut mem = GuestMemory::new();
         assert!(class_message(&mut g, CLASS, "description", &args([0; 8]), &mut mem).is_none());
-        assert!(
-            class_message(&mut g, "NSString", "stringWithString:", &args([0; 8]), &mut mem)
-                .is_none()
-        );
+        assert!(class_message(
+            &mut g,
+            "NSString",
+            "stringWithString:",
+            &args([0; 8]),
+            &mut mem
+        )
+        .is_none());
     }
 
     #[test]
@@ -2154,7 +2215,10 @@ mod tests {
         );
         assert_eq!(parse_iso8601("2023-11-14T22:13:20Z"), Some(1_700_000_000.0));
         assert_eq!(parse_iso8601("2000-02-29T00:00:00Z"), Some(951_782_400.0));
-        assert_eq!(parse_iso8601("2023-11-14T22:13:20.500Z"), Some(1_700_000_000.5));
+        assert_eq!(
+            parse_iso8601("2023-11-14T22:13:20.500Z"),
+            Some(1_700_000_000.5)
+        );
         assert_eq!(parse_iso8601("2023-11-14T22:13:20+02:00"), None);
         assert_eq!(parse_iso8601("2023-13-01T00:00:00Z"), None);
     }
@@ -2170,7 +2234,10 @@ mod tests {
             assert_eq!(base64_decode(&base64_encode(raw)).as_deref(), Some(raw));
         }
         // Whitespace inside <data> is ignored by the XML reader.
-        assert_eq!(base64_decode("Zm9v\n  ").as_deref(), Some(b"foo".as_slice()));
+        assert_eq!(
+            base64_decode("Zm9v\n  ").as_deref(),
+            Some(b"foo".as_slice())
+        );
         assert!(base64_decode("Zm9v!").is_none());
     }
 
@@ -2203,7 +2270,11 @@ mod tests {
             b"<plist><date>yesterday</date></plist>",
             b"<plist><string>x</string></plist>trailing",
         ] {
-            assert!(parse_xml(document).is_err(), "{:?}", String::from_utf8_lossy(document));
+            assert!(
+                parse_xml(document).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(document)
+            );
         }
     }
 }

@@ -111,21 +111,39 @@ mod tests {
         let formatter = g.objc.alloc_object(CLASS);
         let mut mem = GuestMemory::new();
         assert_eq!(
-            returned(instance_message(&mut g, formatter, "stringForObjectValue:", &args(0x2000, 0, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                formatter,
+                "stringForObjectValue:",
+                &args(0x2000, 0, 0),
+                &mut mem
+            )),
             0
         );
         // `editingStringForObjectValue:` documents that it invokes the abstract method, so it also
         // answers nil.
         assert_eq!(
-            returned(instance_message(&mut g, formatter, "editingStringForObjectValue:", &args(0x2000, 0, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                formatter,
+                "editingStringForObjectValue:",
+                &args(0x2000, 0, 0),
+                &mut mem
+            )),
             0
         );
         let summary = missing_log()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .summary(MISSING_SUMMARY_TOP);
-        assert!(summary.contains("NSFormatter stringForObjectValue:"), "{summary}");
-        assert!(summary.contains("impact="), "ranked summary missing impact: {summary}");
+        assert!(
+            summary.contains("NSFormatter stringForObjectValue:"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("impact="),
+            "ranked summary missing impact: {summary}"
+        );
     }
 
     #[test]
@@ -195,11 +213,23 @@ mod tests {
         let other = g.objc.alloc_object("NSNumberFormatter");
         let mut mem = GuestMemory::new();
         assert_eq!(
-            returned(instance_message(&mut g, formatter, "init", &args(0, 0, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                formatter,
+                "init",
+                &args(0, 0, 0),
+                &mut mem
+            )),
             formatter
         );
         assert_eq!(
-            instance_message(&mut g, other, "stringForObjectValue:", &args(0x2000, 0, 0), &mut mem),
+            instance_message(
+                &mut g,
+                other,
+                "stringForObjectValue:",
+                &args(0x2000, 0, 0),
+                &mut mem
+            ),
             None
         );
     }

@@ -195,7 +195,11 @@ fn probe() -> &'static Mutex<Probe> {
 
 #[cfg(test)]
 fn last_line() -> String {
-    probe().lock().unwrap_or_else(|p| p.into_inner()).last.clone()
+    probe()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .last
+        .clone()
 }
 
 fn missing_api(name: String, main: bool, site: u64) {
@@ -282,7 +286,10 @@ mod tests {
         let line = last_line();
         assert!(line.contains("NSThread detachNewThreadSelector"), "{line}");
         assert!(line.contains("impact="), "{line}");
-        assert!(line.contains("guest thread creation is runtime-private"), "{line}");
+        assert!(
+            line.contains("guest thread creation is runtime-private"),
+            "{line}"
+        );
         // Void selector: no consumed-return risk is claimed.
         assert!(line.contains("ret_unknown=0"), "{line}");
     }
@@ -309,9 +316,16 @@ mod tests {
         reset_for_test();
         let nil_route = format!("{CLASS} {DETACH} (nil target or selector)");
         // Nothing can be sent to a nil target; still void, still recorded.
-        assert_eq!(class_message(CLASS, DETACH, 0, 0x2000, true, 0x401000), Some(0));
+        assert_eq!(
+            class_message(CLASS, DETACH, 0, 0x2000, true, 0x401000),
+            Some(0)
+        );
         assert_eq!(missing_calls(&nil_route), 1);
-        assert!(last_line().contains("nil target or selector"), "{}", last_line());
+        assert!(
+            last_line().contains("nil target or selector"),
+            "{}",
+            last_line()
+        );
         // A valid call is a different route, so it does not merge with this one.
         let valid = format!("{CLASS} {DETACH}");
         assert_eq!(detach(true), Some(0));
@@ -323,7 +337,10 @@ mod tests {
         let _guard = test_guard();
         reset_for_test();
         // Other classes keep their existing handling.
-        assert_eq!(class_message("NSObject", DETACH, 1, 2, true, 0x401000), None);
+        assert_eq!(
+            class_message("NSObject", DETACH, 1, 2, true, 0x401000),
+            None
+        );
         assert_eq!(class_message("NSLock", DETACH, 1, 2, true, 0x401000), None);
         // Selectors this family does not document are not claimed.
         for other in [
@@ -334,7 +351,11 @@ mod tests {
             "exit",
             "currentThread",
         ] {
-            assert_eq!(class_message(CLASS, other, 1, 2, true, 0x401000), None, "{other}");
+            assert_eq!(
+                class_message(CLASS, other, 1, 2, true, 0x401000),
+                None,
+                "{other}"
+            );
         }
     }
 
@@ -350,7 +371,10 @@ mod tests {
         assert!(worker_line.contains("main=0 "), "{worker_line}");
         // Main-thread call on a distinct route: calls=1, main=1 -> impact 5,
         // so it ranks above the worker route.
-        assert_eq!(class_message(CLASS, DETACH, 0, 0x2000, true, 0x401000), Some(0));
+        assert_eq!(
+            class_message(CLASS, DETACH, 0, 0x2000, true, 0x401000),
+            Some(0)
+        );
         let main_line = last_line();
         assert!(main_line.contains("#1 "), "{main_line}");
         assert!(main_line.contains("impact=5 "), "{main_line}");

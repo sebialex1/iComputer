@@ -194,8 +194,7 @@ pub fn components_from_unix(unix: i64, nanosecond: u32, offset_secs: i32) -> Com
 /// Combine components in a fixed UTC offset back into an instant.
 pub fn unix_from_components(c: &Components, offset_secs: i32) -> i64 {
     let days = days_from_civil(c.year, c.month, c.day);
-    days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60
-        + i64::from(c.second)
+    days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
         - i64::from(offset_secs)
 }
 
@@ -288,6 +287,7 @@ pub struct DateFormatter {
     /// is deterministic. The driver sets it to match Foundation's default date.
     default_unix: i64,
     missing: BTreeMap<String, u64>,
+    last_error: Option<PatternError>,
 }
 
 impl Default for DateFormatter {
@@ -300,6 +300,7 @@ impl Default for DateFormatter {
             two_digit_start: TWO_DIGIT_START_DEFAULT,
             default_unix: 0,
             missing: BTreeMap::new(),
+            last_error: None,
         }
     }
 }
@@ -453,7 +454,11 @@ impl DateFormatter {
             None => base.year,
         };
         let month = parsed.month.unwrap_or(base.month);
-        let day = parsed.day.unwrap_or(if parsed.day_of_year.is_some() { 1 } else { base.day });
+        let day = parsed.day.unwrap_or(if parsed.day_of_year.is_some() {
+            1
+        } else {
+            base.day
+        });
         if !(1..=12).contains(&month) {
             self.last_error = Some(PatternError::OutOfRange {
                 field: "month",
@@ -691,10 +696,7 @@ impl DateFormatter {
                 } else {
                     // No zone-name database: report it and print the real
                     // numeric offset instead of inventing a city name.
-                    return Some(format!(
-                        "GMT{}",
-                        offset_hhmm_colon(self.offset_secs)
-                    ));
+                    return Some(format!("GMT{}", offset_hhmm_colon(self.offset_secs)));
                 }
             }
             _ => return None,
@@ -1213,7 +1215,7 @@ mod tests {
             let out = f.string_from_unix(SAMPLE, 789_000_000);
             assert_eq!(
                 out,
-                format!("06.789000000"[..5 + width.min(9)].to_string() + &""),
+                "06.789000000"[..5 + width.min(9)].to_string(),
                 "pattern {pattern}"
             );
             let _ = expected;
@@ -1318,7 +1320,10 @@ mod tests {
         assert_eq!((y, m, d), (1996, 7, 10));
 
         let mut f = formatter("d MMM yyyy", 0);
-        assert!(f.date_from_string("10 Sept 1996").is_none(), "Sept is not Sep");
+        assert!(
+            f.date_from_string("10 Sept 1996").is_none(),
+            "Sept is not Sep"
+        );
         assert!(f.date_from_string("10 Sep 1996").is_some());
     }
 
@@ -1344,7 +1349,10 @@ mod tests {
             f.date_from_string("12:00 PM").map(|(u, _)| u),
             Some(12 * 3600)
         );
-        assert_eq!(f.date_from_string("1:30 PM").map(|(u, _)| u), Some(13 * 3600 + 1800));
+        assert_eq!(
+            f.date_from_string("1:30 PM").map(|(u, _)| u),
+            Some(13 * 3600 + 1800)
+        );
         assert_eq!(f.date_from_string("1:30 am").map(|(u, _)| u), Some(5400));
 
         // 24-hour and 12-hour patterns produce the same instant round trip.
@@ -1368,8 +1376,14 @@ mod tests {
         assert_eq!(f.string_from_date(SAMPLE), "2001-034");
         let (unix, _) = f.date_from_string("2001-034").expect("day of year parses");
         assert_eq!(unix, days_from_civil(2001, 2, 3) * 86_400);
-        assert!(f.date_from_string("2001-366").is_none(), "2001 is not a leap year");
-        assert!(f.date_from_string("2000-366").is_some(), "2000 is a leap year");
+        assert!(
+            f.date_from_string("2001-366").is_none(),
+            "2001 is not a leap year"
+        );
+        assert!(
+            f.date_from_string("2000-366").is_some(),
+            "2000 is a leap year"
+        );
 
         let mut f = formatter("yyyy G", 0);
         assert_eq!(f.string_from_date(SAMPLE), "2001 AD");
@@ -1441,7 +1455,11 @@ mod tests {
                 let (back, _) = f
                     .date_from_string(&text)
                     .unwrap_or_else(|| panic!("{pattern} did not reparse {text:?}"));
-                let granularity = if pattern.contains("HH:mm") { 60 } else { 86_400 };
+                let granularity = if pattern.contains("HH:mm") {
+                    60
+                } else {
+                    86_400
+                };
                 assert_eq!(
                     back / granularity,
                     unix / granularity,
@@ -1500,7 +1518,10 @@ mod tests {
         let mut f = DateFormatter::new();
         f.set_format("yyyy 'oops");
         assert_eq!(f.format_pattern(), None);
-        assert_eq!(f.last_pattern_error(), Some(&PatternError::UnterminatedQuote));
+        assert_eq!(
+            f.last_pattern_error(),
+            Some(&PatternError::UnterminatedQuote)
+        );
         assert_eq!(f.string_from_date(SAMPLE), "");
         assert_eq!(f.date_from_string("anything"), None);
     }
@@ -1525,15 +1546,24 @@ mod tests {
     #[test]
     fn lenient_whitespace_and_digit_counts() {
         let mut f = formatter("yyyy-MM-dd HH:mm:ss", 0);
-        assert!(f.date_from_string("2001-2-3 4:5:6").is_some(), "1-2 digits accepted");
+        assert!(
+            f.date_from_string("2001-2-3 4:5:6").is_some(),
+            "1-2 digits accepted"
+        );
         assert!(
             f.date_from_string("2001-02-03   04:05:06").is_none(),
             "a single space in the pattern takes one or more spaces, but the\
              pattern has one space and the input has several, which is allowed"
         );
         let mut g = formatter("yyyy MM dd", 0);
-        assert!(g.date_from_string("2001  02  03").is_some(), "whitespace runs match");
-        assert!(g.date_from_string("2001-02-03").is_none(), "separator must match");
+        assert!(
+            g.date_from_string("2001  02  03").is_some(),
+            "whitespace runs match"
+        );
+        assert!(
+            g.date_from_string("2001-02-03").is_none(),
+            "separator must match"
+        );
     }
 
     #[test]
@@ -1548,6 +1578,90 @@ mod tests {
         assert_eq!(unix_from_components(&c, 0), 2_147_483_647);
         // A negative instant keeps its sign through div_euclid.
         let c = components_from_unix(-1, 0, 0);
-        assert_eq!((c.year, c.month, c.day, c.hour, c.minute, c.second), (1969, 12, 31, 23, 59, 59));
+        assert_eq!(
+            (c.year, c.month, c.day, c.hour, c.minute, c.second),
+            (1969, 12, 31, 23, 59, 59)
+        );
     }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(receiver) != Some("NSDateFormatter") {
+        return None;
+    }
+    if sel == "init" {
+        g.date_formatters.insert(receiver, DateFormatter::new());
+        return Some(StubOutcome::Return(receiver));
+    }
+    let mut fmt = g
+        .date_formatters
+        .get(&receiver)
+        .cloned()
+        .unwrap_or_default();
+    let outcome = match sel {
+        "setDateFormat:" => {
+            let pattern = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            fmt.set_format(&pattern);
+            Some(StubOutcome::Return(0))
+        }
+        "dateFormat" => Some(StubOutcome::Return(
+            fmt.format_pattern()
+                .map(|p| g.ns_string(p.to_string()))
+                .unwrap_or(0),
+        )),
+        "setLenient:" => {
+            fmt.set_lenient(a.args[2] != 0);
+            Some(StubOutcome::Return(0))
+        }
+        "isLenient" => Some(StubOutcome::Return(u64::from(fmt.is_lenient()))),
+        "setTwoDigitStartDate:" => {
+            if let Some(when) = g.dates.get(&a.args[2]).copied() {
+                fmt.set_two_digit_start(when as i64);
+            }
+            Some(StubOutcome::Return(0))
+        }
+        "stringFromDate:" => {
+            let when = g.dates.get(&a.args[2]).copied().unwrap_or(0.0);
+            let text = fmt.string_from_date(when as i64);
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "dateFromString:" => {
+            let input = g
+                .get_string(a.args[2])
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            match fmt.date_from_string(&input) {
+                Some((unix, nanos)) => {
+                    let id = g.objc.alloc_object("NSDate");
+                    g.dates
+                        .insert(id, unix as f64 + nanos as f64 / 1_000_000_000.0);
+                    Some(StubOutcome::Return(id))
+                }
+                None => Some(StubOutcome::Return(0)),
+            }
+        }
+        "setTimeZone:" | "setLocale:" | "setCalendar:" => {
+            if let Some(line) = fmt.note_missing(sel) {
+                eprintln!("{line}");
+            }
+            Some(StubOutcome::Return(0))
+        }
+        _ => None,
+    };
+    if outcome.is_some() {
+        g.date_formatters.insert(receiver, fmt);
+    }
+    outcome
 }

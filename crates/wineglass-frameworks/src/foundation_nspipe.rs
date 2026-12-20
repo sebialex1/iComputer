@@ -34,11 +34,7 @@ const HANDLE_CLASS: &str = "NSFileHandle";
 /// full; this model records that instead of growing without limit.
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
 
-const PIPE_SELECTORS: &[&str] = &[
-    "init",
-    "fileHandleForReading",
-    "fileHandleForWriting",
-];
+const PIPE_SELECTORS: &[&str] = &["init", "fileHandleForReading", "fileHandleForWriting"];
 
 const HANDLE_SELECTORS: &[&str] = &[
     "writeData:",
@@ -114,7 +110,10 @@ impl Pipes {
 
     /// Return the stable `NSFileHandle` end for `pipe`, creating it on first use.
     fn handle(&mut self, objc: &mut ObjcRuntime, pipe: u64, writer: bool) -> u64 {
-        let existing = self.pipes.get(&pipe).map(|p| if writer { p.writer } else { p.reader });
+        let existing = self
+            .pipes
+            .get(&pipe)
+            .map(|p| if writer { p.writer } else { p.reader });
         if let Some(id) = existing.filter(|id| *id != 0) {
             return id;
         }
@@ -129,11 +128,14 @@ impl Pipes {
         }
         id
     }
-
 }
 
 /// Materialise pipe bytes as a fresh `NSData` object.
-fn data(objc: &mut ObjcRuntime, blobs: &mut std::collections::HashMap<u64, Vec<u8>>, bytes: Vec<u8>) -> u64 {
+fn data(
+    objc: &mut ObjcRuntime,
+    blobs: &mut std::collections::HashMap<u64, Vec<u8>>,
+    bytes: Vec<u8>,
+) -> u64 {
     let id = objc.alloc_object("NSData");
     blobs.insert(id, bytes);
     id
@@ -143,12 +145,18 @@ pub(super) fn register_class(objc: &mut ObjcRuntime) {
     objc.register_class(
         PIPE_CLASS,
         Some("NSObject"),
-        PIPE_SELECTORS.iter().map(|name| (*name).to_owned()).collect(),
+        PIPE_SELECTORS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
     );
     objc.register_class(
         HANDLE_CLASS,
         Some("NSObject"),
-        HANDLE_SELECTORS.iter().map(|name| (*name).to_owned()).collect(),
+        HANDLE_SELECTORS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
     );
 }
 
@@ -198,18 +206,14 @@ pub(super) fn instance_message(
     }
 }
 
-fn handle_message(
-    g: &mut FrameworkState,
-    endpoint: Endpoint,
-    name: &str,
-    a: &StubArgs<'_>,
-) -> u64 {
+fn handle_message(g: &mut FrameworkState, endpoint: Endpoint, name: &str, a: &StubArgs<'_>) -> u64 {
     match name {
         "writeData:" => {
             let bytes = g.data_blobs.get(&a.args[2]).cloned();
             let Some(bytes) = bytes else {
                 // Foundation raises for a non-NSData argument; we record it.
-                g.pipes.record_unsupported(HANDLE_CLASS, "writeData: (non-NSData)", a);
+                g.pipes
+                    .record_unsupported(HANDLE_CLASS, "writeData: (non-NSData)", a);
                 return 0;
             };
             let Some(pipe) = g.pipes.pipes.get_mut(&endpoint.pipe) else {
@@ -217,14 +221,18 @@ fn handle_message(
             };
             if !endpoint.writer || pipe.write_closed {
                 // Writing to a closed writing end raises on iOS.
-                g.pipes.record_unsupported(HANDLE_CLASS, "writeData: (write end closed)", a);
+                g.pipes
+                    .record_unsupported(HANDLE_CLASS, "writeData: (write end closed)", a);
                 return 0;
             }
             let room = MAX_BUFFER.saturating_sub(pipe.buffer.len());
             if bytes.len() > room {
-                pipe.overflow_bytes = pipe.overflow_bytes.saturating_add((bytes.len() - room) as u64);
+                pipe.overflow_bytes = pipe
+                    .overflow_bytes
+                    .saturating_add((bytes.len() - room) as u64);
                 pipe.buffer.extend(&bytes[..room]);
-                g.pipes.record_unsupported(HANDLE_CLASS, "writeData: (buffer full)", a);
+                g.pipes
+                    .record_unsupported(HANDLE_CLASS, "writeData: (buffer full)", a);
             } else {
                 pipe.buffer.extend(bytes);
             }
@@ -235,7 +243,9 @@ fn handle_message(
             data(&mut g.objc, &mut g.data_blobs, bytes)
         }
         "readDataOfLength:" => {
-            let length = usize::try_from(a.args[2]).unwrap_or(usize::MAX).min(MAX_BUFFER);
+            let length = usize::try_from(a.args[2])
+                .unwrap_or(usize::MAX)
+                .min(MAX_BUFFER);
             let bytes = take(&mut g.pipes, endpoint, length, false);
             data(&mut g.objc, &mut g.data_blobs, bytes)
         }
@@ -247,7 +257,8 @@ fn handle_message(
                 .is_some_and(|pipe| pipe.buffer.is_empty() && !pipe.write_closed);
             if blocked {
                 // Documented behaviour is to block until data arrives; record it.
-                g.pipes.record_unsupported(HANDLE_CLASS, "availableData (would block)", a);
+                g.pipes
+                    .record_unsupported(HANDLE_CLASS, "availableData (would block)", a);
             }
             let bytes = take(&mut g.pipes, endpoint, usize::MAX, true);
             data(&mut g.objc, &mut g.data_blobs, bytes)
@@ -265,7 +276,8 @@ fn handle_message(
         "synchronizeFile" => 0,
         "fileDescriptor" => {
             // The pipe is in-process only and has no host descriptor.
-            g.pipes.record_unsupported(HANDLE_CLASS, "fileDescriptor", a);
+            g.pipes
+                .record_unsupported(HANDLE_CLASS, "fileDescriptor", a);
             (-1i64) as u64
         }
         _ => unreachable!("selector list and match disagree"),
@@ -339,8 +351,14 @@ mod tests {
         assert_ne!(r1, 0);
         assert_eq!(g.objc.object_class(r1), Some(HANDLE_CLASS));
         // The same end is returned every time.
-        assert_eq!(send(&mut g, &GuestMemory::new(), p1, "fileHandleForReading", 0), r1);
-        assert_eq!(send(&mut g, &GuestMemory::new(), p1, "fileHandleForWriting", 0), w1);
+        assert_eq!(
+            send(&mut g, &GuestMemory::new(), p1, "fileHandleForReading", 0),
+            r1
+        );
+        assert_eq!(
+            send(&mut g, &GuestMemory::new(), p1, "fileHandleForWriting", 0),
+            w1
+        );
         // A second pipe gets its own ends.
         let r2 = send(&mut g, &GuestMemory::new(), p2, "fileHandleForReading", 0);
         assert_ne!(r1, r2);
@@ -376,7 +394,10 @@ mod tests {
         // Drain is complete: a second read is empty (not an error).
         let again = send(&mut g, &mem, r, "readDataToEndOfFile", 0);
         assert!(g.data_blobs[&again].is_empty());
-        assert!(g.pipes.missing.is_empty(), "uncontended flow is fully supported");
+        assert!(
+            g.pipes.missing.is_empty(),
+            "uncontended flow is fully supported"
+        );
     }
 
     #[test]
@@ -409,7 +430,10 @@ mod tests {
         let blocked = send(&mut g, &mem, r, "availableData", 0);
         assert!(g.data_blobs[&blocked].is_empty());
         let summary = g.pipes.missing.summary(4);
-        assert!(summary.contains("NSFileHandle availableData (would block)"), "{summary}");
+        assert!(
+            summary.contains("NSFileHandle availableData (would block)"),
+            "{summary}"
+        );
         let payload = data(&mut g, b"xyz");
         send(&mut g, &mem, w, "writeData:", payload);
         let seen = send(&mut g, &mem, r, "availableData", 0);
@@ -438,7 +462,10 @@ mod tests {
         let late = data(&mut g, b"late");
         send(&mut g, &mem, w, "writeData:", late);
         let summary = g.pipes.missing.summary(4);
-        assert!(summary.contains("NSFileHandle writeData: (write end closed)"), "{summary}");
+        assert!(
+            summary.contains("NSFileHandle writeData: (write end closed)"),
+            "{summary}"
+        );
         let after = send(&mut g, &mem, r, "readDataToEndOfFile", 0);
         assert!(g.data_blobs[&after].is_empty());
     }
@@ -461,9 +488,15 @@ mod tests {
         register_class(&mut g.objc);
         let mem = GuestMemory::new();
         let foreign = g.objc.alloc_object(HANDLE_CLASS);
-        assert_eq!(instance_message(&mut g, foreign, "closeFile", &args(0), &mem), None);
+        assert_eq!(
+            instance_message(&mut g, foreign, "closeFile", &args(0), &mem),
+            None
+        );
         let other = g.objc.alloc_object("NSString");
-        assert_eq!(instance_message(&mut g, other, "init", &args(0), &mem), None);
+        assert_eq!(
+            instance_message(&mut g, other, "init", &args(0), &mem),
+            None
+        );
         assert_eq!(class_message(&mut g, "NSString", "pipe", &args(0)), None);
     }
 }

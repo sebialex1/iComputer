@@ -90,13 +90,8 @@ const LETTER_GROUPS: u32 = cat(CAT_LU)
 /// `N*`, the numeric categories `alphanumericCharacterSet` adds to letters.
 const NUMBER_GROUPS: u32 = cat(CAT_ND) | cat(CAT_NL) | cat(CAT_NO);
 /// `P*`.
-const PUNCTUATION_GROUPS: u32 = cat(CAT_PC)
-    | cat(CAT_PD)
-    | cat(CAT_PS)
-    | cat(CAT_PE)
-    | cat(CAT_PI)
-    | cat(CAT_PF)
-    | cat(CAT_PO);
+const PUNCTUATION_GROUPS: u32 =
+    cat(CAT_PC) | cat(CAT_PD) | cat(CAT_PS) | cat(CAT_PE) | cat(CAT_PI) | cat(CAT_PF) | cat(CAT_PO);
 /// `S*`.
 const SYMBOL_GROUPS: u32 = cat(CAT_SM) | cat(CAT_SC) | cat(CAT_SK) | cat(CAT_SO);
 /// `Z*` — the separator categories, used by whitespace-and-newline.
@@ -3757,7 +3752,9 @@ impl ScalarSet {
     /// covered range cannot straddle two of the receiver's ranges.
     fn is_superset_of(&self, other: &Self) -> bool {
         other.ranges.iter().all(|&(start, end)| {
-            let index = self.ranges.partition_point(|&(range_start, _)| range_start <= start);
+            let index = self
+                .ranges
+                .partition_point(|&(range_start, _)| range_start <= start);
             index > 0 && end <= self.ranges[index - 1].1
         })
     }
@@ -3847,14 +3844,15 @@ impl Standard {
                 // `Z*` already carries U+2028 and U+2029, so only the C0 range
                 // and U+0085 are added.
                 let mut set = ScalarSet::from_categories(SEPARATOR_GROUPS);
-                set.union_with(&ScalarSet::from_ranges(&[(0x000A, 0x000D), (0x0085, 0x0085)]));
+                set.union_with(&ScalarSet::from_ranges(&[
+                    (0x000A, 0x000D),
+                    (0x0085, 0x0085),
+                ]));
                 set
             }
             Self::Newline => ScalarSet::from_ranges(NEWLINE_RANGES),
             Self::Letter => ScalarSet::from_categories(LETTER_GROUPS),
-            Self::UppercaseLetter => {
-                ScalarSet::from_categories(cat(CAT_LU) | cat(CAT_LT))
-            }
+            Self::UppercaseLetter => ScalarSet::from_categories(cat(CAT_LU) | cat(CAT_LT)),
             Self::LowercaseLetter => ScalarSet::from_categories(cat(CAT_LL)),
             Self::CapitalizedLetter => ScalarSet::from_categories(cat(CAT_LT)),
             Self::Alphanumeric => ScalarSet::from_categories(LETTER_GROUPS | NUMBER_GROUPS),
@@ -3990,7 +3988,10 @@ mod model_tests {
         assert!(!inverted.contains(0x0020));
         assert!(inverted.contains('A' as u32));
         assert!(inverted.contains(0x10FFFF));
-        assert_eq!(inverted.count() + whitespace.count(), u64::from(MAX_SCALAR) + 1);
+        assert_eq!(
+            inverted.count() + whitespace.count(),
+            u64::from(MAX_SCALAR) + 1
+        );
         assert_eq!(inverted.inverted(), whitespace);
     }
 
@@ -4037,7 +4038,10 @@ mod model_tests {
         let set = ScalarSet::from_range(0x0041, 3);
         assert_eq!(set.ranges, vec![(0x0041, 0x0043)]);
         assert_eq!(ScalarSet::from_range(0x0041, 0).count(), 0);
-        assert_eq!(ScalarSet::from_range(u64::from(MAX_SCALAR) + 5, 2).count(), 0);
+        assert_eq!(
+            ScalarSet::from_range(u64::from(MAX_SCALAR) + 5, 2).count(),
+            0
+        );
         let clipped = ScalarSet::from_range(u64::from(MAX_SCALAR) - 1, 100);
         assert_eq!(clipped.ranges, vec![(MAX_SCALAR - 1, MAX_SCALAR)]);
     }
@@ -4187,7 +4191,11 @@ pub(super) fn class_message(
     match sel {
         "characterSetWithCharactersInString:" => {
             let text = g.resolve_string_arg(a.args[2], mem);
-            Some(StubOutcome::Return(store(g, ScalarSet::from_characters(&text), mutable)))
+            Some(StubOutcome::Return(store(
+                g,
+                ScalarSet::from_characters(&text),
+                mutable,
+            )))
         }
         "characterSetWithRange:" => {
             let (location, length) = range_args(a);
@@ -4207,8 +4215,13 @@ pub(super) fn class_message(
         }
         // Allocation and the generic `NSObject` class protocol stay with the
         // runtime's own handling.
-        "alloc" | "allocWithZone:" | "new" | "class" | "description"
-        | "instancesRespondToSelector:" | "respondsToSelector:" => None,
+        "alloc"
+        | "allocWithZone:"
+        | "new"
+        | "class"
+        | "description"
+        | "instancesRespondToSelector:"
+        | "respondsToSelector:" => None,
         _ => {
             note_missing(Some(class), sel, true, a);
             None
@@ -4292,12 +4305,16 @@ fn mutable_message(
     let outcome = match sel {
         "addCharactersInString:" => {
             let text = g.resolve_string_arg(a.args[2], mem);
-            edit(receiver, |set| set.union_with(&ScalarSet::from_characters(&text)));
+            edit(receiver, |set| {
+                set.union_with(&ScalarSet::from_characters(&text))
+            });
             Some(StubOutcome::Return(0))
         }
         "removeCharactersInString:" => {
             let text = g.resolve_string_arg(a.args[2], mem);
-            edit(receiver, |set| set.subtract(&ScalarSet::from_characters(&text)));
+            edit(receiver, |set| {
+                set.subtract(&ScalarSet::from_characters(&text))
+            });
             Some(StubOutcome::Return(0))
         }
         "addCharactersInRange:" => {
@@ -4370,7 +4387,13 @@ mod tests {
 
     fn member(g: &mut FrameworkState, object: u64, scalar: u32) -> bool {
         let mut mem = GuestMemory::new();
-        returned(instance_message(g, object, "characterIsMember:", &args(u64::from(scalar), 0), &mut mem)) != 0
+        returned(instance_message(
+            g,
+            object,
+            "characterIsMember:",
+            &args(u64::from(scalar), 0),
+            &mut mem,
+        )) != 0
     }
 
     #[test]
@@ -4430,7 +4453,13 @@ mod tests {
         assert!(member(&mut g, set, u32::from(b'5')));
         assert!(!member(&mut g, set, u32::from(b'A')));
 
-        let inverted = returned(instance_message(&mut g, set, "invertedSet", &args(0, 0), &mut mem));
+        let inverted = returned(instance_message(
+            &mut g,
+            set,
+            "invertedSet",
+            &args(0, 0),
+            &mut mem,
+        ));
         assert_ne!(inverted, set);
         assert_eq!(g.objc.object_class(inverted), Some(CLASS));
         assert!(!member(&mut g, inverted, u32::from(b'5')));
@@ -4450,25 +4479,55 @@ mod tests {
         ));
         let source = 0x7100;
         g.strings.insert(source, "abc".to_string());
-        returned(instance_message(&mut g, set, "addCharactersInString:", &args(source, 0), &mut mem));
+        returned(instance_message(
+            &mut g,
+            set,
+            "addCharactersInString:",
+            &args(source, 0),
+            &mut mem,
+        ));
         assert!(member(&mut g, set, u32::from(b'a')));
         assert!(member(&mut g, set, u32::from(b'c')));
 
         g.strings.insert(source, "b".to_string());
-        returned(instance_message(&mut g, set, "removeCharactersInString:", &args(source, 0), &mut mem));
+        returned(instance_message(
+            &mut g,
+            set,
+            "removeCharactersInString:",
+            &args(source, 0),
+            &mut mem,
+        ));
         assert!(member(&mut g, set, u32::from(b'a')));
         assert!(!member(&mut g, set, u32::from(b'b')));
 
-        returned(instance_message(&mut g, set, "addCharactersInRange:", &args(0x30, 2), &mut mem));
+        returned(instance_message(
+            &mut g,
+            set,
+            "addCharactersInRange:",
+            &args(0x30, 2),
+            &mut mem,
+        ));
         assert!(member(&mut g, set, u32::from(b'0')));
         assert!(member(&mut g, set, u32::from(b'1')));
         assert!(!member(&mut g, set, u32::from(b'2')));
 
-        returned(instance_message(&mut g, set, "removeCharactersInRange:", &args(0x30, 1), &mut mem));
+        returned(instance_message(
+            &mut g,
+            set,
+            "removeCharactersInRange:",
+            &args(0x30, 1),
+            &mut mem,
+        ));
         assert!(!member(&mut g, set, u32::from(b'0')));
         assert!(member(&mut g, set, u32::from(b'1')));
 
-        returned(instance_message(&mut g, set, "invert", &args(0, 0), &mut mem));
+        returned(instance_message(
+            &mut g,
+            set,
+            "invert",
+            &args(0, 0),
+            &mut mem,
+        ));
         assert!(!member(&mut g, set, u32::from(b'a')));
         assert!(member(&mut g, set, u32::from(b'z')));
     }
@@ -4479,7 +4538,13 @@ mod tests {
         let mut mem = GuestMemory::new();
         let digits = factory(&mut g, "decimalDigitCharacterSet");
         let letters = factory(&mut g, "letterCharacterSet");
-        let union = returned(instance_message(&mut g, digits, "mutableCopy", &args(0, 0), &mut mem));
+        let union = returned(instance_message(
+            &mut g,
+            digits,
+            "mutableCopy",
+            &args(0, 0),
+            &mut mem,
+        ));
         assert_eq!(g.objc.object_class(union), Some(MUTABLE_CLASS));
         returned(instance_message(
             &mut g,
@@ -4491,7 +4556,13 @@ mod tests {
         assert!(member(&mut g, union, u32::from(b'5')));
         assert!(member(&mut g, union, u32::from(b'x')));
 
-        let intersection = returned(instance_message(&mut g, digits, "mutableCopy", &args(0, 0), &mut mem));
+        let intersection = returned(instance_message(
+            &mut g,
+            digits,
+            "mutableCopy",
+            &args(0, 0),
+            &mut mem,
+        ));
         returned(instance_message(
             &mut g,
             intersection,
@@ -4511,20 +4582,56 @@ mod tests {
         let letters = factory(&mut g, "letterCharacterSet");
         let digits = factory(&mut g, "decimalDigitCharacterSet");
         assert_ne!(
-            returned(instance_message(&mut g, alphanumeric, "isSupersetOfSet:", &args(letters, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                alphanumeric,
+                "isSupersetOfSet:",
+                &args(letters, 0),
+                &mut mem
+            )),
             0
         );
         assert_ne!(
-            returned(instance_message(&mut g, alphanumeric, "isSupersetOfSet:", &args(digits, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                alphanumeric,
+                "isSupersetOfSet:",
+                &args(digits, 0),
+                &mut mem
+            )),
             0
         );
         assert_eq!(
-            returned(instance_message(&mut g, digits, "isSupersetOfSet:", &args(letters, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                digits,
+                "isSupersetOfSet:",
+                &args(letters, 0),
+                &mut mem
+            )),
             0
         );
         // Plane 1 holds mathematical alphanumeric digits, plane 2 holds none.
-        assert_ne!(returned(instance_message(&mut g, digits, "hasMemberInPlane:", &args(1, 0), &mut mem)), 0);
-        assert_eq!(returned(instance_message(&mut g, digits, "hasMemberInPlane:", &args(2, 0), &mut mem)), 0);
+        assert_ne!(
+            returned(instance_message(
+                &mut g,
+                digits,
+                "hasMemberInPlane:",
+                &args(1, 0),
+                &mut mem
+            )),
+            0
+        );
+        assert_eq!(
+            returned(instance_message(
+                &mut g,
+                digits,
+                "hasMemberInPlane:",
+                &args(2, 0),
+                &mut mem
+            )),
+            0
+        );
     }
 
     #[test]
@@ -4533,16 +4640,34 @@ mod tests {
         let digits = factory(&mut g, "decimalDigitCharacterSet");
         let mut mem = GuestMemory::new();
         assert_ne!(
-            returned(instance_message(&mut g, digits, "longCharacterIsMember:", &args(0x1D7CE, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                digits,
+                "longCharacterIsMember:",
+                &args(0x1D7CE, 0),
+                &mut mem
+            )),
             0
         );
         assert_eq!(
-            returned(instance_message(&mut g, digits, "longCharacterIsMember:", &args(0x00BD, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                digits,
+                "longCharacterIsMember:",
+                &args(0x00BD, 0),
+                &mut mem
+            )),
             0
         );
         // A unichar argument cannot name an astral scalar.
         assert_eq!(
-            returned(instance_message(&mut g, digits, "characterIsMember:", &args(0x1D7CE, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                digits,
+                "characterIsMember:",
+                &args(0x1D7CE, 0),
+                &mut mem
+            )),
             0
         );
     }
@@ -4555,8 +4680,26 @@ mod tests {
         let b = factory(&mut g, "punctuationCharacterSet");
         let other = factory(&mut g, "symbolCharacterSet");
         assert_eq!(a, b);
-        assert_ne!(returned(instance_message(&mut g, a, "isEqual:", &args(other, 0), &mut mem)), 0);
-        assert_eq!(returned(instance_message(&mut g, other, "isEqual:", &args(a, 0), &mut mem)), 0);
+        assert_ne!(
+            returned(instance_message(
+                &mut g,
+                a,
+                "isEqual:",
+                &args(other, 0),
+                &mut mem
+            )),
+            0
+        );
+        assert_eq!(
+            returned(instance_message(
+                &mut g,
+                other,
+                "isEqual:",
+                &args(a, 0),
+                &mut mem
+            )),
+            0
+        );
     }
 
     #[test]
@@ -4575,7 +4718,13 @@ mod tests {
         );
         let set = factory(&mut g, "controlCharacterSet");
         assert_eq!(
-            returned(instance_message(&mut g, set, "bitmapRepresentation", &args(0, 0), &mut mem)),
+            returned(instance_message(
+                &mut g,
+                set,
+                "bitmapRepresentation",
+                &args(0, 0),
+                &mut mem
+            )),
             0
         );
         let summary = missing_log()
@@ -4591,6 +4740,9 @@ mod tests {
             "ranked summary missing the instance selector: {summary}"
         );
         // Ranked lines carry the impact accounting, not just a name.
-        assert!(summary.contains("impact="), "ranked summary missing impact: {summary}");
+        assert!(
+            summary.contains("impact="),
+            "ranked summary missing impact: {summary}"
+        );
     }
 }

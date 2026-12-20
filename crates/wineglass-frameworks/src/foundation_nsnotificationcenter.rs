@@ -198,13 +198,9 @@ fn resolve_selector(g: &FrameworkState, sel: u64, mem: &GuestMemory) -> Option<S
 
 fn record_unsupported(reason: &str) {
     with_state(|st| {
-        let first = st.missing.record_selector(
-            Some("NSNotificationCenter"),
-            reason,
-            false,
-            false,
-            0,
-        );
+        let first =
+            st.missing
+                .record_selector(Some("NSNotificationCenter"), reason, false, false, 0);
         if first {
             eprintln!("[wineglass:missing-api] {}", st.missing.summary(1));
         }
@@ -257,13 +253,25 @@ fn default_center(g: &mut FrameworkState) -> u64 {
     })
 }
 
-fn make_notification(g: &mut FrameworkState, a: &StubArgs, mem: &GuestMemory, with_info: bool) -> u64 {
+fn make_notification(
+    g: &mut FrameworkState,
+    a: &StubArgs,
+    mem: &GuestMemory,
+    with_info: bool,
+) -> u64 {
     let name = resolve_nsstring(g, a.args[2], mem);
     let object = a.args[3];
     let user_info = if with_info { a.args[4] } else { 0 };
     let id = g.objc.alloc_object("NSNotification");
     with_state(|st| {
-        st.notes.insert(id, Note { name, object, user_info });
+        st.notes.insert(
+            id,
+            Note {
+                name,
+                object,
+                user_info,
+            },
+        );
     });
     id
 }
@@ -542,13 +550,25 @@ mod tests {
     }
 
     fn center(g: &mut FrameworkState, mem: &GuestMemory) -> u64 {
-        match class_message(g, "NSNotificationCenter", "defaultCenter", &args([0; 8]), mem) {
+        match class_message(
+            g,
+            "NSNotificationCenter",
+            "defaultCenter",
+            &args([0; 8]),
+            mem,
+        ) {
             Some(StubOutcome::Return(id)) if id != 0 => id,
             other => panic!("defaultCenter failed: {other:?}"),
         }
     }
 
-    fn send(g: &mut FrameworkState, recv: u64, sel: &str, a: [u64; 8], mem: &GuestMemory) -> Option<StubOutcome> {
+    fn send(
+        g: &mut FrameworkState,
+        recv: u64,
+        sel: &str,
+        a: [u64; 8],
+        mem: &GuestMemory,
+    ) -> Option<StubOutcome> {
         instance_message(g, recv, sel, &args(a), mem)
     }
 
@@ -609,7 +629,13 @@ mod tests {
         let observer = g.objc.alloc_object("Observer");
         let sel = g.objc.intern_selector("handle:");
         for _ in 0..2 {
-            send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, 0, 0, 0, 0], &mem);
+            send(
+                &mut g,
+                c,
+                "addObserver:selector:name:object:",
+                [c, sel, observer, sel, 0, 0, 0, 0],
+                &mem,
+            );
         }
         let n = with_state(|st| st.matching("whatever", 0).len());
         assert_eq!(n, 2, "Foundation delivers once per registration");
@@ -624,7 +650,13 @@ mod tests {
         let sel = g.objc.intern_selector("handle:");
         g.objc.add_method(class, sel, 0x1234);
         let observer = g.objc.alloc_object("Observer");
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, 0, 0, 0, 0],
+            &mem,
+        );
         let regs = with_state(|st| st.registrations.clone());
         assert_eq!(regs.len(), 1);
         assert_eq!(regs[0].observer, observer);
@@ -641,9 +673,27 @@ mod tests {
         let sel = g.objc.intern_selector("handle:");
         let a = g.objc.alloc_object("Observer");
         let b = g.objc.alloc_object("Observer");
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, a, sel, 0, 0, 0, 0], &mem);
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, a, sel, 0, 0, 0, 0], &mem);
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, b, sel, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, a, sel, 0, 0, 0, 0],
+            &mem,
+        );
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, a, sel, 0, 0, 0, 0],
+            &mem,
+        );
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, b, sel, 0, 0, 0, 0],
+            &mem,
+        );
         send(&mut g, c, "removeObserver:", [c, 0, a, 0, 0, 0, 0, 0], &mem);
         let regs = with_state(|st| st.registrations.clone());
         assert_eq!(regs.len(), 1);
@@ -660,16 +710,50 @@ mod tests {
         let name_a = g.ns_string("A".into());
         let name_b = g.ns_string("B".into());
         // A/all, A/sender7, B/all, wildcard.
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name_a, 0, 0, 0], &mem);
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name_a, 7, 0, 0], &mem);
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name_b, 0, 0, 0], &mem);
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name_a, 0, 0, 0],
+            &mem,
+        );
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name_a, 7, 0, 0],
+            &mem,
+        );
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name_b, 0, 0, 0],
+            &mem,
+        );
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, 0, 0, 0, 0],
+            &mem,
+        );
         // Remove only name A with sender 7.
-        send(&mut g, c, "removeObserver:name:object:", [c, 0, observer, name_a, 7, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "removeObserver:name:object:",
+            [c, 0, observer, name_a, 7, 0, 0, 0],
+            &mem,
+        );
         let regs = with_state(|st| st.registrations.clone());
         assert_eq!(regs.len(), 3);
-        assert!(!regs.iter().any(|r| r.name.as_deref() == Some("A") && r.object == 7));
-        assert!(regs.iter().any(|r| r.name.as_deref() == Some("A") && r.object == 0));
+        assert!(!regs
+            .iter()
+            .any(|r| r.name.as_deref() == Some("A") && r.object == 7));
+        assert!(regs
+            .iter()
+            .any(|r| r.name.as_deref() == Some("A") && r.object == 0));
         assert!(regs.iter().any(|r| r.name.is_none()));
     }
 
@@ -689,8 +773,14 @@ mod tests {
             Some(StubOutcome::Return(id)) => id,
             other => panic!("notificationWithName failed: {other:?}"),
         };
-        assert_eq!(send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(42)));
-        assert_eq!(send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(info)));
+        assert_eq!(
+            send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(42))
+        );
+        assert_eq!(
+            send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(info))
+        );
         // `-name` returns an equivalent NSString (identity is not contractual).
         let returned = match send(&mut g, note, "name", [note, 0, 0, 0, 0, 0, 0, 0], &mem) {
             Some(StubOutcome::Return(id)) => g.get_string(id).map(|s| s.to_string()),
@@ -713,8 +803,14 @@ mod tests {
             Some(StubOutcome::Return(id)) => id,
             other => panic!("notificationWithName failed: {other:?}"),
         };
-        assert_eq!(send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(0)));
-        assert_eq!(send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(0)));
+        assert_eq!(
+            send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(0))
+        );
+        assert_eq!(
+            send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(0))
+        );
     }
 
     #[test]
@@ -723,10 +819,22 @@ mod tests {
         let name = g.ns_string("Evt".into());
         let info = g.ns_string("payload".into());
         let note = g.objc.alloc_object("NSNotification");
-        let out = send(&mut g, note, "initWithName:object:userInfo:", [note, 0, name, 42, info, 0, 0, 0], &mem);
+        let out = send(
+            &mut g,
+            note,
+            "initWithName:object:userInfo:",
+            [note, 0, name, 42, info, 0, 0, 0],
+            &mem,
+        );
         assert_eq!(out, Some(StubOutcome::Return(note)));
-        assert_eq!(send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(42)));
-        assert_eq!(send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem), Some(StubOutcome::Return(info)));
+        assert_eq!(
+            send(&mut g, note, "object", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(42))
+        );
+        assert_eq!(
+            send(&mut g, note, "userInfo", [note, 0, 0, 0, 0, 0, 0, 0], &mem),
+            Some(StubOutcome::Return(info))
+        );
         let returned = match send(&mut g, note, "name", [note, 0, 0, 0, 0, 0, 0, 0], &mem) {
             Some(StubOutcome::Return(id)) => g.get_string(id).map(|s| s.to_string()),
             other => panic!("name failed: {other:?}"),
@@ -744,9 +852,21 @@ mod tests {
         g.objc.add_method(class, sel, 0x2000);
         let observer = g.objc.alloc_object("Observer");
         let name = g.ns_string("Evt".into());
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name, 0, 0, 0],
+            &mem,
+        );
         // Post the same name: delivery must produce a guest callback.
-        let out = send(&mut g, c, "postNotificationName:object:", [c, sel, name, 0, 0, 0, 0, 0], &mem);
+        let out = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, sel, name, 0, 0, 0, 0, 0],
+            &mem,
+        );
         assert!(
             matches!(out, Some(StubOutcome::GuestCallback(_))),
             "expected a guest callback, got {out:?}"
@@ -758,7 +878,13 @@ mod tests {
         let (mut g, mem) = setup();
         let c = center(&mut g, &mem);
         let name = g.ns_string("Evt".into());
-        let out = send(&mut g, c, "postNotificationName:object:", [c, 0, name, 0, 0, 0, 0, 0], &mem);
+        let out = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, 0, name, 0, 0, 0, 0, 0],
+            &mem,
+        );
         assert_eq!(out, Some(StubOutcome::Return(0)));
     }
 
@@ -772,13 +898,34 @@ mod tests {
         let observer = g.objc.alloc_object("Observer");
         let name = g.ns_string("Evt".into());
         // Registered for sender 0x55 only.
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name, 0x55, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name, 0x55, 0, 0],
+            &mem,
+        );
         // Post from a different sender: no delivery.
-        let miss = send(&mut g, c, "postNotificationName:object:", [c, 0, name, 0x99, 0, 0, 0, 0], &mem);
+        let miss = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, 0, name, 0x99, 0, 0, 0, 0],
+            &mem,
+        );
         assert_eq!(miss, Some(StubOutcome::Return(0)));
         // Post from the matching sender: delivery.
-        let hit = send(&mut g, c, "postNotificationName:object:", [c, 0, name, 0x55, 0, 0, 0, 0], &mem);
-        assert!(matches!(hit, Some(StubOutcome::GuestCallback(_))), "got {hit:?}");
+        let hit = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, 0, name, 0x55, 0, 0, 0, 0],
+            &mem,
+        );
+        assert!(
+            matches!(hit, Some(StubOutcome::GuestCallback(_))),
+            "got {hit:?}"
+        );
     }
 
     #[test]
@@ -790,10 +937,25 @@ mod tests {
         g.objc.add_method(class, sel, 0x2000);
         let observer = g.objc.alloc_object("Observer");
         // name nil == wildcard for all notification names.
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, 0, 0, 0, 0],
+            &mem,
+        );
         let name = g.ns_string("Anything".into());
-        let out = send(&mut g, c, "postNotificationName:object:", [c, 0, name, 0, 0, 0, 0, 0], &mem);
-        assert!(matches!(out, Some(StubOutcome::GuestCallback(_))), "got {out:?}");
+        let out = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, 0, name, 0, 0, 0, 0, 0],
+            &mem,
+        );
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "got {out:?}"
+        );
     }
 
     #[test]
@@ -805,13 +967,34 @@ mod tests {
         g.objc.add_method(class, sel, 0x2000);
         let observer = g.objc.alloc_object("Observer");
         let name = g.ns_string("Evt".into());
-        send(&mut g, c, "addObserver:selector:name:object:", [c, sel, observer, sel, name, 0, 0, 0], &mem);
-        let note = match class_message(&mut g, "NSNotification", "notificationWithName:object:", &args([0, 0, name, 0, 0, 0, 0, 0]), &mem) {
+        send(
+            &mut g,
+            c,
+            "addObserver:selector:name:object:",
+            [c, sel, observer, sel, name, 0, 0, 0],
+            &mem,
+        );
+        let note = match class_message(
+            &mut g,
+            "NSNotification",
+            "notificationWithName:object:",
+            &args([0, 0, name, 0, 0, 0, 0, 0]),
+            &mem,
+        ) {
             Some(StubOutcome::Return(id)) => id,
             other => panic!("build failed: {other:?}"),
         };
-        let out = send(&mut g, c, "postNotification:", [c, 0, note, 0, 0, 0, 0, 0], &mem);
-        assert!(matches!(out, Some(StubOutcome::GuestCallback(_))), "got {out:?}");
+        let out = send(
+            &mut g,
+            c,
+            "postNotification:",
+            [c, 0, note, 0, 0, 0, 0, 0],
+            &mem,
+        );
+        assert!(
+            matches!(out, Some(StubOutcome::GuestCallback(_))),
+            "got {out:?}"
+        );
     }
 
     // --- method family: addObserverForName:object:queue:usingBlock: ---
@@ -820,7 +1003,13 @@ mod tests {
         let (mut g, mem) = setup();
         let c = center(&mut g, &mem);
         let name = g.ns_string("Evt".into());
-        let token = match send(&mut g, c, "addObserverForName:object:queue:usingBlock:", [c, 0, name, 0, 0, 0x9999, 0, 0], &mem) {
+        let token = match send(
+            &mut g,
+            c,
+            "addObserverForName:object:queue:usingBlock:",
+            [c, 0, name, 0, 0, 0x9999, 0, 0],
+            &mem,
+        ) {
             Some(StubOutcome::Return(t)) if t != 0 => t,
             other => panic!("block registration failed: {other:?}"),
         };
@@ -828,7 +1017,13 @@ mod tests {
         assert_eq!(regs.len(), 1);
         assert_eq!(regs[0].observer, token);
         assert_eq!(regs[0].target, Target::Block(0x9999));
-        send(&mut g, c, "removeObserver:", [c, 0, token, 0, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "removeObserver:",
+            [c, 0, token, 0, 0, 0, 0, 0],
+            &mem,
+        );
         assert_eq!(with_state(|st| st.registrations.len()), 0);
     }
 
@@ -838,16 +1033,34 @@ mod tests {
         let (mut g, mem) = setup();
         let c = center(&mut g, &mem);
         let name = g.ns_string("Evt".into());
-        send(&mut g, c, "addObserverForName:object:queue:usingBlock:", [c, 0, name, 0, 0, 0x9999, 0, 0], &mem);
-        let out = send(&mut g, c, "postNotificationName:object:", [c, 0, name, 0, 0, 0, 0, 0], &mem);
+        send(
+            &mut g,
+            c,
+            "addObserverForName:object:queue:usingBlock:",
+            [c, 0, name, 0, 0, 0x9999, 0, 0],
+            &mem,
+        );
+        let out = send(
+            &mut g,
+            c,
+            "postNotificationName:object:",
+            [c, 0, name, 0, 0, 0, 0, 0],
+            &mem,
+        );
         assert_eq!(out, Some(StubOutcome::Return(0)));
-        assert!(with_state(|st| !st.missing.is_empty()), "block delivery must log missing-API");
+        assert!(
+            with_state(|st| !st.missing.is_empty()),
+            "block delivery must log missing-API"
+        );
     }
 
     #[test]
     fn unknown_class_returns_none() {
         let (mut g, mem) = setup();
         let other = g.objc.alloc_object("NSObject");
-        assert_eq!(send(&mut g, other, "name", [other, 0, 0, 0, 0, 0, 0, 0], &mem), None);
+        assert_eq!(
+            send(&mut g, other, "name", [other, 0, 0, 0, 0, 0, 0, 0], &mem),
+            None
+        );
     }
 }
