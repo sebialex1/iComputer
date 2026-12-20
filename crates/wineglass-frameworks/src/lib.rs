@@ -30,6 +30,7 @@ mod foundation_data;
 mod foundation_format;
 mod foundation_http;
 mod foundation_nslock;
+mod foundation_nsnull;
 mod foundation_nsrecursivelock;
 mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
@@ -357,6 +358,7 @@ impl FrameworkState {
                 audio_session::register_class(&mut objc);
                 foundation_nslock::register_class(&mut objc);
                 foundation_nsuserdefaults::register_class(&mut objc);
+                foundation_nsnull::register_class(&mut objc);
                 objc
             },
             ..Default::default()
@@ -1666,6 +1668,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(result) = foundation_http::class_message(&mut g, &cls_name, &sel_name, a) {
                         return result;
                     }
+                    if let Some(result) =
+                        foundation_nsnull::class_message(&mut g, &cls_name, &sel_name, a)
+                    {
+                        return result;
+                    }
                     if let Some(result) = foundation_nsuserdefaults::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -1920,6 +1927,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
 
                 if let Some(result) = foundation_http::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) =
+                    foundation_nsnull::instance_message(&mut g, receiver, &sel_name, a)
+                {
                     return result;
                 }
                 if let Some(result) = foundation_nsurlrequest_mutable_copy::instance_message(
