@@ -266,3 +266,28 @@ yet. Next command after their changes land:
 - Worker trace: the HTTP pool task runs strlen/strpbrk then three sscanf calls (site 0x10055d160/228/248) = libcurl 7.48 Curl_parse_url trying "%15[^\n/:]://%c%[^\n]" and fallbacks, then returns without DNS. Our sscanf stub (stubs/scanf.rs) only supported numeric conversions, so every URL parse failed (CURLE_URL_MALFORMAT) before any socket/getaddrinfo.
 - Fix: sscanf now supports %c, %s, %[set] with widths/suppression (test sscanf_scansets_parse_urls_like_libcurl). This is a global libc fix, not GD specific.
 - Next: CI APK, install, open Featured, check [wineglass:guest-net]/[guest-https] lines and workercall trace beyond sscanf.
+
+## 2026-12-20 23:00 - night wave integrated, 10 commits pushed, 500-task queue created
+
+Integration of the 30-agent night wave is complete and pushed as 10 logical commits on
+`android-port` (`4f7d50f..08a73c0`). Verification on that tree:
+`cargo test --workspace` green except the pre-existing
+`guest_poll_rejects_unmodeled_urgent_events...` failure (also fails at 4f7d50f, not a regression);
+`cargo ndk -t arm64-v8a -P 26 check` green.
+
+Shared-hub patches applied by the orchestrator: cpu.rs now declares the exec_* modules with the
+integer-memory routing fix and the exec_extra fallthrough hook; stubs.rs registers `mod unwind` and
+installs `stdio_extra::printf` + `stdio_extra::math_extra` (visibility raised to pub(crate)) with the
+verbose snprintf trace preserved; `net_extra::ca_bundle::install_stat` is registered;
+frameworks lib.rs declares `posix_bundle_io::install_sandbox`; android lib.rs declares `mod gestures`.
+
+Not applied yet (recorded in agent logs, still P1): objc_msgSend unknown-selector accounting into a
+shared missing-API log, matrix_defaults registration, gestures/platform wiring, dispatch main-queue
+data symbols, crash-diagnostics rate limiter and guest fault formatting, foundation_strings selector
+wiring, launcher UI white Import button + log legibility.
+
+Next command: `cd /home/mxxme/iComputer && git log --oneline -3 && gh run list -L3` or read the push
+run for the APK artifact, install on R5CW10M42JP and verify GD online Featured plus the reported
+portrait-launch-shows-demo bug (T499/T500 in TASK_QUEUE.md).
+
+Spawned: 500-task queue in TASK_QUEUE.md, waves 1-10 of 50. Subagent rules unchanged (AGENT_BRIEF.md).
