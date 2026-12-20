@@ -288,6 +288,128 @@ impl Drop for PcmConsumer {
     }
 }
 
+/// Device-buffer sizing policy shared by the Android AAudio output. Kept pure
+/// (no FFI) so it is unit-tested on desktop.
+pub mod sizing {
+    /// Bounds for the device buffer capacity requested from the host audio API.
+    pub const MIN_CAPACITY_FRAMES: i32 = 64;
+    pub const MAX_CAPACITY_FRAMES: i32 = 8192;
+
+    /// Capacity to request: the caller's cushion clamped to sane bounds.
+    pub fn capacity_frames(requested: usize) -> i32 {
+        requested.clamp(MIN_CAPACITY_FRAMES as usize, MAX_CAPACITY_FRAMES as usize) as i32
+    }
+
+    /// Starting buffer size: two bursts (double buffering), never below one
+    /// burst and never above the capacity. An unknown burst (<= 0) falls back
+    /// to half the capacity so the stream still starts with a usable cushion.
+    pub fn initial_buffer_frames(burst: i32, capacity: i32) -> i32 {
+        let capacity = capacity.max(1);
+        if burst <= 0 {
+            return (capacity / 2).max(1);
+        }
+        burst.saturating_mul(2).clamp(burst.min(capacity), capacity)
+    }
+
+    /// Grows the device buffer one burst at a time whenever new underruns
+    /// (xruns) are reported, up to the capacity. It never shrinks: audible
+    /// glitches cost more than a few milliseconds of latency.
+    #[derive(Debug, Clone)]
+    pub struct BufferTuner {
+        current: i32,
+        max: i32,
+        step: i32,
+        seen_xruns: i32,
+    }
+
+    impl BufferTuner {
+        pub fn new(current: i32, max: i32, burst: i32) -> Self {
+            let max = max.max(1);
+            Self {
+                current: current.clamp(1, max),
+                max,
+                step: if burst > 0 { burst } else { (max / 8).max(1) },
+                seen_xruns: 0,
+            }
+        }
+
+        pub fn current(&self) -> i32 {
+            self.current
+        }
+
+        /// Feed the stream's cumulative xrun count; returns the new buffer
+        /// size to apply when it should grow.
+        pub fn observe(&mut self, xruns: i32) -> Option<i32> {
+            if xruns <= self.seen_xruns {
+                return None;
+            }
+            self.seen_xruns = xruns;
+            if self.current >= self.max {
+                return None;
+            }
+            self.current = self.current.saturating_add(self.step).min(self.max);
+            Some(self.current)
+        }
+    }
+
+    /// Output latency in frames from a presentation timestamp: the frame
+    /// `position` was presented at `time_ns`; extrapolate to `now_ns` and
+    /// compare with the frames the app has written. Clamped at zero.
+    pub fn output_latency_frames(
+        frames_written: i64,
+        position: i64,
+        time_ns: i64,
+        now_ns: i64,
+        sample_rate: i64,
+    ) -> i64 {
+        let elapsed_frames = (now_ns.saturating_sub(time_ns)).saturating_mul(sample_rate) / 1_000_000_000;
+        frames_written
+            .saturating_sub(position.saturating_add(elapsed_frames))
+            .max(0)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn capacity_is_clamped() {
+            assert_eq!(capacity_frames(0), 64);
+            assert_eq!(capacity_frames(2048), 2048);
+            assert_eq!(capacity_frames(1_000_000), 8192);
+        }
+
+        #[test]
+        fn initial_buffer_is_double_burst_within_capacity() {
+            assert_eq!(initial_buffer_frames(192, 4096), 384);
+            assert_eq!(initial_buffer_frames(192, 256), 256);
+            assert_eq!(initial_buffer_frames(512, 256), 256);
+            assert_eq!(initial_buffer_frames(0, 4096), 2048);
+            assert_eq!(initial_buffer_frames(-5, 1), 1);
+        }
+
+        #[test]
+        fn tuner_grows_by_burst_only_on_new_xruns_and_caps() {
+            let mut t = BufferTuner::new(384, 1024, 192);
+            assert_eq!(t.observe(0), None);
+            assert_eq!(t.observe(1), Some(576));
+            assert_eq!(t.observe(1), None);
+            assert_eq!(t.observe(5), Some(768));
+            assert_eq!(t.observe(6), Some(960));
+            assert_eq!(t.observe(7), Some(1024));
+            assert_eq!(t.observe(8), None);
+            assert_eq!(t.current(), 1024);
+        }
+
+        #[test]
+        fn latency_extrapolates_and_clamps() {
+            // 48 kHz, 10 ms after the timestamp 480 more frames were played.
+            assert_eq!(output_latency_frames(10_000, 9_000, 0, 10_000_000, 48_000), 520);
+            assert_eq!(output_latency_frames(10_000, 9_900, 0, 100_000_000, 48_000), 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

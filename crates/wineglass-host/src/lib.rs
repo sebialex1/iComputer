@@ -15,6 +15,7 @@ pub mod audio_wasapi;
 #[cfg(windows)]
 pub mod audio_windows;
 pub mod battery;
+pub mod diag;
 pub mod link;
 pub mod net;
 pub mod time;

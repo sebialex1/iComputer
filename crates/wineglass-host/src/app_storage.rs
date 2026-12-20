@@ -1,6 +1,10 @@
 //! Bounded storage for the approved per-app virtual home directories.
 use std::{io, path::Path};
 
+/// Full POSIX-style per-app file sandbox (Documents/Library/tmp).
+#[cfg(unix)]
+pub mod sandbox;
+
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const ROOTS: [(&str, &[&str]); 3] = [
     ("/home/Documents", &["Documents"]),
