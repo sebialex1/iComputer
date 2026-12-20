@@ -24,6 +24,21 @@ mod scalar_fp_route;
 mod scalar_lane;
 mod stub_callbacks;
 mod tlv;
+// Verification models: hand-computed vectors plus, in-crate only, a differential
+// test against the decoder they model. Test-only, because nothing in the exec path
+// calls a model — the model is the independent second opinion for it.
+#[cfg(test)]
+mod isa_mrs_cntvct_el0_monotonicity;
+#[cfg(test)]
+mod isa_mrs_tpidr_el0_per_thread;
+#[cfg(test)]
+mod isa_neon_saddl_saddl2;
+#[cfg(test)]
+mod isa_neon_tbl_tbx;
+#[cfg(test)]
+mod isa_sm3_sm4;
+#[cfg(test)]
+mod isa_xpac_variants;
 pub use tlv::{
     MachoTlvImage, MACHO_TLV_DESCRIPTOR_SIZE, MACHO_TLV_MAX_ALIGNMENT, MACHO_TLV_MAX_DESCRIPTORS,
     MACHO_TLV_MAX_TEMPLATE,

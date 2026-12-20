@@ -2,6 +2,8 @@
 //! (`objc_allocateClassPair` / `class_addMethod` / `objc_registerClassPair`),
 //! object allocation, and IMP lookup for real `objc_msgSend` dispatch.
 
+pub mod conformstoprotocol;
+pub mod ivar_getoffset;
 pub mod missing;
 
 use std::collections::HashMap;
@@ -33,6 +35,7 @@ pub struct ObjcRuntime {
     objects: HashMap<u64, ObjcObject>,
     next_object: u64,
     pub dispatch_log: Vec<String>,
+    pub protocols: conformstoprotocol::ProtocolRegistry,
 }
 
 impl ObjcRuntime {
@@ -43,6 +46,7 @@ impl ObjcRuntime {
             next_object: 0x0040_0000,
             ..Default::default()
         };
+        r.protocols = conformstoprotocol::ProtocolRegistry::new();
         for (name, sup, methods) in [
             (
                 "NSObject",
@@ -333,6 +337,7 @@ impl ObjcRuntime {
         );
         self.class_handles.insert(name.to_string(), handle);
         self.handle_to_class.insert(handle, name.to_string());
+        self.protocols.add_class(name, superclass, &[]);
         handle
     }
 
@@ -397,6 +402,18 @@ impl ObjcRuntime {
     pub fn class_info(&self, name: &str) -> Option<&ClassInfo> {
         self.classes.get(name)
     }
+    /// `conformsToProtocol:` from the declarations the runtime actually has:
+    /// every class `register_class` saw, plus whatever `add_protocol` recorded.
+    pub fn conforms_to_protocol(&self, class: &str, protocol: &str) -> bool {
+        self.protocols.conforms_bool(class, protocol)
+    }
+
+    /// Record `@interface C <P>`, i.e. `class_addProtocol(C, @protocol(P))`.
+    pub fn add_protocol(&mut self, class: &str, protocol: &str) -> bool {
+        let _ = self.protocols.declare_protocol(protocol, &[]);
+        self.protocols.class_add_protocol(class, protocol)
+    }
+
     pub fn has_class(&self, name: &str) -> bool {
         self.classes.contains_key(name)
     }

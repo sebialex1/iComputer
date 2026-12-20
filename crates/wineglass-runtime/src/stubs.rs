@@ -27,6 +27,8 @@ mod net_extra;
 mod os_dlopen_refusal;
 mod os_getenv_setenv;
 mod os_mach_timebase_info;
+mod os_msync;
+pub(crate) mod os_pthread_getspecific;
 mod procinfo;
 pub(crate) mod pthread_attrs;
 mod scanf;
@@ -366,6 +368,29 @@ impl StubRegistry {
         net_extra::install(self);
         net_extra::ca_bundle::install_stat(self);
         procinfo::install(self);
+
+        // msync(addr, len, flags). Darwin's flag word, not Linux's (MS_SYNC is
+        // 0x10) and Darwin's validation order, both from os_msync. Guest mappings
+        // are anonymous RAM, so a validated call has nothing to write back.
+        self.register(
+            "msync",
+            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+                let (addr, len, flags) = (a.args[0], a.args[1], a.args[2] as i32);
+                match os_msync::plan(addr, len, flags, |start, span| mem.is_mapped(start, span)) {
+                    Ok(op) => {
+                        eprintln!("{}", op.log_line(addr, len));
+                        StubOutcome::Return(0)
+                    }
+                    Err(reason) => {
+                        eprintln!("{}", reason.log_line(addr, len));
+                        StubOutcome::ReturnWithErrno {
+                            value: (-1i64) as u64,
+                            errno: reason.errno() as u32,
+                        }
+                    }
+                }
+            }),
+        );
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
         self.register(

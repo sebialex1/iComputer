@@ -8,7 +8,7 @@ mod sleep;
 mod sync_extra;
 
 use super::{CpuState, ExecError, Machine, EXIT_SENTINEL};
-use crate::stubs::{pthread_attrs, StubOutcome};
+use crate::stubs::{os_pthread_getspecific, pthread_attrs, StubOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sync_extra::CondDeadline;
 
@@ -239,7 +239,11 @@ impl Threads {
     }
 
     fn available_key(&self) -> Option<u64> {
-        (1..=MAX_TLS_KEYS).find(|key| !self.keys.contains_key(key))
+        // Keys are opaque to the guest, and Darwin reserves TSD slots 0..=9 for
+        // libsyscall (slot 1 is __TSD_ERRNO), so hand out from the first slot above
+        // that range rather than from 1. See stubs::os_pthread_getspecific.
+        let first = u64::from(os_pthread_getspecific::PTHREAD_TSD_START);
+        (first..=MAX_TLS_KEYS).find(|key| !self.keys.contains_key(key))
     }
 
     pub(super) fn main_waiting(&self) -> bool {
