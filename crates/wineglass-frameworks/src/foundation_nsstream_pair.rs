@@ -75,7 +75,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Pipe {
     capacity: usize,
     /// Bytes waiting to be read, oldest first.
@@ -88,7 +88,7 @@ struct Pipe {
     clamped: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Stream {
     pipe: u64,
     kind: Kind,
@@ -102,7 +102,7 @@ struct Stream {
 
 /// One bound pair: an input stream object and an output stream object sharing a
 /// single buffer.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Pairs {
     next_pipe: u64,
     pipes: std::collections::HashMap<u64, Pipe>,
@@ -598,5 +598,93 @@ mod tests {
         let summary = pairs.missing_summary(2);
         assert!(summary.contains("distinct=2"), "{summary}");
         assert!(summary.contains("#0 +getStreamsToHostWithName:port:inputStream:outputStream:"));
+    }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    mem: &mut GuestMemory,
+) -> Option<StubOutcome> {
+    if class != "NSStream" || name != "getBoundStreamsWithBufferSize:inputStream:outputStream:" {
+        return None;
+    }
+    let input = g.objc.alloc_object("NSInputStream");
+    let output = g.objc.alloc_object("NSOutputStream");
+    if !g.stream_pairs.create_bound_pair(input, output, a.args[2]) {
+        return Some(StubOutcome::Return(0));
+    }
+    let _ = mem.write_u64(a.args[3], input);
+    let _ = mem.write_u64(a.args[4], output);
+    eprintln!(
+        "[wineglass:nsstream] bound pair input={input:#x} output={output:#x} buffer={}",
+        a.args[2]
+    );
+    Some(StubOutcome::Return(0))
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    object: u64,
+    name: &str,
+    a: &StubArgs,
+    mem: &mut GuestMemory,
+) -> Option<StubOutcome> {
+    if g.stream_pairs.status(object).is_none() {
+        return None;
+    }
+    match name {
+        "open" => {
+            g.stream_pairs.open(object);
+            Some(StubOutcome::Return(0))
+        }
+        "close" => {
+            g.stream_pairs.close(object);
+            Some(StubOutcome::Return(0))
+        }
+        "streamStatus" => Some(StubOutcome::Return(
+            g.stream_pairs.status(object).unwrap_or(0) as u64,
+        )),
+        "streamError" => Some(StubOutcome::Return(0)),
+        "delegate" => Some(StubOutcome::Return(
+            g.stream_pairs.delegate(object).unwrap_or(0),
+        )),
+        "setDelegate:" => {
+            g.stream_pairs.set_delegate(object, a.args[2]);
+            Some(StubOutcome::Return(0))
+        }
+        "scheduleInRunLoop:forMode:" | "removeFromRunLoop:forMode:" => {
+            if let Some(line) = g.stream_pairs.note_missing(name) {
+                eprintln!("{line}");
+            }
+            Some(StubOutcome::Return(0))
+        }
+        "read:maxLength:" => {
+            let len = a.args[3] as usize;
+            let mut buf = vec![0u8; len];
+            let n = g.stream_pairs.read(object, &mut buf);
+            if n > 0 {
+                let _ = mem.write_bytes(a.args[2], &buf[..n as usize]);
+            }
+            Some(StubOutcome::Return(n as u64))
+        }
+        "write:maxLength:" => {
+            let len = a.args[3] as usize;
+            let data = mem.read_bytes(a.args[2], len).unwrap_or_default();
+            let n = g.stream_pairs.write(object, &data);
+            Some(StubOutcome::Return(n as u64))
+        }
+        "hasBytesAvailable" => Some(StubOutcome::Return(u64::from(
+            g.stream_pairs.has_bytes_available(object),
+        ))),
+        "hasSpaceAvailable" => Some(StubOutcome::Return(u64::from(
+            g.stream_pairs.has_space_available(object),
+        ))),
+        _ => None,
     }
 }

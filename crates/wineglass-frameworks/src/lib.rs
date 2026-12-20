@@ -57,6 +57,7 @@ mod foundation_nsrunloop;
 mod foundation_nsscanner;
 mod foundation_nsshadow;
 mod foundation_nssortdescriptor;
+mod foundation_nsstream_pair;
 mod foundation_nstask_refusal_path;
 mod foundation_nsthread;
 mod foundation_nsthread_detachnewthread;
@@ -368,6 +369,7 @@ pub struct FrameworkState {
     query_items: HashMap<u64, foundation_nsurlqueryitem::QueryItem>,
     map_tables: HashMap<u64, Arc<Mutex<foundation_nsmaptable::Table>>>,
     hash_tables: HashMap<u64, Arc<Mutex<foundation_nshashtable::HashTable>>>,
+    stream_pairs: foundation_nsstream_pair::Pairs,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -1940,6 +1942,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nsstream_pair::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -2380,6 +2387,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return result;
                 }
                 if let Some(result) = foundation_nshashtable::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsstream_pair::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
                     return result;
