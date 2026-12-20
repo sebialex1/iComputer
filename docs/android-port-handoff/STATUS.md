@@ -299,3 +299,20 @@ Concurrency cap is 50 agents per task tree. Instead of one task per agent, each 
 50 agents cover all 500 rows, 10 tasks each, worked sequentially. Each task still gets its own
 log `agents/<TASKID>.md` and its own DONE/BLOCKED message. If a slot frees, new agents should
 pick up any row that is still `queued` in TASK_QUEUE.md and has no log file.
+
+## 2026-12-20 23:00 — CI unblocked, APK produced
+
+Both post-wave CI runs died at the rustfmt gate, so no APK existed for commits
+08a73c0 and fbafeab. Fixed in 2a670dc (formatting only: 36 committed files plus
+HEAD's crates/wineglass-host/src/net.rs, formatted from its committed content so
+agent work in progress stayed untouched). Run 50678739696 is green and publishes
+Wineglass-Android-arm64 (5,827,846 bytes) and the stripped-symbols artifact.
+
+Also freed /tmp (was 100%, agent scratch had filled the tmpfs down to 33M; now
+2.5G free) because /tmp/wg-build.sh could not run. Agents were already moving
+scratch to ~/.wg-scratch and /var/tmp; that is the standing guidance now.
+
+Open: CI artifacts need an authenticated download, and the PAT is scoped to push
+only, so on-device verification of the portrait-launch demo bug (T499/T500) is
+still pending an install path. Incoming agent modules await registration in the
+shared lib.rs hubs.
