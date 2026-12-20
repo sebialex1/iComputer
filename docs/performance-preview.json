@@ -1,0 +1,18 @@
+{
+  "screen": "844x390",
+  "network_mode": "offline",
+  "high_density": false,
+  "vsync": true,
+  "window_scale": 100,
+  "startup_steps": 500000000,
+  "live_display_timeout_ms": 30000,
+  "experimental_vulkan_fbo": true,
+  "experimental_sampled_uv_effects": true,
+  "experimental_wide_vulkan_batch": true,
+  "experimental_effect_performance": true,
+  "experimental_fast_cpu_pairs": true,
+  "experimental_fast_instruction_slice": true,
+  "experimental_fast_string_paths": true,
+  "experimental_resident_present": true,
+  "experimental_resident_plain": true
+}

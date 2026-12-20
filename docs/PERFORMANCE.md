@@ -10,6 +10,12 @@ Guest display links pace callbacks. The renderer wakes for new frames and presen
 
 Hardware examples from early development are not minimum requirements or performance guarantees. Use `wineglass doctor` to check the host's reported Vulkan adapter and CPU features, then measure the app path that matters. See [Launcher settings](LAUNCHER-SETTINGS.md) for display controls.
 
+## Opt-in performance preview
+
+With a launcher built from this source, copy [performance-preview.json](performance-preview.json) to a writable file and start the launcher with `--profile PATH_TO_COPY`. Select a supported, authorized app in the launcher. This example starts offline, uses a 500 million instruction startup limit, and opts in to a 30-second watchdog for interpreted live display callbacks. The watchdog is checked while Wineglass can run its guest loop; it cannot preempt a synchronous host call. With no override, the runtime keeps its existing step-based limit for a live callback.
+
+The profile enables faster guest instruction dispatch and memory operations, plus guarded Vulkan framebuffer and effect paths. Unsupported state still uses the existing fallback. The optimizations and extra diagnostics are not on by default. Windows level-load replays showed gains on some paths, not all; this is not a compatibility guarantee or a general FPS improvement. Reopen without the preview profile to return to the ordinary launcher settings.
+
 ## Opt-in traces
 
 Set only the flags needed for the next run. These are diagnostics, not performance switches.
