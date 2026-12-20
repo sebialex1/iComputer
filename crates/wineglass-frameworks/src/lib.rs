@@ -34,13 +34,28 @@ mod foundation_nscondition;
 mod foundation_nsformatter_base;
 mod foundation_nshttpurlresponse_headers;
 mod foundation_nsindexpath;
+mod foundation_nsinputstream;
+mod foundation_nsjsonserialization;
+mod foundation_nskeyedarchiver;
+mod foundation_nskeyedunarchiver;
 mod foundation_nslock;
 mod foundation_nsmachport;
+mod foundation_nsnotificationcenter;
 mod foundation_nsnull;
 mod foundation_nsoperationqueue;
+mod foundation_nsoutputstream;
+mod foundation_nspipe;
 mod foundation_nsport;
+mod foundation_nspredicate;
+mod foundation_nspropertylistserialization;
 mod foundation_nsrecursivelock;
 mod foundation_nsrunloop;
+mod foundation_nsscanner;
+mod foundation_nsshadow;
+mod foundation_nssortdescriptor;
+mod foundation_nstask_refusal_path;
+mod foundation_nsthread;
+mod foundation_nstimezone;
 mod foundation_nsurlconnection_legacy;
 mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
@@ -337,6 +352,11 @@ pub struct FrameworkState {
     nsport: foundation_nsport::PortMessages,
     nshttp_headers: foundation_nshttpurlresponse_headers::ResponseHeaders,
     nsrunloop: foundation_nsrunloop::RunLoops,
+    ns_input_streams: foundation_nsinputstream::Streams,
+    ns_output_streams: foundation_nsoutputstream::OutputStreams,
+    nsthread: foundation_nsthread::Threads,
+    nstimezone: foundation_nstimezone::Zones,
+    pipes: foundation_nspipe::Pipes,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -355,10 +375,12 @@ impl FrameworkState {
     pub fn new() -> Self {
         foundation_nsrecursivelock::reset();
         foundation_nscondition::reset();
+        foundation_nsshadow::reset();
+        foundation_nssortdescriptor::reset();
         Self {
             objc: {
                 let mut objc = ObjcRuntime::new();
-                for name in ["CADisplayLink", "NSRunLoop"] {
+                for name in ["CADisplayLink", "NSRunLoop", "NSThread"] {
                     objc.register_class(name, Some("NSObject"), vec![]);
                 }
                 objc.register_class(
@@ -376,7 +398,12 @@ impl FrameworkState {
                 foundation_nsuserdefaults::register_class(&mut objc);
                 foundation_nscache::register_class(&mut objc);
                 foundation_nsmachport::register_class(&mut objc);
+                foundation_nsinputstream::register_class(&mut objc);
+                foundation_nsnotificationcenter::register_class(&mut objc);
                 foundation_nsnull::register_class(&mut objc);
+                foundation_nsoutputstream::register_class(&mut objc);
+                foundation_nspipe::register_class(&mut objc);
+                foundation_nstimezone::register_class(&mut objc);
                 objc
             },
             ..Default::default()
@@ -1726,6 +1753,71 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(result) = foundation_nsinputstream::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsoutputstream::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nspredicate::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsthread::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nstimezone::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nskeyedarchiver::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nskeyedunarchiver::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsscanner::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nspipe::class_message(
+                        &mut g, &cls_name, &sel_name, a,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsnotificationcenter::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nssortdescriptor::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nsjsonserialization::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
+                    if let Some(result) = foundation_nspropertylistserialization::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -2049,6 +2141,79 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     foundation_nscache::instance_message(&mut g, receiver, &sel_name, a, mem)
                 {
                     return result;
+                }
+                if let Some(result) = foundation_nsinputstream::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsoutputstream::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nspredicate::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsthread::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nstimezone::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nskeyedarchiver::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nskeyedunarchiver::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsscanner::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nspipe::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsnotificationcenter::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsshadow::instance_message(
+                    &mut g, receiver, &sel_name, a,
+                ) {
+                    return result;
+                }
+                if let Some(result) = foundation_nssortdescriptor::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                if let Some(class) = g.objc.object_class(receiver) {
+                    let class = class.to_string();
+                    if let Some(value) = foundation_nstask_refusal_path::instance_message(
+                        &class,
+                        receiver,
+                        &sel_name,
+                        a.args[2],
+                        a.on_main_thread,
+                        a.call_site,
+                    ) {
+                        return StubOutcome::Return(value);
+                    }
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;

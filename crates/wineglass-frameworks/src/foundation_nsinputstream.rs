@@ -351,7 +351,8 @@ impl Streams {
     }
 
     pub fn schedule_requested(&self, object: u64) -> bool {
-        self.get(object).is_some_and(|stream| stream.schedule_requested)
+        self.get(object)
+            .is_some_and(|stream| stream.schedule_requested)
     }
 
     pub fn len(&self) -> usize {
@@ -396,7 +397,12 @@ fn impact(hit: &MissingHit) -> u64 {
 }
 
 impl MissingTally {
-    pub fn record(&mut self, selector: &str, on_main_thread: bool, call_site: u64) -> Option<String> {
+    pub fn record(
+        &mut self,
+        selector: &str,
+        on_main_thread: bool,
+        call_site: u64,
+    ) -> Option<String> {
         let first = !self.entries.iter().any(|(name, _)| name == selector);
         if first {
             self.entries.push((
@@ -442,8 +448,11 @@ impl MissingTally {
 }
 
 #[cfg(not(wg_standalone_core))]
+pub(crate) use guest::{class_message, instance_message, register_class};
+
+#[cfg(not(wg_standalone_core))]
 mod guest {
-    use super::{MAX_SOURCE_BYTES, STATUS_ERROR, Streams};
+    use super::{Streams, MAX_SOURCE_BYTES, STATUS_ERROR};
     use crate::nsdata_storage;
     use crate::{FrameworkState, GuestMemory, StubOutcome};
     use wineglass_objc::ObjcRuntime;
@@ -471,7 +480,7 @@ mod guest {
         "initWithFileAtPath:",
     ];
 
-    pub(super) fn register_class(objc: &mut ObjcRuntime) {
+    pub(crate) fn register_class(objc: &mut ObjcRuntime) {
         objc.register_class(
             CLASS,
             Some("NSObject"),
@@ -518,7 +527,7 @@ mod guest {
         }
     }
 
-    pub(super) fn class_message(
+    pub(crate) fn class_message(
         g: &mut FrameworkState,
         cls_name: &str,
         sel: &str,
@@ -550,7 +559,7 @@ mod guest {
         }
     }
 
-    pub(super) fn instance_message(
+    pub(crate) fn instance_message(
         g: &mut FrameworkState,
         receiver: u64,
         sel: &str,
@@ -566,7 +575,8 @@ mod guest {
                 let Some(bytes) = g.data_blobs.get(&a.args[2]).cloned() else {
                     return Some(StubOutcome::Return(0));
                 };
-                if bytes.len() > MAX_SOURCE_BYTES || !g.ns_input_streams.create_data(receiver, bytes)
+                if bytes.len() > MAX_SOURCE_BYTES
+                    || !g.ns_input_streams.create_data(receiver, bytes)
                 {
                     return Some(StubOutcome::Return(0));
                 }
@@ -583,10 +593,7 @@ mod guest {
             "open" => {
                 // Load whatever the stream still needs before it opens, then
                 // hand the bytes over: a file stream does its I/O on `open`.
-                let pending = g
-                    .ns_input_streams
-                    .pending_path(receiver)
-                    .map(str::to_owned);
+                let pending = g.ns_input_streams.pending_path(receiver).map(str::to_owned);
                 let bytes = pending.and_then(|path| {
                     let container = g.container.as_ref()?;
                     nsdata_storage::read(container, &path)
@@ -604,9 +611,7 @@ mod guest {
                 Some(StubOutcome::Return(0))
             }
             "read:maxLength:" => {
-                let result = g
-                    .ns_input_streams
-                    .read(receiver, a.args[3] as usize);
+                let result = g.ns_input_streams.read(receiver, a.args[3] as usize);
                 if result.value > 0 && mem.write_bytes(a.args[2], &result.bytes).is_err() {
                     g.ns_input_streams.note_unsupported(
                         "read:maxLength: (unmapped buffer)",
@@ -646,8 +651,7 @@ mod guest {
             }
             "setProperty:forKey:" => {
                 let key = g.resolve_string_arg(a.args[3], mem);
-                g.ns_input_streams
-                    .set_property(receiver, &key, a.args[2]);
+                g.ns_input_streams.set_property(receiver, &key, a.args[2]);
                 Some(StubOutcome::Return(0))
             }
             "delegate" => Some(StubOutcome::Return(
@@ -854,7 +858,10 @@ mod tests {
             .note_unsupported("scheduleInRunLoop:forMode:", true, 0x4001)
             .expect("first hit logs");
         assert!(first.contains("missing-API rank #1/1"), "{first}");
-        assert!(first.contains("NSInputStream scheduleInRunLoop:forMode:"), "{first}");
+        assert!(
+            first.contains("NSInputStream scheduleInRunLoop:forMode:"),
+            "{first}"
+        );
         assert!(first.contains("main=1"), "{first}");
 
         // A repeat of the same selector is counted but not re-logged.

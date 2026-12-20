@@ -244,10 +244,7 @@ impl MissingLog {
                 .then(b.calls.cmp(&a.calls))
                 .then(an.cmp(bn))
         });
-        let (position, (_, row)) = ranked
-            .iter()
-            .enumerate()
-            .find(|(_, (n, _))| *n == &name)?;
+        let (position, (_, row)) = ranked.iter().enumerate().find(|(_, (n, _))| *n == &name)?;
         Some(format!(
             "[wineglass:missing-api] #{} [-sel] {} impact={} calls={} main={} ret_unknown={} first_site=0x{:x} reason=\"{}\"",
             position + 1,
@@ -377,12 +374,16 @@ pub(super) fn instance_message(
             report_overflow();
             return Some(0);
         }
-        return Some(match (selector.starts_with("set"), with_registry(|r| r.get(receiver, property)))
-        {
-            // Setters are `void`; getters return the stored object or nil.
-            (true, _) => 0,
-            (false, value) => value.flatten().unwrap_or(0),
-        });
+        return Some(
+            match (
+                selector.starts_with("set"),
+                with_registry(|r| r.get(receiver, property)),
+            ) {
+                // Setters are `void`; getters return the stored object or nil.
+                (true, _) => 0,
+                (false, value) => value.unwrap_or(0),
+            },
+        );
     }
     match selector {
         // -launch: the documented failure path. The process cannot be created
@@ -494,7 +495,10 @@ mod tests {
             .expect("a ranked line for the refused launch");
         assert!(line.contains("[-sel] NSTask -launch"), "{line}");
         assert!(line.contains("impact="), "{line}");
-        assert!(line.contains("reason=\"iOS forbids subprocess creation"), "{line}");
+        assert!(
+            line.contains("reason=\"iOS forbids subprocess creation"),
+            "{line}"
+        );
         assert!(line.contains("first_site=0x401000"), "{line}");
     }
 
@@ -595,9 +599,18 @@ mod tests {
     fn dispatch_hook_answers_nstask_and_leaves_everything_else_alone() {
         let _guard = test_guard();
         let other = 0x3000_0a00;
-        assert_eq!(dispatch_like_lib(other, "NSObject", "description", 0), other);
-        assert_eq!(dispatch_like_lib(other, "NSProcessInfo", "launch", 0), other);
-        assert_eq!(dispatch_like_lib(other, CLASS, "processIdentifier", 0), other);
+        assert_eq!(
+            dispatch_like_lib(other, "NSObject", "description", 0),
+            other
+        );
+        assert_eq!(
+            dispatch_like_lib(other, "NSProcessInfo", "launch", 0),
+            other
+        );
+        assert_eq!(
+            dispatch_like_lib(other, CLASS, "processIdentifier", 0),
+            other
+        );
         for (sel, arg2, expected) in [
             ("launch", 0, 0),
             ("isRunning", 0, 0),

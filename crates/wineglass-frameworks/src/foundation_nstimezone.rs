@@ -89,7 +89,7 @@ enum Zone {
 }
 
 /// Per-object zone records plus the cached system/default zone objects.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Zones {
     by_object: BTreeMap<u64, Zone>,
     /// `+systemTimeZone` object, kept until `+resetSystemTimeZone`.

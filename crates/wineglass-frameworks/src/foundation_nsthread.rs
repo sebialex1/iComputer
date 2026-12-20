@@ -128,7 +128,7 @@ pub(super) struct MissingNote {
 
 /// Per-session `NSThread` model. `Default` is what `FrameworkState::new`
 /// needs; ids arrive from the ObjC runtime through the `alloc` closure.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Threads {
     main: Option<u64>,
     secondary: Option<u64>,
@@ -247,7 +247,10 @@ impl Threads {
     /// device log lines up with the rest of the missing-API accounting.
     pub(super) fn missing_summary(&self) -> String {
         let ranked = self.ranked_missing();
-        let mut out = format!("[wineglass:nsthread] missing-api summary: {} class(es)", ranked.len());
+        let mut out = format!(
+            "[wineglass:nsthread] missing-api summary: {} class(es)",
+            ranked.len()
+        );
         for (i, (kind, impact)) in ranked.iter().enumerate() {
             let calls = self
                 .missing
@@ -297,7 +300,7 @@ pub(super) fn valid_stack_size(size: u64) -> bool {
 #[cfg(not(wg_core_only))]
 mod host {
     use super::*;
-    use super::{FrameworkState, GuestMemory, StubOutcome};
+    use crate::{FrameworkState, GuestMemory, StubOutcome};
     use wineglass_runtime::stubs::StubArgs;
 
     fn now_seconds() -> f64 {
@@ -324,7 +327,7 @@ mod host {
     }
 
     /// `+[NSThread …]` messages. Returns `None` for every other class.
-    pub(super) fn class_message(
+    pub(crate) fn class_message(
         g: &mut FrameworkState,
         class: &str,
         name: &str,
@@ -370,7 +373,8 @@ mod host {
                 sleep_for(sleep_seconds_until(now_seconds(), date));
                 Some(StubOutcome::Return(0))
             }
-            "detachNewThreadSelector:toTarget:withObject:" | "detachNewThreadSelector:toTarget:withObject:modes:"
+            "detachNewThreadSelector:toTarget:withObject:"
+            | "detachNewThreadSelector:toTarget:withObject:modes:"
             | "detachNewThreadSelector:toTarget:withObject:threadPriority:" => {
                 let note = g
                     .nsthread
@@ -397,7 +401,7 @@ mod host {
     }
 
     /// `-[NSThread …]` messages on a modelled thread object.
-    pub(super) fn instance_message(
+    pub(crate) fn instance_message(
         g: &mut FrameworkState,
         object: u64,
         name: &str,
@@ -440,7 +444,9 @@ mod host {
                 }
                 match name {
                     "start" | "main" => {
-                        let note = g.nsthread.note_unsupported(Unsupported::ThreadCreation, name);
+                        let note = g
+                            .nsthread
+                            .note_unsupported(Unsupported::ThreadCreation, name);
                         log_missing(name, note);
                         Some(StubOutcome::Return(0))
                     }
@@ -560,7 +566,11 @@ mod tests {
         let mut t = Threads::default();
         let mut next = 0x1000;
         let main = t.main(alloc_from(&mut next));
-        assert_eq!(main, t.main(alloc_from(&mut next)), "main thread is one object");
+        assert_eq!(
+            main,
+            t.main(alloc_from(&mut next)),
+            "main thread is one object"
+        );
         let secondary = t.secondary(alloc_from(&mut next)).unwrap();
         assert_ne!(secondary, main);
         assert_eq!(secondary, t.secondary(alloc_from(&mut next)).unwrap());
@@ -626,10 +636,18 @@ mod tests {
     fn sleep_arithmetic_matches_documented_behaviour() {
         assert_eq!(sleep_seconds(1.5), 1.5);
         assert_eq!(sleep_seconds(0.0), 0.0);
-        assert_eq!(sleep_seconds(-2.0), 0.0, "negative interval returns at once");
+        assert_eq!(
+            sleep_seconds(-2.0),
+            0.0,
+            "negative interval returns at once"
+        );
         assert_eq!(sleep_seconds(f64::NAN), 0.0);
         assert_eq!(sleep_seconds_until(100.0, Some(101.5)), 1.5);
-        assert_eq!(sleep_seconds_until(100.0, Some(99.0)), 0.0, "past date returns at once");
+        assert_eq!(
+            sleep_seconds_until(100.0, Some(99.0)),
+            0.0,
+            "past date returns at once"
+        );
         assert_eq!(sleep_seconds_until(100.0, None), 0.0);
     }
 
@@ -646,11 +664,17 @@ mod tests {
     #[test]
     fn unsupported_paths_rank_by_impact_and_log_once() {
         let mut t = Threads::default();
-        let first = t.note_unsupported(Unsupported::Backtrace, "callStackSymbols").unwrap();
+        let first = t
+            .note_unsupported(Unsupported::Backtrace, "callStackSymbols")
+            .unwrap();
         assert_eq!(first.rank, 1);
         // Second call for the same selector does not log again.
-        assert!(t.note_unsupported(Unsupported::Backtrace, "callStackSymbols").is_none());
-        let creation = t.note_unsupported(Unsupported::ThreadCreation, "start").unwrap();
+        assert!(t
+            .note_unsupported(Unsupported::Backtrace, "callStackSymbols")
+            .is_none());
+        let creation = t
+            .note_unsupported(Unsupported::ThreadCreation, "start")
+            .unwrap();
         assert_eq!(creation.rank, 1, "thread creation outranks a backtrace");
         let exit = t.note_unsupported(Unsupported::ThreadExit, "exit").unwrap();
         assert_eq!(exit.rank, 2);

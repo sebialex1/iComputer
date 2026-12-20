@@ -411,7 +411,8 @@ impl OutputStreams {
     }
 
     pub fn schedule_requested(&self, object: u64) -> bool {
-        self.get(object).is_some_and(|stream| stream.schedule_requested)
+        self.get(object)
+            .is_some_and(|stream| stream.schedule_requested)
     }
 
     pub fn len(&self) -> usize {
@@ -509,8 +510,11 @@ impl MissingTally {
 // ------------------------------------------------------------ guest glue
 
 #[cfg(not(wg_standalone_core))]
+pub(crate) use guest::{class_message, instance_message, register_class};
+
+#[cfg(not(wg_standalone_core))]
 mod guest {
-    use super::{MAX_SINK_BYTES, Sink, STATUS_ERROR, OutputStreams};
+    use super::{OutputStreams, Sink, MAX_SINK_BYTES, STATUS_ERROR};
     use crate::nsdata_storage;
     use crate::{FrameworkState, GuestMemory, StubOutcome};
     use wineglass_objc::ObjcRuntime;
@@ -543,7 +547,7 @@ mod guest {
         "initWithURL:append:",
     ];
 
-    pub(super) fn register_class(objc: &mut ObjcRuntime) {
+    pub(crate) fn register_class(objc: &mut ObjcRuntime) {
         objc.register_class(
             CLASS,
             Some("NSObject"),
@@ -585,7 +589,7 @@ mod guest {
         text.strip_prefix("file://").map(str::to_owned)
     }
 
-    pub(super) fn class_message(
+    pub(crate) fn class_message(
         g: &mut FrameworkState,
         cls_name: &str,
         sel: &str,
@@ -600,7 +604,10 @@ mod guest {
             "outputStreamToFileAtPath:append:" => {
                 let path = g.resolve_string_arg(a.args[2], mem);
                 let append = a.args[3] != 0;
-                Some(StubOutcome::Return(new_object(g, Sink::File { path, append })))
+                Some(StubOutcome::Return(new_object(
+                    g,
+                    Sink::File { path, append },
+                )))
             }
             "outputStreamToBuffer:capacity:" => Some(StubOutcome::Return(new_object(
                 g,
@@ -614,13 +621,16 @@ mod guest {
                     return Some(StubOutcome::Return(0));
                 };
                 let append = a.args[3] != 0;
-                Some(StubOutcome::Return(new_object(g, Sink::File { path, append })))
+                Some(StubOutcome::Return(new_object(
+                    g,
+                    Sink::File { path, append },
+                )))
             }
             _ => None,
         }
     }
 
-    pub(super) fn instance_message(
+    pub(crate) fn instance_message(
         g: &mut FrameworkState,
         receiver: u64,
         sel: &str,
@@ -688,8 +698,11 @@ mod guest {
                         nsdata_storage::write(c, &write.path, &write.bytes, false)
                     });
                     if !ok {
-                        g.ns_output_streams
-                            .note_unsupported("close (file persist failed)", a.on_main_thread, a.call_site);
+                        g.ns_output_streams.note_unsupported(
+                            "close (file persist failed)",
+                            a.on_main_thread,
+                            a.call_site,
+                        );
                         return Some(StubOutcome::Return(0));
                     }
                     eprintln!(
@@ -713,14 +726,15 @@ mod guest {
                 let result = g.ns_output_streams.write(receiver, &data);
                 if result.value > 0
                     && g.ns_output_streams.sink_kind(receiver) == Some("buffer")
-                    && mem
-                        .write_bytes(a.args[2], &result.bytes)
-                        .is_err()
+                    && mem.write_bytes(a.args[2], &result.bytes).is_err()
                 {
                     // The guest buffer cannot be written: report the documented
                     // error rather than claiming bytes landed.
-                    g.ns_output_streams
-                        .note_unsupported("write:maxLength: (unwritable buffer)", a.on_main_thread, a.call_site);
+                    g.ns_output_streams.note_unsupported(
+                        "write:maxLength: (unwritable buffer)",
+                        a.on_main_thread,
+                        a.call_site,
+                    );
                     return Some(StubOutcome::Return((-1i64) as u64));
                 }
                 Some(StubOutcome::Return(result.value as u64))
@@ -776,9 +790,9 @@ mod guest {
                 if sel == "scheduleInRunLoop:forMode:" {
                     g.ns_output_streams.request_schedule(receiver);
                 }
-                if let Some(line) = g
-                    .ns_output_streams
-                    .note_unsupported(sel, a.on_main_thread, a.call_site)
+                if let Some(line) =
+                    g.ns_output_streams
+                        .note_unsupported(sel, a.on_main_thread, a.call_site)
                 {
                     eprintln!("{line}");
                 }
@@ -1058,7 +1072,10 @@ mod tests {
             .note_unsupported("scheduleInRunLoop:forMode:", true, 0x4000)
             .expect("first hit logs");
         assert!(line.contains("[wineglass:nsoutputstream]"), "{line}");
-        assert!(line.contains("NSOutputStream scheduleInRunLoop:forMode:"), "{line}");
+        assert!(
+            line.contains("NSOutputStream scheduleInRunLoop:forMode:"),
+            "{line}"
+        );
         assert!(line.contains("rank #1/1"), "{line}");
         assert!(line.contains("first_site=0x4000"), "{line}");
         assert_eq!(
