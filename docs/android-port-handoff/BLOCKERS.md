@@ -1,5 +1,45 @@
 # Blockers
 
+## Open: current integration
+
+### General CI remains red on guest readiness
+
+`guest_poll_rejects_unmodeled_urgent_events_and_never_fakes_wait_timeouts`
+fails on the base integration tree and on subsequent local experimental edits.
+Mixed priority/terminal masks remain a contract to resolve against the existing
+fixtures. An edit in `crates/wineglass-runtime/src/stubs/guest_tcp_readiness.rs`
+is uncommitted, not tested green in a full suite and is NOT part of `13c32d3`.
+Do not use the successful Android packaging run as evidence that the general
+workspace suite passes.
+
+The existing `guest_tcp_readiness.rs` test should be audited together with the
+`select`/`poll` ownership model in T019; it is not a license to fabricate
+priority, hangup, error or invalid-descriptor results. The exact current
+local diff must not be committed until the full suite validates it.
+
+### CI artifact download authorization (device verification)
+
+The S22 serial R5CW10M42JP is currently attached through adb, but this APK
+cannot be retrieved by an unauthenticated request:
+`GET https://api.github.com/repos/sebialex1/iComputer/actions/artifacts/17388563019/zip`
+returned HTTP 401. Artifact ID 17389036226 for 13c32d3 likewise needs a separate
+credential. The supplied `~/.config/opencode/secrets/github_pat` is push-only;
+do NOT use it as a bearer token to download artifacts. Current code therefore
+has no installed-device evidence for GD online Featured, home/resume viewport,
+or launcher/settings/logs.
+
+Obtain an authorized artifact-download path or a separately supplied fresh APK.
+Do not substitute the old installed build; it predates the integrated commits.
+
+### Dense swarm inventory not integrated
+
+Use `INTEGRATION_REVIEW_2026-12-20.md`. Most untracked modules are standalone
+models needing owner, dispatch, scheduling or device integration, not working
+guest APIs. The unchecked GL/UI set has invalid syntax
+(`gles/scissor_test.rs` observed `px < self.y bool`). Registering groups of them
+is rejected. No inventory was deleted. Most Foundation reports beyond the
+integrated six still need one-module compile and state-ownership review.
+
 ## Open
 
 ### Touch drag does not scroll the launcher pages in the focused harness

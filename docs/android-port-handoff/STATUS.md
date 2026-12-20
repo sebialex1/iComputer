@@ -1,5 +1,32 @@
 # Status
 
+## 2026-12-20 integration review through 13c32d3
+
+- Pushed seven commits on `android-port`: `040c241`, `dc48918`, `266215d`,
+  `ae1ebcb`, `bf5a7c9`, `3190077`, `13c32d3`. Remote was checked at
+  `13c32d304c85af582695b7d82afe336a0cd5bfd9` before the docs-only change.
+- Ten modules actually wired: host IPv6/bounded-body/chunked/gzip and Foundation
+  user-defaults/NSLock/NSRecursiveLock/NSNull/NSCache/NSURLRequest copies.
+  See `INTEGRATION_REVIEW_2026-12-20.md` for all 119 report classifications and
+  for why many reported DONE claims are partial models, not queue completion.
+- Focused network tests 88 pass, eight existing Foundation HTTP tests pass,
+  and all integrated module tests pass (9 NSRecursiveLock, 8 NSLock, 12
+  NSUserDefaults, 6 URLRequest, 8 NSNull, 15 NSCache).
+- `cargo fmt --all -- --check` passes. `cargo ndk -t arm64-v8a -P 26 check
+  --locked` passes for the integrated source tree.
+- Android APK runs 50681596079 (bf5a7c9) and 50682242327 (13c32d3) are both
+  green. General CI 50681596047 and 50682242312 are red on workspace tests.
+- 13c32d3 archives: Wineglass-Android-arm64 artifact 17389036226, 5,904,559
+  bytes, and symbols artifact 17388258902, 6,362,024 bytes.
+- Poll readiness is NOT fixed: baseline and local experiments do not pass full
+  workspace readiness tests. The experimental `guest_tcp_readiness.rs` edit is
+  intentionally not committed or pushed. Do not describe desktop tests as green.
+- Device `R5CW10M42JP` (SM-S901B, Android 16) is attached, but this still gives
+  no current-code device proof: unauthenticated artifact download returns 401,
+  and the supplied push-only PAT must not be repurposed for APK retrieval.
+  GD Featured, current APK home/resume, viewport and current launcher paths
+  remain unverified. Read `ORCHESTRATOR_HANDOFF_NEXT.md` for the exact stop point.
+
 Updated after every meaningful step. Newest first.
 
 ## 2026-12-20 22:20 - agent reports

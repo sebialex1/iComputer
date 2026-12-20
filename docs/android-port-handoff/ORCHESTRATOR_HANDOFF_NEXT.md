@@ -1,108 +1,121 @@
 # Next orchestrator: read this first
 
-Written at the point the 50-agent wave was still running. The orchestrator could no
-longer assume it would be around to verify, so this file records what is safe, what is
-pending, and how to finish the integration without breaking the tree.
+Updated after integration on 2026-12-20. The earlier historical handoff in
+git carries an optimistic pre-integration reading of standalone reports.
 
-## State that is safe
+## Verified stop point
 
-- Branch `android-port`, HEAD `25d25de`, pushed. No divergence from the remote.
-- CI run 50678739696 (commit `2a670dc`, docs-only change since) is green and publishes
-  `Wineglass-Android-arm64` (5,827,846 bytes) plus `Wineglass-Android-arm64-symbols`.
-  The rustfmt gate now passes; it failed on the two earlier runs and produced no APK.
-- Working tree: 0 modified tracked files, 121 new untracked `.rs` modules and 124 agent
-  logs under `docs/android-port-handoff/agents/`. Untracked files do not affect CI, so
-  HEAD builds and ships exactly as verified.
+Branch `android-port`. Actual code is committed through
+`13c32d304c85af582695b7d82afe336a0cd5bfd9` and was verified on
+`origin/android-port` at that SHA. A later docs-only commit records review.
 
-## Do not repeat this mistake
+Seven logical commits were pushed:
 
-An attempted first integration batch registered three agent modules in
-`crates/wineglass-frameworks/src/lib.rs`:
+* `040c241` Host: bound and decode mediated HTTP responses.
+* `dc48918` Foundation: dispatch NSRecursiveLock messages.
+* `266215d` Foundation: track NSLock messages and unsupported contention.
+* `ae1ebcb` Foundation: connect persisted NSUserDefaults dispatch.
+* `bf5a7c9` Foundation: connect NSURLRequest copy semantics.
+* `3190077` Foundation: preserve NSNull singleton identity.
+* `13c32d3` Foundation: connect per-session NSCache state.
 
-- `mod foundation_nsrecursivelock;` with `reset()` and an instance hook,
-- `mod foundation_nsuserdefaults;` with a `user_defaults` field, `register_class`,
-  class and instance hooks,
-- `mod foundation_nsurlrequest_mutable_copy;` with an `nsurlrequest_copy` field and an
-  instance hook.
+Ten source modules have a real production path with crate tests. Four are
+host transport (IPv6 URL/authority, bounded body, chunked and gzip/deflate).
+Six are Foundation classes (UserDefaults, NSLock, NSRecursiveLock, NSNull,
+NSCache, NSURLRequest copy). NSLock/NSRecursiveLock have explicit unsupported
+wait semantics; the others cover only their logged selector subsets.
 
-It produced 18 compile errors and was reverted (`git checkout --
-crates/wineglass-frameworks/src/lib.rs`) so HEAD stays green. The failures are worth
-knowing before you retry, because they are structural rather than cosmetic:
+## Do not claim more than the verified checks
 
-- `E0364`/`E0603`: the glue functions in `foundation_nsuserdefaults.rs` are declared
-  `pub(super)` inside `mod guest` and then re-exported; the re-export does not raise
-  visibility, so `lib.rs` cannot name `UserDefaultsStore`, `register_class`,
-  `class_message` or `instance_message`. The module needs its public surface widened
-  (`pub(crate)`) before registration.
-- `E0432`: `foundation_nsurlrequest_mutable_copy.rs` imports `super::FrameworkState`,
-  `super::GuestMemory` and `super::StubOutcome`, which do not exist under those paths
-  once the module is a child of the crate root. Its `use super::*;` form is what other
-  modules use.
-- `E0277`: `FrameworkState` derives `Clone`, so every field type must be `Clone`:
-  `Accounting` and `Store` need the derive.
-- `E0609` errors in `foundation_nscondition.rs` were cascade noise from the failed field
-  type above, not a real defect.
+* The necessary crate-visible re-exports, `super::*` imports, missing Clone
+  types, `StubArgs` imports and floating-point ABI conversion were corrected
+  one module at a time. Add no large batch of module declarations blindly.
+* 88 host network-related tests and eight existing foundation HTTP tests pass.
+* NSRecursiveLock 9, NSLock 8, UserDefaults 12, URLRequest 6, NSNull 8 and
+  NSCache 15 focused tests pass.
+* `cargo fmt --all -- --check` passes on the current committed source.
+* `cargo ndk -t arm64-v8a -P 26 check --locked` passes for that source.
+* `cargo test --workspace` is NOT green: the pre-existing readiness test fails
+  baseline trees, and experimental local changes reproduced other contract
+  failures. The local experimental edit is not part of the commits above.
 
-Lesson: register one module, compile, then register the next. A batch of three cost more
-than three single integrations would have.
+Run `git status --short`, `git diff -- crates/wineglass-runtime/src/stubs/guest_tcp_readiness.rs`,
+`git log --oneline -10`, and `git ls-remote origin refs/heads/android-port`
+before touching anything. Local checkout is source of truth; never pull/reset
+or overwrite the experimental poll edit or remaining untracked agent modules.
 
-## Build gate policy
+## Exact pending blockers
 
-`/tmp/wg-build.sh` serialises cargo behind `/tmp/wg-build.lock` with 2 jobs. During the
-wave 47 agents queued cargo jobs at once and the lock stopped moving for over 14
-minutes, blocking integration. The queued runs were cancelled and the agents were told
-that the gate is orchestrator-reserved: agents verify with standalone `rustc --test`,
-harnesses with `#[path]` includes, and stub crate roots, and they record any cargo
-command as the orchestrator's verification step instead of waiting on it. Enforce this
-if you spawn another wave; it is the difference between a moving gate and a dead one.
+### Workspace/general test
 
-## Scratch and disk
+General CI remains red at `guest_poll_rejects_unmodeled_urgent_events_and_never_fakes_wait_timeouts`.
+The select/poll fixture contracts, prior-invalid FD and terminal bits,
+priority/band and HTTP client masks must be audited together. The experimental
+edit did not pass in a full suite and is not pushable. Treat it as in-progress
+blocking evidence, not an accepted fix. See `BLOCKERS.md` and CI runs below.
 
-- `/tmp` is a 3.9 GB tmpfs and agents filled it to 100%, which breaks the build wrapper.
-  It was cleared; agent scratch now belongs under `/home/mxxme/.wg-scratch/<agent>/`
-  with `TMPDIR` pointed there. Top-level scratch directories in `/home/mxxme` were
-  consolidated into that folder.
-- The repository must not be used for scratch output.
+### No APK install path yet; current device claims impossible
 
-## What the wave delivered
+R5CW10M42JP (SM-S901B, Android 16) is attached, so previous "no target"
+language is obsolete. But unauthenticated GitHub artifact-zip download gives
+HTTP 401. The supplied push-only PAT must not be repurposed for this retrieval.
+Obtain a separately authorized artifact download or supplied fresh APK; only
+then install GD and verify Featured, home/resume viewport, settings and logs.
+Do not validate the new code using the older installed APK.
 
-Almost every report is a new module with standalone evidence (exact hand-computed
-vectors, published spec vectors such as GB/T 32907-2016 for SM4, differential tests
-against independently written references, real loopback sockets for network code) and a
-"Requested integration" section giving copy-pasteable patch snippets plus the verify
-command. Several agents also found real defects in existing code rather than only adding
-parallel models, for example:
+## Report inventory and queue
 
-- `net.rs` emits `Host: ::1:8080` for IPv6 URLs, losing the brackets required by RFC 7230.
-- plain-HTTP `net.rs` reads responses with unbounded `read_to_end` and never checks
-  `Content-Length`, so a truncated response can pass as complete.
-- `stubs.rs` registers `getenv` as a handler that always returns NULL, and has no
-  `setenv`/`unsetenv`/`putenv` at all.
-- `dlopen(NULL)` and `dlerror` were both wrong: a documented success returned 0, and
-  armed errors were never readable.
-- `display_link.rs` hardcodes 60 Hz in six places, so a 120 Hz panel gets half the
-  callbacks and a 16.667 ms duration.
-- `UIScreen mainScreen` allocated a fresh object per call.
+Read `INTEGRATION_REVIEW_2026-12-20.md` first. There are 118 numbered T
+reports plus one T452 device log = 119 entries. Ten reports produced integrated
+modules. Six of those describe partial semantics, and as recorded in the
+queue eleven rows are done (including reference verification), 103 partial,
+six blocked, 380 queued. `partial` is not done.
 
-Those patches touch shared hubs, which agents must not edit. Apply them deliberately,
-one per commit, with the crate test run for that area.
+The remaining Foundation entries are not guaranteed drop-ins even when reports
+call them done. Many gate on host memory state, guest callbacks/scheduling,
+clone behavior or per-object ownership. Most reports with no rejection have
+standalone model evidence at best. Unchecked UI/GL syntax has been observed
+broken (`gles/scissor_test.rs`,`px < self.y bool`), hence that batch must not
+be declared in a group. There is no approved complex UI feature integration
+from this pass. Most display/input/audio/device rows remain unwired.
 
-## Suggested order
+Appearing under `docs/android-port-handoff/agents/*.md` doesn't give a report
+working runtime claims. Do not treat a created `.rs` file as production code.
 
-1. Net and stubs fixes first: they are defect repairs in code that already runs, they
-   carry the highest value per line, and each has a measured before/after.
-2. Then Foundation modules, one registration per compile, widened to `pub(crate)` where
-   the errors above appeared. Start with `foundation_nsrecursivelock`, which is the
-   smallest hook and needs no field.
-3. Then UI and GL modules, which mostly need a `mod` line plus a dispatch arm.
-4. Leave device-dependent rows blocked until an APK can be installed. The artifact
-   download needs authentication and the PAT at `~/.config/opencode/secrets/github_pat`
-   is scoped to push only, so do not repurpose it; get an install path some other way.
-5. After each batch: `cargo fmt --all -- --check` locally, because the CI format gate
-   fails the whole run before any artifact is produced.
+## CI/APK evidence
 
-## Queue
+* `bf5a7c9` Android run 50681596079 — success.
+* `13c32d3` Android run 50682242327 — success.
+* `bf5a7c9` CI run 50681596047 — failure.
+* `13c32d3` CI run 50682242312 — failure.
 
-`docs/android-port-handoff/TASK_QUEUE.md` holds the 500 rows; 50 agents were each given
-ten strided rows, so coverage spans the whole file. Statuses are only as current as the
-last update; trust the agent logs over the queue's Status column when they disagree.
+Latest Android APK artifact `Wineglass-Android-arm64` is 5,904,559
+archived bytes, artifact ID `17389036226`. Symbols archive exists, 6,362,024
+bytes. API-confirmed metadata is not device proof and not an actual installed
+APK. APK size is different from the older 5,827,846 byte run because the
+transport and Foundation modules are now integrated.
+
+## Safe next integration
+
+1. First audit the pre-existing readiness test and experimental diff. Work on
+   a small fix or isolate what should not change about public behavior; rerun
+   `cargo test --offline --locked --workspace`, never only one test function.
+2. Restore the workspace general gate without fabricating terminal or
+   priority events. Do not push a failed readiness edit.
+3. For subsequent modules, verify their specific call set in server test and
+   crate dispatch. Start with genuinely small Foundation class candidates or
+   the timebase stub after reading actual glue signatures and state ownership.
+4. Re-run module tests, then crate tests, Android check and `cargo fmt
+   --all`, followed by `cargo fmt --all -- --check`, before pushing logical
+   batches to `android-port` only. Never `main`.
+5. Get a non-push artifact path and install the current CI APK. Record exact
+   logs/screenshots for GD online Featured, home/resume, viewport and shell.
+6. Keep `INTEGRATION_REVIEW_2026-12-20.md`, `STATUS.md`, `EVIDENCE.md`,
+   `BLOCKERS.md` and `TASK_QUEUE.md` consistent with what actually passed.
+
+## Scratch and authentication
+
+Only orchestrator cargo gate, `/tmp/wg-build.sh`, with 2 jobs. Keep each
+agent scratch and TMPDIR under `~/.wg-scratch/<agent>/`. Repository is not a
+scratch dir. `~/.config/opencode/secrets/github_pat` is push-authentication
+only. Do not print, log, commit, paste or use it to download artifacts.
