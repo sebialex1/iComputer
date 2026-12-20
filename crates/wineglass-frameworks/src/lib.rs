@@ -29,6 +29,7 @@ pub use display_profile::DisplayProfile;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
+mod foundation_nscache;
 mod foundation_nslock;
 mod foundation_nsnull;
 mod foundation_nsrecursivelock;
@@ -322,6 +323,7 @@ pub struct FrameworkState {
     display_links: HashMap<u64, display_link::Link>,
     locks: foundation_nslock::Locks,
     user_defaults: foundation_nsuserdefaults::UserDefaultsStore,
+    nscache: foundation_nscache::NsCacheStore,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -358,6 +360,7 @@ impl FrameworkState {
                 audio_session::register_class(&mut objc);
                 foundation_nslock::register_class(&mut objc);
                 foundation_nsuserdefaults::register_class(&mut objc);
+                foundation_nscache::register_class(&mut objc);
                 foundation_nsnull::register_class(&mut objc);
                 objc
             },
@@ -1942,6 +1945,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 if let Some(result) = foundation_nsuserdefaults::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
                 ) {
+                    return result;
+                }
+                if let Some(result) =
+                    foundation_nscache::instance_message(&mut g, receiver, &sel_name, a, mem)
+                {
                     return result;
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
