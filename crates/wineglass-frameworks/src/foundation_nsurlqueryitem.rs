@@ -24,6 +24,9 @@
 //! Time-free, allocation-light, and unaware of any particular app.
 #![allow(dead_code)]
 
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
 /// One query item: `name` is never nil in the Objective-C API, an absent value
 /// is a nil `value`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -138,7 +141,9 @@ pub fn parse_query(query: &str) -> Vec<QueryItem> {
     query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some((name, value)) => QueryItem::new(&percent_decode(name), Some(&percent_decode(value))),
+            Some((name, value)) => {
+                QueryItem::new(&percent_decode(name), Some(&percent_decode(value)))
+            }
             None => QueryItem::new(&percent_decode(pair), None),
         })
         .collect()
@@ -220,7 +225,10 @@ mod tests {
     fn percent_encoding_escapes_delimiters_spaces_plus_and_non_ascii() {
         assert_eq!(percent_encode("a b"), "a%20b");
         // A literal plus must not travel as `+`, which peers may read as a space.
-        assert_eq!(percent_encode("2013-12-31T14:00:00+00:00"), "2013-12-31T14%3A00%3A00%2B00%3A00");
+        assert_eq!(
+            percent_encode("2013-12-31T14:00:00+00:00"),
+            "2013-12-31T14%3A00%3A00%2B00%3A00"
+        );
         assert_eq!(percent_encode("a&b=c"), "a%26b%3Dc");
         assert_eq!(percent_encode("Q&A/1"), "Q%26A%2F1");
         assert_eq!(percent_encode("~-._"), "~-._");
@@ -287,10 +295,16 @@ mod tests {
         assert_eq!((bare[0].name(), bare[0].value()), ("plain", None));
         // Nothing before '=': zero-length name.
         let leading_equals = parse_query("=value");
-        assert_eq!((leading_equals[0].name(), leading_equals[0].value()), ("", Some("value")));
+        assert_eq!(
+            (leading_equals[0].name(), leading_equals[0].value()),
+            ("", Some("value"))
+        );
         // Trailing '=' with nothing after it is an empty value, not nil.
         let trailing_equals = parse_query("name=");
-        assert_eq!((trailing_equals[0].name(), trailing_equals[0].value()), ("name", Some("")));
+        assert_eq!(
+            (trailing_equals[0].name(), trailing_equals[0].value()),
+            ("name", Some(""))
+        );
     }
 
     #[test]
@@ -308,13 +322,86 @@ mod tests {
     #[test]
     fn unsupported_entry_points_log_one_ranked_line() {
         let mut log = MissingLog::new();
-        let line = log.note("NSURLQueryItem -initWithCoder:").expect("first hit logs");
+        let line = log
+            .note("NSURLQueryItem -initWithCoder:")
+            .expect("first hit logs");
         assert!(line.contains("rank=1/1"), "{line}");
         assert!(line.contains("default=nil"));
         for _ in 0..10 {
             assert!(log.note("NSURLQueryItem -initWithCoder:").is_none());
         }
-        let second = log.note("NSURLQueryItem -encodeWithCoder:").expect("first hit logs");
+        let second = log
+            .note("NSURLQueryItem -encodeWithCoder:")
+            .expect("first hit logs");
         assert!(second.contains("rank=2/2"), "{second}");
+    }
+}
+
+pub(super) fn class_message(
+    g: &mut FrameworkState,
+    class: &str,
+    name: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if class != "NSURLQueryItem" || name != "queryItemWithName:value:" {
+        return None;
+    }
+    let item_name = g
+        .get_string(a.args[2])
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let item_value = g.get_string(a.args[3]).map(str::to_owned);
+    let id = g.objc.alloc_object("NSURLQueryItem");
+    g.query_items
+        .insert(id, QueryItem::new(&item_name, item_value.as_deref()));
+    Some(StubOutcome::Return(id))
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    object: u64,
+    name: &str,
+    a: &StubArgs,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(object) != Some("NSURLQueryItem") {
+        return None;
+    }
+    let item = g.query_items.get(&object).cloned()?;
+    match name {
+        "initWithName:value:" => {
+            let item_name = g
+                .get_string(a.args[2])
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let item_value = g.get_string(a.args[3]).map(str::to_owned);
+            let updated = QueryItem::new(&item_name, item_value.as_deref());
+            g.query_items.insert(object, updated);
+            Some(StubOutcome::Return(object))
+        }
+        "name" => {
+            let text = item.name().to_string();
+            Some(StubOutcome::Return(g.ns_string(text)))
+        }
+        "value" => match item.value() {
+            Some(text) => {
+                let text = text.to_string();
+                Some(StubOutcome::Return(g.ns_string(text)))
+            }
+            None => Some(StubOutcome::Return(0)),
+        },
+        "copy" => {
+            let id = g.objc.alloc_object("NSURLQueryItem");
+            g.query_items.insert(id, item);
+            Some(StubOutcome::Return(id))
+        }
+        "isEqual:" => {
+            let equal = g
+                .query_items
+                .get(&a.args[2])
+                .is_some_and(|other| item.is_equal(other));
+            Some(StubOutcome::Return(equal as u64))
+        }
+        _ => None,
     }
 }

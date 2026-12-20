@@ -31,6 +31,7 @@ mod foundation_format;
 mod foundation_http;
 mod foundation_nscache;
 mod foundation_nscondition;
+mod foundation_nscountedset;
 mod foundation_nsformatter_base;
 mod foundation_nshttpurlresponse_headers;
 mod foundation_nsindexpath;
@@ -56,8 +57,10 @@ mod foundation_nsshadow;
 mod foundation_nssortdescriptor;
 mod foundation_nstask_refusal_path;
 mod foundation_nsthread;
+mod foundation_nsthread_detachnewthread;
 mod foundation_nstimezone;
 mod foundation_nsurlconnection_legacy;
+mod foundation_nsurlqueryitem;
 mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
 mod gles;
@@ -359,6 +362,8 @@ pub struct FrameworkState {
     nsthread: foundation_nsthread::Threads,
     nstimezone: foundation_nstimezone::Zones,
     pipes: foundation_nspipe::Pipes,
+    counted_sets: foundation_nscountedset::CountedSets,
+    query_items: HashMap<u64, foundation_nsurlqueryitem::QueryItem>,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -375,10 +380,10 @@ pub struct FrameworkState {
 
 impl FrameworkState {
     pub fn new() -> Self {
-        foundation_nsrecursivelock::reset();
-        foundation_nscondition::reset();
-        foundation_nsshadow::reset();
-        foundation_nssortdescriptor::reset();
+        // NOTE: module-global registry resets live in
+        // `reset_session_module_state`, not here: `FrameworkState::new()` is
+        // also called by unit tests in parallel, and resetting shared
+        // registries from it makes those tests interfere with each other.
         Self {
             objc: {
                 let mut objc = ObjcRuntime::new();
@@ -406,6 +411,24 @@ impl FrameworkState {
                 foundation_nsoutputstream::register_class(&mut objc);
                 foundation_nspipe::register_class(&mut objc);
                 foundation_nstimezone::register_class(&mut objc);
+                objc.register_class("NSMutableSet", Some("NSObject"), vec![]);
+                objc.register_class(
+                    "NSCountedSet",
+                    Some("NSMutableSet"),
+                    vec![
+                        "init".into(),
+                        "initWithCapacity:".into(),
+                        "initWithArray:".into(),
+                        "initWithSet:".into(),
+                        "count".into(),
+                        "countForObject:".into(),
+                        "addObject:".into(),
+                        "removeObject:".into(),
+                        "allObjects".into(),
+                        "objectEnumerator".into(),
+                    ],
+                );
+                objc.register_class("NSEnumerator", Some("NSObject"), vec!["nextObject".into()]);
                 objc
             },
             ..Default::default()
@@ -1165,6 +1188,42 @@ impl FrameworkState {
     }
 }
 
+/// Disjoint borrows of the framework fields `NSCountedSet` needs.
+struct CountedSetCtx<'a> {
+    objc: &'a mut ObjcRuntime,
+    strings: &'a HashMap<u64, String>,
+    decimals: &'a HashMap<u64, String>,
+    arrays: &'a mut HashMap<u64, Vec<u64>>,
+    log: &'a mut Vec<String>,
+}
+
+impl foundation_nscountedset::CountedSetHost for CountedSetCtx<'_> {
+    fn class_name(&self, object: u64) -> Option<&str> {
+        self.objc.object_class(object)
+    }
+    fn text_value(&self, object: u64) -> Option<&str> {
+        self.strings.get(&object).map(String::as_str)
+    }
+    fn decimal_value(&self, object: u64) -> Option<&str> {
+        self.decimals.get(&object).map(String::as_str)
+    }
+    fn array_elements(&self, object: u64) -> Option<&[u64]> {
+        self.arrays.get(&object).map(Vec::as_slice)
+    }
+    fn alloc_object(&mut self, class_name: &str) -> u64 {
+        self.objc.alloc_object(class_name)
+    }
+    fn alloc_array(&mut self, elements: Vec<u64>) -> u64 {
+        let id = self.objc.alloc_object("NSArray");
+        self.arrays.insert(id, elements);
+        id
+    }
+    fn log(&mut self, message: &str) {
+        eprintln!("[wineglass:nscountedset] {message}");
+        self.log.push(message.to_string());
+    }
+}
+
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     {
         let st = state.clone();
@@ -1770,6 +1829,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return result;
                     }
+                    if let Some(value) = foundation_nsthread_detachnewthread::class_message(
+                        &cls_name,
+                        &sel_name,
+                        a.args[2],
+                        a.args[3],
+                        a.on_main_thread,
+                        a.call_site,
+                    ) {
+                        return StubOutcome::Return(value);
+                    }
                     if let Some(result) = foundation_nsthread::class_message(
                         &mut g, &cls_name, &sel_name, a, mem,
                     ) {
@@ -1822,6 +1891,38 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                     if let Some(result) = foundation_nsindexset::class_message(
                         &mut g, &cls_name, &sel_name, a,
+                    ) {
+                        return result;
+                    }
+                    {
+                        let FrameworkState {
+                            objc,
+                            strings,
+                            decimals,
+                            arrays,
+                            log,
+                            counted_sets,
+                            ..
+                        } = &mut *g;
+                        let mut ctx = CountedSetCtx {
+                            objc,
+                            strings,
+                            decimals,
+                            arrays,
+                            log,
+                        };
+                        if let Some(result) = foundation_nscountedset::class_message(
+                            &mut ctx,
+                            counted_sets,
+                            &cls_name,
+                            &sel_name,
+                            &a.args,
+                        ) {
+                            return StubOutcome::Return(result);
+                        }
+                    }
+                    if let Some(result) = foundation_nsurlqueryitem::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
                     ) {
                         return result;
                     }
@@ -2224,6 +2325,38 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
                 if let Some(result) = foundation_nsindexset::instance_message(
                     &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
+                }
+                {
+                    let FrameworkState {
+                        objc,
+                        strings,
+                        decimals,
+                        arrays,
+                        log,
+                        counted_sets,
+                        ..
+                    } = &mut *g;
+                    let mut ctx = CountedSetCtx {
+                        objc,
+                        strings,
+                        decimals,
+                        arrays,
+                        log,
+                    };
+                    if let Some(result) = foundation_nscountedset::instance_message(
+                        &mut ctx,
+                        counted_sets,
+                        receiver,
+                        &sel_name,
+                        &a.args,
+                    ) {
+                        return StubOutcome::Return(result);
+                    }
+                }
+                if let Some(result) = foundation_nsurlqueryitem::instance_message(
+                    &mut g, receiver, &sel_name, a,
                 ) {
                     return result;
                 }
@@ -4969,6 +5102,18 @@ mod tests {
             Some(StubOutcome::Return(0))
         );
     }
+}
+
+/// Clear process-wide module registries (keyed by guest object id) at the
+/// start of a real guest session, since object ids are recycled between
+/// sessions. Callers that construct `FrameworkState` for tests must not call
+/// this from `FrameworkState::new` (see the note there).
+pub fn reset_session_module_state() {
+    foundation_nsrecursivelock::reset();
+    foundation_nscondition::reset();
+    foundation_nsthread_detachnewthread::reset();
+    foundation_nsshadow::reset();
+    foundation_nssortdescriptor::reset();
 }
 
 /// Bind an optional surface-compatible Vulkan producer only to the live guest worker.

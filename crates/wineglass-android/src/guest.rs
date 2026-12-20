@@ -131,6 +131,7 @@ impl GuestSession {
         let landscape = container.as_ref().is_some_and(|c| c.landscape);
         let hidden = container.as_ref().is_some_and(|c| c.hidden);
         let fw_state = Arc::new(Mutex::new(FrameworkState::new()));
+        wineglass_frameworks::reset_session_module_state();
         {
             let mut state = fw_state.lock().unwrap();
             state.landscape = landscape;
