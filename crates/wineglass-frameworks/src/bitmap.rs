@@ -26,6 +26,13 @@ pub fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
 }
 
 impl Bitmap {
+    /// Guest buffer pointer, pixel width, pixel height and row stride, for the
+    /// rasterisers (CoreGraphics paths/gradients) that composite into the same
+    /// premultiplied RGBA8 storage this struct wraps.
+    pub(super) fn surface(&self) -> (u64, usize, usize, usize) {
+        (self.ptr, self.width, self.height, self.stride)
+    }
+
     fn draw(&self, mem: &mut GuestMemory, fp: [u64; 8], src: Option<&image::RgbaImage>) {
         let [x, y, w, h, ..] = fp.map(|v| f64::from_bits(v) as i32);
         if w <= 0 || h <= 0 {

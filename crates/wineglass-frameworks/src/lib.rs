@@ -95,6 +95,7 @@ mod streams;
 mod system_reachability;
 mod touch;
 mod uikit_calayer_geometry;
+mod uikit_coregraphics_path_fill;
 mod uikit_uiappearance_proxy;
 mod uikit_uigesturerecognizer_long_press;
 mod uikit_uiimage_stretchable;
@@ -399,6 +400,9 @@ pub struct FrameworkState {
     pub dictionaries: HashMap<u64, Vec<(u64, u64)>>,
     pub decoded: HashMap<u64, Arc<image::RgbaImage>>,
     pub bitmaps: HashMap<u64, bitmap::Bitmap>,
+    /// `CGContext` id -> pending path, live paths and fill colour, for
+    /// `CGContext*Path` construction and `CGContextFillPath` rasterisation.
+    cg_paths: uikit_coregraphics_path_fill::Paths,
     pub gl: HashMap<u64, gles::Context>,
     pub destructors: Vec<(u64, u64, u64)>,
     pub guest_classes: HashMap<String, u64>,
@@ -1439,6 +1443,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     #[cfg(unix)]
     posix_bundle_io::install_sandbox(registry, state.clone());
     bitmap::install(registry, state.clone());
+    uikit_coregraphics_path_fill::install(registry, state.clone());
     system_reachability::install(registry, state.clone());
     gles::install(registry, state.clone());
     let dirs = state.clone();

@@ -385,8 +385,8 @@ pub(super) struct MissingNote {
 }
 
 /// Per-session path and fill state. `Default` is what `FrameworkState::new`
-/// needs.
-#[derive(Debug, Default)]
+/// needs, and `Clone` because `FrameworkState` is cloned.
+#[derive(Debug, Default, Clone)]
 pub(super) struct Paths {
     standalone: HashMap<u64, Path>,
     current: HashMap<u64, Path>,
@@ -471,9 +471,10 @@ impl Paths {
 #[cfg(not(wg_core_only))]
 mod host {
     use super::*;
-    use super::{FrameworkState, GuestMemory, StubOutcome};
+    use crate::FrameworkState;
     use std::sync::{Arc, Mutex};
-    use wineglass_runtime::stubs::{stub_handler, StubRegistry};
+    use wineglass_runtime::memory::GuestMemory;
+    use wineglass_runtime::stubs::{stub_handler, StubOutcome, StubRegistry};
 
     fn log_missing(selector: &str, note: Option<MissingNote>) {
         let Some(note) = note else {
@@ -529,7 +530,7 @@ mod host {
         }
     }
 
-    pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    pub(crate) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         for op in [
             "CGPathCreateMutable",
             "CGPathMoveToPoint",
@@ -684,7 +685,7 @@ mod host {
 }
 
 #[cfg(not(wg_core_only))]
-pub(super) use host::install;
+pub(crate) use host::install;
 
 #[cfg(test)]
 mod tests {
