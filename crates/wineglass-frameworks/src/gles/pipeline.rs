@@ -345,6 +345,11 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
         "glUniform2f",
         "glUniform3f",
         "glUniform4f",
+        "glUniform2fv",
+        "glUniform3fv",
+        "glGetAttribLocation",
+        "glDetachShader",
+        "glGetShaderInfoLog",
         "glUniform4fv",
         "glUniformMatrix3fv",
         "glUniformMatrix4fv",
@@ -509,6 +514,31 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                         p.current = key;
                         0
                     }
+                    "glGetShaderInfoLog" => {
+                        if z != 0 { let _ = mem.write_u32(z, 0); }
+                        if (y as i32) > 0 { let _ = mem.write_bytes(t, &[0]); }
+                        0
+                    }
+                    "glDetachShader" => {
+                        if let Some(prog) = p.programs.get_mut(&key) {
+                            prog.shaders.retain(|&sid| sid != y as u32);
+                        }
+                        0
+                    }
+                    "glGetAttribLocation" => {
+                        let name = mem.read_cstring(y, 256).unwrap_or_default();
+                        let Some(prog) = p.programs.get_mut(&key) else {
+                            return StubOutcome::Return(u32::MAX as u64);
+                        };
+                        if name.is_empty() || !prog.linked || !prog.source.contains(&name) {
+                            u32::MAX
+                        } else if let Some((&idx, _)) = prog.attrs.iter().find(|(_, n)| **n == name) {
+                            idx
+                        } else if let Some(idx) = (0..16).find(|i| !prog.attrs.contains_key(i)) {
+                            prog.attrs.insert(idx, name);
+                            idx
+                        } else { u32::MAX }
+                    }
                     "glGetUniformLocation" => {
                         let name = mem.read_cstring(y, 256).unwrap_or_default();
                         let Some(prog) = p.programs.get_mut(&key) else {
@@ -541,8 +571,10 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                         {
                             let value = match op {
                                 "glUniform1i" => UniformValue::Int(y as i32),
-                                "glUniformMatrix4fv" | "glUniformMatrix3fv" | "glUniform4fv" => {
+                                "glUniformMatrix4fv" | "glUniformMatrix3fv" | "glUniform2fv" | "glUniform3fv" | "glUniform4fv" => {
                                     let (ptr, n) = match op {
+                                        "glUniform2fv" => (z, 2),
+                                        "glUniform3fv" => (z, 3),
                                         "glUniform4fv" => (z, 4),
                                         "glUniformMatrix3fv" => (t, 9),
                                         _ => (t, 16),
