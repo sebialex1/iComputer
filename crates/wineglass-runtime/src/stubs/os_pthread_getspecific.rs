@@ -84,7 +84,7 @@ pub fn is_reserved_slot(slot: u32) -> bool {
 /// One thread-specific data slot read or write.
 ///
 /// `value` 0 is NULL, which is what an unset slot reads as.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tsd {
     slots: std::collections::BTreeMap<(u64, u32), u64>,
     destructors: std::collections::BTreeMap<u32, u64>,
