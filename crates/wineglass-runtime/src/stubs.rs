@@ -2532,11 +2532,33 @@ fn worker_call_trace(name: &str, args: [u64; 8], call_site: u64, handled: bool) 
     static N: AtomicU32 = AtomicU32::new(0);
     if matches!(
         name,
-        "_pthread_mutex_lock" | "_pthread_mutex_unlock" | "_usleep" | "_clock_gettime_nsec_np"
-    ) {
+        "_pthread_mutex_lock"
+            | "_pthread_mutex_unlock"
+            | "_usleep"
+            | "_clock_gettime_nsec_np"
+            | "_bzero"
+            | "_memcpy"
+            | "_memset"
+            | "_free"
+            | "_malloc"
+            | "_calloc"
+            | "_gettimeofday"
+            | "_memchr"
+            | "_cosf"
+            | "___exp10f"
+            | "_pthread_threadid_np"
+            | "_pthread_setname_np"
+            | "_fread"
+            | "_fseek"
+            | "_fseeko"
+            | "_ftello"
+            | "_feof"
+    ) || name.starts_with("_semaphore_")
+        || name.starts_with("_Audio")
+    {
         return;
     }
-    if N.fetch_add(1, Ordering::Relaxed) < 4000 {
+    if N.fetch_add(1, Ordering::Relaxed) < 12000 {
         eprintln!(
             "[wineglass:workercall] {name} a0={:#x} a1={:#x} a2={:#x} site={call_site:#x}{}",
             args[0],
