@@ -32,6 +32,10 @@ CI/APK evidence:
   bytes, reported by the public actions/artifacts API.
 * Symbols artifact `Wineglass-Android-arm64-symbols`: archive size 6,362,024
   bytes, also reported by the public API.
+* The final documentation commit `ac7c784` has a green Android run
+  (50683109484) and the same red general CI behavior (50683109474). Its APK is
+  `Wineglass-Android-arm64` artifact `17389501306`, archive size 5,904,562
+  bytes, and its symbols artifact is 6,362,024 bytes.
 
 Device caveat: `adb devices -l` lists R5CW10M42JP (SM-S901B). Unauthenticated
 artifact zip retrieval returns HTTP 401; only workflow/job/artifact metadata is

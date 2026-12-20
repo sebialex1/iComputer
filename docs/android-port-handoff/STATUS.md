@@ -18,6 +18,9 @@
   green. General CI 50681596047 and 50682242312 are red on workspace tests.
 - 13c32d3 archives: Wineglass-Android-arm64 artifact 17389036226, 5,904,559
   bytes, and symbols artifact 17388258902, 6,362,024 bytes.
+- Review commit `ac7c784` has Android run 50683109484 green and CI run
+  50683109474 red. Its final APK is artifact 17389501306 (5,904,562 bytes)
+  and symbols artifact 17389326499 (6,362,024 bytes). Download remains 401.
 - Poll readiness is NOT fixed: baseline and local experiments do not pass full
   workspace readiness tests. The experimental `guest_tcp_readiness.rs` edit is
   intentionally not committed or pushed. Do not describe desktop tests as green.

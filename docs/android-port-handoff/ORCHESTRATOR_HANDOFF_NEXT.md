@@ -88,8 +88,10 @@ working runtime claims. Do not treat a created `.rs` file as production code.
 * `13c32d3` Android run 50682242327 — success.
 * `bf5a7c9` CI run 50681596047 — failure.
 * `13c32d3` CI run 50682242312 — failure.
+* Final review commit `ac7c784`: Android run 50683109484 — success; CI run
+  50683109474 — failure. Its APK artifact is `17389501306`, 5,904,562 bytes.
 
-Latest Android APK artifact `Wineglass-Android-arm64` is 5,904,559
+Latest code-run Android APK artifact `Wineglass-Android-arm64` is 5,904,559
 archived bytes, artifact ID `17389036226`. Symbols archive exists, 6,362,024
 bytes. API-confirmed metadata is not device proof and not an actual installed
 APK. APK size is different from the older 5,827,846 byte run because the
