@@ -113,8 +113,8 @@ impl LaunchPlan {
         env.insert("WINEGLASS_CLOCK_24H", bool_arg(settings.clock24));
         if let Some(limit) = settings.startup_steps {
             ensure!(
-                (1..=200_000_000).contains(&limit),
-                "Startup budget must be 1 to 200000000 steps"
+                (1..=500_000_000).contains(&limit),
+                "Startup budget must be 1 to 500000000 steps"
             );
             env.insert("WINEGLASS_STARTUP_STEP_LIMIT", limit.to_string());
         }

@@ -61,7 +61,7 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         clock24: false,
         audio: true,
         wasapi: true,
-        startup_steps: Some(150_000_000),
+        startup_steps: Some(500_000_000),
         ..Preferences::default()
     };
     let stale = "WINEGLASS_FAKE_STALE_PROBE";
@@ -91,7 +91,7 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         "WINEGLASS_CLOCK_24H=0",
         "WINEGLASS_ENABLE_AUDIO=1",
         "WINEGLASS_OFFLINE=1",
-        "WINEGLASS_STARTUP_STEP_LIMIT=150000000",
+        "WINEGLASS_STARTUP_STEP_LIMIT=500000000",
         "WINEGLASS_GUEST_SCALE=2",
     ] {
         assert!(
@@ -117,7 +117,7 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         .unwrap()
         .contains(budget));
     let invalid = Preferences {
-        startup_steps: Some(200_000_001),
+        startup_steps: Some(500_000_001),
         ..Preferences::default()
     };
     assert!(LaunchPlan::new(&exe, &ipa, &invalid).is_err());

@@ -336,7 +336,7 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
             if let Some(steps) = app.prefs.startup_steps.as_mut() {
                 ui.add(
                     DragValue::new(steps)
-                        .range(1..=200_000_000)
+                        .range(1..=500_000_000)
                         .speed(1_000_000.),
                 );
             }
@@ -345,7 +345,7 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
             .on_hover_text("Click to set a custom startup step limit")
             .clicked()
         {
-            app.prefs.startup_steps = Some(100_000_000);
+            app.prefs.startup_steps = Some(500_000_000);
         }
     });
     ui.label(

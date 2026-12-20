@@ -471,7 +471,8 @@ fn inspect(path: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-const MAX_STARTUP_STEPS: u64 = 200_000_000;
+const HEADLESS_AUDIO_PROBE_STEPS: u64 = 200_000_000;
+const MAX_INTERACTIVE_STARTUP_STEPS: u64 = 500_000_000;
 
 struct StartupStepBudget {
     limit: u64,
@@ -498,18 +499,19 @@ fn initial_guest_step_budget(
     let (limit, includes_initializers) = match (bundled, headless) {
         (false, _) => (10_000_000, false),
         (true, true) if headless_audio_probe && probe_request == Some("200000000") => {
-            (MAX_STARTUP_STEPS, true)
+            (HEADLESS_AUDIO_PROBE_STEPS, true)
         }
         (true, false) if interactive_request.is_some() => {
             let limit = interactive_request
                 .and_then(OsStr::to_str)
                 .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|value| value.parse::<u64>().ok())
-                .filter(|&value| (1..=MAX_STARTUP_STEPS).contains(&value))
-                .ok_or("invalid WINEGLASS_STARTUP_STEP_LIMIT; expected decimal 1..=200000000")?;
+                .filter(|&value| (1..=MAX_INTERACTIVE_STARTUP_STEPS).contains(&value))
+                .ok_or("invalid WINEGLASS_STARTUP_STEP_LIMIT; expected decimal 1..=500000000")?;
             (limit, true)
         }
-        (true, _) => (100_000_000, false),
+        (true, false) => (MAX_INTERACTIVE_STARTUP_STEPS, true),
+        (true, true) => (100_000_000, false),
     };
     Ok(StartupStepBudget {
         limit,
@@ -1623,7 +1625,7 @@ mod startup_budget_tests {
         for value in [
             "",
             "0",
-            "200000001",
+            "500000001",
             "18446744073709551616",
             " 150000000",
             "150000000 ",
@@ -1639,7 +1641,7 @@ mod startup_budget_tests {
                 "unexpectedly accepted {value:?}",
             );
         }
-        for (value, limit) in [("1", 1), ("200000000", 200_000_000)] {
+        for (value, limit) in [("1", 1), ("500000000", 500_000_000)] {
             let budget =
                 initial_guest_step_budget(true, false, false, None, Some(OsStr::new(value)))
                     .unwrap();
@@ -1648,13 +1650,15 @@ mod startup_budget_tests {
     }
 
     #[test]
-    fn ordinary_startup_keeps_the_same_post_initializer_allowance() {
-        assert_eq!(
-            initial_guest_step_budget(true, false, false, None, None)
-                .unwrap()
-                .remaining(8),
-            100_000_000,
-        );
+    fn default_interactive_bundle_startup_is_capped_at_500_million_total_steps() {
+        let budget = initial_guest_step_budget(true, false, false, None, None).unwrap();
+        assert_eq!(budget.remaining(0), 500_000_000);
+        assert_eq!(budget.remaining(8), 499_999_992);
+        assert_eq!(budget.remaining(500_000_000), 0);
+    }
+
+    #[test]
+    fn headless_and_unbundled_startup_keep_their_allowances() {
         let request = Some(OsStr::new("150000000"));
         for (bundled, headless, want) in [
             (true, true, 100_000_000),
@@ -1698,7 +1702,7 @@ mod startup_budget_tests {
             initial_guest_step_budget(true, false, true, probe_request, None)
                 .unwrap()
                 .remaining(8),
-            100_000_000,
+            499_999_992,
         );
         assert_eq!(
             initial_guest_step_budget(false, true, true, probe_request, None)
