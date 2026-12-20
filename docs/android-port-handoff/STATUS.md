@@ -2,7 +2,45 @@
 
 Updated after every meaningful step. Newest entry first.
 
-## 2026-12-20 — session 1
+## 2026-12-20 — session 1 (final state)
+
+### Done and evidenced
+
+- `android-port` pushed with the full port: launcher, guest runtime, AAudio sink,
+  SAF import, packaging and CI. Head commit `009f968`.
+- Android workflow succeeded on that commit:
+  https://github.com/sebialex1/iComputer/actions/runs/50640525912
+- Artifact `Wineglass-Android-arm64` (id 17370744986) downloaded and verified:
+  signed APK, `sdkVersion 26`, `targetSdkVersion 34`, package
+  `io.github.sebialex1.wineglass`, contains `lib/arm64-v8a/libwineglass_android.so`
+  and `classes.dex`.
+- Desktop CI succeeded: https://github.com/sebialex1/iComputer/actions/runs/50640525867
+- Local `cargo test --locked --workspace`: exit 0, 24 suites ok.
+- Launcher renders verified from real code and real IPAs; previews in
+  `agents/preview_*.png`, including the in-app log viewer.
+
+### Still unverified (not done)
+
+- Install and run on a physical ARM64 device: no device and no usable emulator
+  here. This covers the Vulkan surface at runtime, touch into a guest, AAudio
+  playback, and the Java picker/clipboard/share callbacks.
+- A guest app rendering in the APK with screenshot proof. Cannot be produced
+  without the device above.
+- Commit SHA in the About screen, runtime settings panel, and per-app data
+  deletion are honest stubs or omissions; see `BLOCKERS.md`.
+
+### Exact next command for whoever resumes
+
+Install the CI artifact on an ARM64 phone and watch the in-app log viewer:
+
+```sh
+adb install -r wineglass-android-arm64-debug.apk
+adb logcat -s wineglass:V
+```
+
+Then open Logs in the launcher and confirm the startup lines appear.
+
+## 2026-12-20 — session 1 (earlier entries)
 
 ### Done
 

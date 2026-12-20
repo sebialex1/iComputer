@@ -1,5 +1,68 @@
 # Evidence
 
+## CI: both workflows green on the final code (commit 009f968)
+
+- Android workflow run (success):
+  https://github.com/sebialex1/iComputer/actions/runs/50640525912
+- Desktop CI run (success, includes the formatting and test gates):
+  https://github.com/sebialex1/iComputer/actions/runs/50640525867
+- Artifact: name `Wineglass-Android-arm64`, artifact id 17370744986,
+  5,958,881 bytes, not expired.
+
+## Artifact verified by the orchestrator after download
+
+Downloaded the artifact from the run above and inspected it:
+
+```
+unzip -l Wineglass-Android-arm64.zip
+  16716262  wineglass-android-arm64-debug.apk
+
+apksigner verify --print-certs wineglass-android-arm64-debug.apk
+  Signer #1 certificate DN: CN=Wineglass Debug, O=Wineglass, C=US
+  (verify passed)
+
+aapt2 dump badging wineglass-android-arm64-debug.apk
+  package: name='io.github.sebialex1.wineglass' versionCode='1' versionName='0.1.0'
+  sdkVersion:'26'
+  targetSdkVersion:'34'
+  application-label:'Wineglass'
+
+unzip -l wineglass-android-arm64-debug.apk
+  16699520  lib/arm64-v8a/libwineglass_android.so
+      9212  classes.dex
+```
+
+So the artifact contains an installable, signed arm64 APK with the runtime
+library and the Java shim, built entirely in CI.
+
+## Desktop test gate (local, on the integrated tree)
+
+```
+cargo test --locked --workspace
+```
+Result: exit 0, 24 suites reporting `test result: ok`, zero failures. The same
+gate passes in the desktop CI run listed above.
+
+## Launcher render previews
+
+Rendered offscreen from the real launcher code at 1170x2532, ppp 3.0, with real
+IPA bundles read from this machine. These are previews of the UI, NOT device
+screenshots; see BLOCKERS.md.
+
+| File | Shows |
+| --- | --- |
+| `agents/preview_library_9.png` | Library, three source folders, real icons (Block Drop, Delta, Geometry Dash, WHITE ALBUM 2), left-aligned 4-column grid, elided labels |
+| `agents/preview_library_1.png`, `preview_library_4.png` | Same library with fewer bundles |
+| `agents/preview_settings_top.png`, `preview_settings_bottom.png` | Appearance (icon size, grid), Folders, Logs, About |
+| `agents/preview_log_viewer.png` | In-app log viewer with Copy, Share, Refresh, Clear and real log lines |
+| `agents/preview_log_copy.png`, `preview_log_clear.png` | Copy notice, cleared state |
+| `agents/preview_app_info.png` | App sheet with real bundle id, version and size |
+
+Note: only four distinct IPA bundles exist on this machine, so the 9-tile shot
+reuses them across three folders via hard links, as disclosed by the launcher
+stream.
+
+
 Facts with commands and outputs. Newest first. No claim here without an artefact
 or a command that produced it.
 
