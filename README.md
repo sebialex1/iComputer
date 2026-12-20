@@ -4,10 +4,9 @@
 
 [Planned downloads](#planned-downloads) · [Quickstart](#quickstart) · [Compatibility](docs/COMPATIBILITY.md) · [Build from source](#build-from-source)
 
-## Planned downloads
+## Downloads
 
-iComputer targets **Windows and Linux x86-64**. These are the planned [GitHub Releases](https://github.com/sebialex1/iComputer/releases) assets, not published downloads:
-
+iComputer targets **Windows and Linux x86-64**. These are the published releases [GitHub Releases](https://github.com/sebialex1/iComputer/releases)
 | Platform | Release asset | Verification |
 |---|---|---|
 | Windows x86-64 | `Wineglass-Windows-x86_64.exe` | Local one-file bundle passed `--verify-bundle`; 13 launcher tests passed |
@@ -17,18 +16,18 @@ The Windows file includes the launcher and the Wineglass translation runtime. Yo
 
 ## Quickstart
 
-1. Once your platform's asset is released, open the Windows executable or make the Linux AppImage executable (`chmod +x Wineglass-Linux-x86_64.AppImage`) and run it.
-2. In the launcher, select a trusted, authorized, unencrypted ARM64 iPhoneOS `.ipa`. You can also paste its file path if the picker is unavailable. The source-built runtime accepts supported `.app` bundles as well.
+1. Open the Windows executable or make the Linux AppImage executable (`chmod +x Wineglass-Linux-x86_64.AppImage`) and run it.
+2. In the launcher, select a trusted, unencrypted ARM64 iPhoneOS `.ipa`. You can also paste its file path if the picker is unavailable. The source-built runtime accepts supported `.app` bundles as well.
 3. Launch the app. It opens in a separate native window; the pointer acts as touch for supported apps. Keep it offline for the first test.
 
-iComputer does not supply apps or Apple system files. It does not open encrypted app binaries and is not a security sandbox for untrusted apps.
+iComputer does not supply apps or Apple system files, and is not a security sandbox for untrusted apps.
 
 ## What has been tested
 
 | App | Observed on Windows |
 |---|---|
 | [StandardCalculator](https://github.com/everettjf/copyapp) | The independently built unsigned ARM64 Release bundle opens, accepts keypad input, and performs calculator operations. It is not Apple's Calculator binary. |
-| Geometry Dash 2.208 | The menu and local gameplay render, and audio output works in tested runs. A playtest reached the end of Stereo Madness. The post-clear fix has not been verified in a complete replay; progress was retained in a Windows save-and-reopen test. Online Featured remains blank, and some audio behavior remains unverified. |
+| Geometry Dash 2.208 | Almost everything works, gets occasional hitches and stutters. Online doesnt work yet |
 
 An app that opens is not necessarily fully compatible. See [Compatibility](docs/COMPATIBILITY.md) for missing features and test scope, and [Launcher settings](docs/LAUNCHER-SETTINGS.md) for display, input, and log options.
 
