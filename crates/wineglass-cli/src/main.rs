@@ -534,8 +534,41 @@ fn report_guest_resource_phase(
     }
 }
 
+fn live_display_timeout(
+    value: Option<&OsStr>,
+) -> Result<Option<std::time::Duration>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ms| (250..=60_000).contains(ms))
+        .map(|ms| Some(std::time::Duration::from_millis(ms)))
+        .ok_or("invalid WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS: expected 250..=60000")
+}
+
 fn run_cmd(args: &[String]) -> ExitCode {
     let headless = args.iter().any(|a| a == "--headless");
+    let display_timeout = if headless {
+        None
+    } else {
+        match live_display_timeout(std::env::var_os("WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS").as_deref())
+        {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                eprintln!("[wineglass:display] {error}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    if let Some(timeout) = display_timeout {
+        eprintln!(
+            "[wineglass:display] live-frame watchdog active: {} ms (no outer instruction cap)",
+            timeout.as_millis()
+        );
+    }
     let allow_local_network = args.iter().any(|a| a == "--allow-local-network");
     let offline = std::env::var_os("WINEGLASS_OFFLINE").is_some();
     let public_network = match public_network::PublicNetwork::from_args(args, offline, headless) {
@@ -1028,6 +1061,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     };
                     loop {
                         let closing = worker_shutdown.deadline().is_some();
+
                         if audio_service && !closing {
                             audio_service = refill_guest_audio(&audio, &mut machine);
                         }
@@ -1070,12 +1104,23 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             let mut attempted = 0;
                             for callback in callbacks {
                                 attempted += 1;
-                                if let Err(error) = machine.call_guest_callback(
-                                    callback.imp,
-                                    &[callback.target, callback.selector, callback.sender],
-                                    &[],
-                                    192_000_000,
-                                ) {
+                                let args = [callback.target, callback.selector, callback.sender];
+                                let result = if let Some(timeout) = display_timeout {
+                                    machine.call_guest_callback_with_timeout(
+                                        callback.imp,
+                                        &args,
+                                        &[],
+                                        timeout,
+                                    )
+                                } else {
+                                    machine.call_guest_callback(
+                                        callback.imp,
+                                        &args,
+                                        &[],
+                                        192_000_000,
+                                    )
+                                };
+                                if let Err(error) = result {
                                     eprintln!("[compatibility] live display callback: {error}");
                                     tick_enabled = false;
                                     display_faulted = true;
@@ -1699,6 +1744,18 @@ mod startup_budget_tests {
                 initial_guest_step_budget(true, false, false, None, Some(OsStr::new(value)))
                     .unwrap();
             assert_eq!(budget.remaining(0), limit);
+        }
+    }
+
+    #[test]
+    fn live_display_watchdog_is_opt_in_and_bounded() {
+        assert_eq!(super::live_display_timeout(None), Ok(None));
+        assert_eq!(
+            super::live_display_timeout(Some(OsStr::new("30000"))),
+            Ok(Some(std::time::Duration::from_secs(30)))
+        );
+        for value in ["0", "249", "60001", "unlimited", " 1000"] {
+            assert!(super::live_display_timeout(Some(OsStr::new(value))).is_err());
         }
     }
 
