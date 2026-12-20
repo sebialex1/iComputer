@@ -81,9 +81,15 @@ pub enum Event {
     /// `parser:foundComment:`
     Comment(String),
     /// `parser:foundProcessingInstructionWithTarget:data:`
-    ProcessingInstruction { target: String, data: String },
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
     /// `parser:didStartMappingPrefix:toURI:`
-    StartMappingPrefix { prefix: String, uri: String },
+    StartMappingPrefix {
+        prefix: String,
+        uri: String,
+    },
     /// `parser:didEndMappingPrefix:`
     EndMappingPrefix(String),
     /// `parser:parseErrorOccurred:`, always last.
@@ -411,13 +417,17 @@ impl<'a> Parser<'a> {
         let target = parts.next().unwrap_or_default().to_string();
         let data = parts.next().unwrap_or_default().trim_start().to_string();
         if target.is_empty() {
-            self.fail(ErrorKind::MalformedMarkup, "processing instruction without target");
+            self.fail(
+                ErrorKind::MalformedMarkup,
+                "processing instruction without target",
+            );
             return;
         }
         if target.eq_ignore_ascii_case("xml") && !self.seen_root {
             return;
         }
-        self.events.push(Event::ProcessingInstruction { target, data });
+        self.events
+            .push(Event::ProcessingInstruction { target, data });
     }
 
     /// `<!DOCTYPE ...>` with an optional internal subset, or any other `<!...>`
@@ -510,7 +520,10 @@ impl<'a> Parser<'a> {
                     let value_start = self.pos;
                     let Some(offset) = self.src[value_start..].iter().position(|b| *b == quote)
                     else {
-                        self.fail(ErrorKind::PrematureEnd, "input ends inside an attribute value");
+                        self.fail(
+                            ErrorKind::PrematureEnd,
+                            "input ends inside an attribute value",
+                        );
                         return;
                     };
                     let raw = String::from_utf8_lossy(&self.src[value_start..value_start + offset]);
@@ -532,7 +545,8 @@ impl<'a> Parser<'a> {
                     // Namespace declarations are scope changes, not attributes:
                     // with namespaces processed they are consumed by the
                     // mapping callbacks, which is what Foundation exposes.
-                    if self.options.process_namespaces && (attr == "xmlns" || attr.starts_with("xmlns:"))
+                    if self.options.process_namespaces
+                        && (attr == "xmlns" || attr.starts_with("xmlns:"))
                     {
                         pending_scopes.push(Scope {
                             prefix: attr.strip_prefix("xmlns:").unwrap_or("").to_string(),
@@ -546,7 +560,10 @@ impl<'a> Parser<'a> {
         }
 
         if self.open.len() >= MAX_DEPTH {
-            self.fail(ErrorKind::TooDeep, "element nesting exceeds the supported depth");
+            self.fail(
+                ErrorKind::TooDeep,
+                "element nesting exceeds the supported depth",
+            );
             return;
         }
 
@@ -568,13 +585,12 @@ impl<'a> Parser<'a> {
 
         let (name_out, uri, qualified) = self.names(name.clone());
         self.seen_root = true;
-        self.events
-            .push(Event::StartElement {
-                name: name_out.clone(),
-                namespace_uri: uri.clone(),
-                qualified_name: qualified.clone(),
-                attributes,
-            });
+        self.events.push(Event::StartElement {
+            name: name_out.clone(),
+            namespace_uri: uri.clone(),
+            qualified_name: qualified.clone(),
+            attributes,
+        });
         self.open.push(name_out);
         self.scope_depth.push(outer_scopes);
 
@@ -665,10 +681,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_space(&mut self) {
-        while matches!(
-            self.src.get(self.pos),
-            Some(b' ' | b'\t' | b'\r' | b'\n')
-        ) {
+        while matches!(self.src.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
@@ -797,8 +810,20 @@ mod tests {
         let kinds: Vec<&str> = events
             .iter()
             .map(|e| match e {
-                Event::StartElement { name, .. } => if name == "r" { "start-r" } else { "start-leaf" },
-                Event::EndElement { name, .. } => if name == "r" { "end-r" } else { "end-leaf" },
+                Event::StartElement { name, .. } => {
+                    if name == "r" {
+                        "start-r"
+                    } else {
+                        "start-leaf"
+                    }
+                }
+                Event::EndElement { name, .. } => {
+                    if name == "r" {
+                        "end-r"
+                    } else {
+                        "end-leaf"
+                    }
+                }
                 Event::DidStartDocument => "start-doc",
                 Event::DidEndDocument => "end-doc",
                 _ => "other",
@@ -806,7 +831,14 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            ["start-doc", "start-r", "start-leaf", "end-leaf", "end-r", "end-doc"]
+            [
+                "start-doc",
+                "start-r",
+                "start-leaf",
+                "end-leaf",
+                "end-r",
+                "end-doc"
+            ]
         );
     }
 
@@ -856,15 +888,17 @@ mod tests {
 
     #[test]
     fn doctype_with_internal_subset_is_skipped_without_validation() {
-        let events = ev(
-            "<!DOCTYPE note [ <!ENTITY x \"y\"><!ELEMENT note (#PCDATA)> ]><note>a</note>",
+        let events =
+            ev("<!DOCTYPE note [ <!ENTITY x \"y\"><!ELEMENT note (#PCDATA)> ]><note>a</note>");
+        assert_eq!(
+            events[1],
+            Event::StartElement {
+                name: "note".into(),
+                namespace_uri: None,
+                qualified_name: None,
+                attributes: vec![],
+            }
         );
-        assert_eq!(events[1], Event::StartElement {
-            name: "note".into(),
-            namespace_uri: None,
-            qualified_name: None,
-            attributes: vec![],
-        });
         assert!(parse(
             "<!DOCTYPE note [ <!ENTITY x \"y\"> ]><note>a</note>".as_bytes(),
             Options::default()
@@ -989,8 +1023,14 @@ mod tests {
     fn bad_character_references_are_rejected_in_text_and_attributes() {
         assert_eq!(err("<a>&nope;</a>").kind, ErrorKind::InvalidCharacterRef);
         assert_eq!(err("<a>x &amp</a>").kind, ErrorKind::InvalidCharacterRef);
-        assert_eq!(err("<a x=\"&#xZZ;\"/>").kind, ErrorKind::InvalidCharacterRef);
-        assert_eq!(err("<a>&#999999999;</a>").kind, ErrorKind::InvalidCharacterRef);
+        assert_eq!(
+            err("<a x=\"&#xZZ;\"/>").kind,
+            ErrorKind::InvalidCharacterRef
+        );
+        assert_eq!(
+            err("<a>&#999999999;</a>").kind,
+            ErrorKind::InvalidCharacterRef
+        );
     }
 
     #[test]
@@ -1009,5 +1049,84 @@ mod tests {
         assert!(line.starts_with("[NSXMLParser:missing]"));
         assert!(line.contains("tagNameMismatchError"));
         assert!(line.contains("line=1"));
+    }
+}
+
+use super::{FrameworkState, GuestMemory, StubOutcome};
+use wineglass_runtime::stubs::StubArgs;
+
+/// Per-parser guest state kept by the glue below.
+#[derive(Clone, Debug, Default)]
+pub struct ParserState {
+    pub data: Vec<u8>,
+    pub delegate: u64,
+    pub process_namespaces: bool,
+    pub report_prefixes: bool,
+    pub last_error: Option<ParseError>,
+}
+
+pub(super) fn instance_message(
+    g: &mut FrameworkState,
+    receiver: u64,
+    sel: &str,
+    a: &StubArgs,
+    _mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    if g.objc.object_class(receiver) != Some("NSXMLParser") {
+        return None;
+    }
+    let state = g.xml_parsers.entry(receiver).or_default();
+    match sel {
+        "initWithData:" => {
+            state.data = g.data_blobs.get(&a.args[2]).cloned().unwrap_or_default();
+            Some(StubOutcome::Return(receiver))
+        }
+        "setDelegate:" => {
+            state.delegate = a.args[2];
+            Some(StubOutcome::Return(0))
+        }
+        "delegate" => Some(StubOutcome::Return(state.delegate)),
+        "setShouldProcessNamespaces:" => {
+            state.process_namespaces = a.args[2] != 0;
+            Some(StubOutcome::Return(0))
+        }
+        "shouldProcessNamespaces" => Some(StubOutcome::Return(u64::from(state.process_namespaces))),
+        "setShouldReportNamespacePrefixes:" => {
+            state.report_prefixes = a.args[2] != 0;
+            Some(StubOutcome::Return(0))
+        }
+        "shouldReportNamespacePrefixes" => {
+            Some(StubOutcome::Return(u64::from(state.report_prefixes)))
+        }
+        "parse" => {
+            let outcome = parse(
+                &state.data.clone(),
+                Options {
+                    process_namespaces: state.process_namespaces,
+                    report_prefixes: state.report_prefixes,
+                },
+            );
+            let succeeded = outcome.succeeded();
+            let delegate = state.delegate;
+            let events = outcome.events.len();
+            state.last_error = outcome.error;
+            if delegate != 0 && events > 0 {
+                eprintln!(
+                    "[wineglass:nsxmlparser] delegate delivery deferred: {events} events for parser {receiver:#x}"
+                );
+            }
+            Some(StubOutcome::Return(u64::from(succeeded)))
+        }
+        "parserError" => match &state.last_error {
+            Some(error) => {
+                let id = g.objc.alloc_object("NSError");
+                g.errors
+                    .insert(id, (error.code as i64, error.kind.name().to_string()));
+                Some(StubOutcome::Return(id))
+            }
+            None => Some(StubOutcome::Return(0)),
+        },
+        "abortParsing" => Some(StubOutcome::Return(0)),
+        _ => None,
     }
 }

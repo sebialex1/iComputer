@@ -45,6 +45,7 @@ mod foundation_nskeyedunarchiver;
 mod foundation_nslock;
 mod foundation_nsmachport;
 mod foundation_nsmaptable;
+mod foundation_nsmeasurement;
 mod foundation_nsmutableorderedset;
 mod foundation_nsnotificationcenter;
 mod foundation_nsnull;
@@ -71,6 +72,7 @@ mod foundation_nsurlconnection_legacy;
 mod foundation_nsurlqueryitem;
 mod foundation_nsurlrequest_mutable_copy;
 mod foundation_nsuserdefaults;
+mod foundation_nsxmlparser;
 mod gles;
 mod nsdata_storage;
 mod objc_property;
@@ -382,6 +384,7 @@ pub struct FrameworkState {
     block_op_missing: foundation_nsblockoperation::MissingLog,
     timers: foundation_nstimer::Timers,
     units: foundation_nsunit::Units,
+    xml_parsers: HashMap<u64, foundation_nsxmlparser::ParserState>,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -1345,6 +1348,25 @@ impl foundation_nsmutableorderedset::OrderedSetHost for OrderedSetCtx<'_> {
     }
 }
 
+/// Disjoint borrows of the framework fields `NSMeasurement` needs.
+struct MeasurementCtx<'a> {
+    objc: &'a mut ObjcRuntime,
+    log: &'a mut Vec<String>,
+}
+
+impl foundation_nsmeasurement::Host for MeasurementCtx<'_> {
+    fn allocate_object(&mut self, class: &str) -> u64 {
+        self.objc.alloc_object(class)
+    }
+    fn class_name(&self, object: u64) -> Option<String> {
+        self.objc.object_class(object).map(str::to_owned)
+    }
+    fn log_missing(&mut self, line: &str) {
+        eprintln!("[wineglass:nsmeasurement] {line}");
+        self.log.push(line.to_string());
+    }
+}
+
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     {
         let st = state.clone();
@@ -2142,6 +2164,32 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         return result;
                     }
                     {
+                        let FrameworkState { objc, log, .. } = &mut *g;
+                        let mut ctx = MeasurementCtx { objc, log };
+                        if let Some(reply) = foundation_nsmeasurement::class_message(
+                            &mut ctx,
+                            &cls_name,
+                            &sel_name,
+                            f64::from_bits(a.fp[0]),
+                            f64::from_bits(a.fp[1]),
+                            a.call_site,
+                        ) {
+                            return match reply {
+                                foundation_nsmeasurement::Reply::Object(id)
+                                | foundation_nsmeasurement::Reply::Unsigned(id) => {
+                                    StubOutcome::Return(id)
+                                }
+                                foundation_nsmeasurement::Reply::Bool(b) => {
+                                    StubOutcome::Return(u64::from(b))
+                                }
+                                foundation_nsmeasurement::Reply::Double(v) => {
+                                    StubOutcome::ReturnFloat(v.to_bits())
+                                }
+                                foundation_nsmeasurement::Reply::Nil => StubOutcome::Return(0),
+                            };
+                        }
+                    }
+                    {
                         let FrameworkState {
                             objc,
                             strings,
@@ -2725,6 +2773,38 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     ) {
                         return StubOutcome::Return(result);
                     }
+                }
+                {
+                    let FrameworkState { objc, log, .. } = &mut *g;
+                    let mut ctx = MeasurementCtx { objc, log };
+                    if let Some(reply) = foundation_nsmeasurement::instance_message(
+                        &mut ctx,
+                        receiver,
+                        &sel_name,
+                        f64::from_bits(a.fp[0]),
+                        f64::from_bits(a.fp[1]),
+                        a.args[2],
+                        a.call_site,
+                    ) {
+                        return match reply {
+                            foundation_nsmeasurement::Reply::Object(id)
+                            | foundation_nsmeasurement::Reply::Unsigned(id) => {
+                                StubOutcome::Return(id)
+                            }
+                            foundation_nsmeasurement::Reply::Bool(b) => {
+                                StubOutcome::Return(u64::from(b))
+                            }
+                            foundation_nsmeasurement::Reply::Double(v) => {
+                                StubOutcome::ReturnFloat(v.to_bits())
+                            }
+                            foundation_nsmeasurement::Reply::Nil => StubOutcome::Return(0),
+                        };
+                    }
+                }
+                if let Some(result) = foundation_nsxmlparser::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
+                    return result;
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
@@ -5480,6 +5560,7 @@ pub fn reset_session_module_state() {
     foundation_nsthread_detachnewthread::reset();
     foundation_nsshadow::reset();
     foundation_nssortdescriptor::reset();
+    foundation_nsmeasurement::reset();
 }
 
 /// Bind an optional surface-compatible Vulkan producer only to the live guest worker.
