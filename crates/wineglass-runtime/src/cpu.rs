@@ -318,6 +318,7 @@ pub struct Machine {
     next_thread_slice: u64,
     fast_pair_probe: bool,
     fast_scalar_fp_memory: bool,
+    fast_instruction_slice: bool,
 }
 
 impl Machine {
@@ -349,6 +350,8 @@ impl Machine {
             tlv: tlv::ThreadLocals::default(),
             next_thread_slice: 2048,
             fast_pair_probe: std::env::var_os("WINEGLASS_FAST_PAIR_PROBE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_instruction_slice: std::env::var_os("WINEGLASS_FAST_INSTRUCTION_SLICE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
@@ -661,6 +664,64 @@ impl Machine {
         Some(())
     }
 
+    // In a diagnostic-free slice, thread callbacks and imports exit to the
+    // scalar loop. Keep the same decoder, memory checks and fresh fetches.
+    #[inline(never)]
+    fn try_unobserved_slice(&mut self, max_count: u32) -> Result<u32, ExecError> {
+        if self.trace
+            || self.instruction_observer.is_some()
+            || self.display_profile.is_some()
+            || !self.guest_callbacks.is_empty()
+        {
+            return Ok(0);
+        }
+        let mut done = 0;
+        while done < max_count {
+            let pc = self.cpu.pc;
+            if pc == EXIT_SENTINEL
+                || pc == stub_callbacks::CALLBACK_RETURN
+                || self.stub_range.contains(&pc)
+            {
+                break;
+            }
+            let lr = self.cpu.x[30];
+            let word = self
+                .memory
+                .instruction(pc)
+                .map_err(|error| ExecError::GuestMemoryFault { pc, lr, error })?;
+            // Existing bulk-loop fusions must retain their original bounds.
+            if matches!(word, 0x54ff_ff81 | 0x54ff_ff61) {
+                break;
+            }
+            self.steps += 1;
+            let next = pc.wrapping_add(4);
+            self.cpu.pc = next;
+            if let Err(e) = self.execute(word, pc, next) {
+                return Err(match e {
+                    ExecError::Memory(error) => ExecError::GuestMemoryFault { pc, lr, error },
+                    other => other,
+                });
+            }
+            if self.cpu.pc == 0
+                && pc != 0
+                && !self.memory.is_mapped(0, 4)
+                && self.stub_for_addr(0).is_none()
+            {
+                return Err(ExecError::GuestNullControlTransfer {
+                    source_pc: pc,
+                    word: self.memory.instruction(pc).ok(),
+                    error: Box::new(ExecError::GuestMemoryFault {
+                        pc: 0,
+                        lr: self.cpu.x[30],
+                        error: MemoryError::Unmapped { addr: 0, len: 4 },
+                    }),
+                });
+            }
+            done += 1;
+        }
+        Ok(done)
+    }
+
     fn run_to_exit_inner(
         &mut self,
         step_limit: Option<u64>,
@@ -691,6 +752,30 @@ impl Machine {
             }
             if waiting {
                 continue;
+            }
+            if self.fast_instruction_slice {
+                // Stop at the same watchdog, scheduler, and explicit budget boundaries.
+                let watchdog_room = if watchdog.is_some() {
+                    1024 - (iterations.wrapping_sub(1) & 1023)
+                } else {
+                    64
+                };
+                let until = self.next_thread_slice.min(step_limit.unwrap_or(u64::MAX));
+                let count =
+                    u64::from(watchdog_room.min(64)).min(until.saturating_sub(self.steps)) as u32;
+                let done = self.try_unobserved_slice(count)?;
+                if done != 0 {
+                    if watchdog.is_some() {
+                        iterations = iterations.wrapping_add(done - 1);
+                    }
+                    if let Some(max_steps) = step_limit.filter(|&limit| self.steps >= limit) {
+                        return Err(ExecError::StepLimit {
+                            max_steps,
+                            pc: self.cpu.pc,
+                        });
+                    }
+                    continue;
+                }
             }
             let previous_pc = self.cpu.pc;
             if let Some(code) = self.step_with_memory_fault_pc()? {
@@ -4186,3 +4271,6 @@ mod tests {
         assert_eq!(out2.exit_code, -2);
     }
 }
+
+#[cfg(test)]
+mod slice_dispatch_tests;

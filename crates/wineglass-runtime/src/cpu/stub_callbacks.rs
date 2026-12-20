@@ -5,7 +5,7 @@ use super::{CpuState, ExecError, Machine, EXIT_SENTINEL};
 use crate::stubs::{GuestCallback, GuestCallbackResult, GuestCallbackReturn};
 use std::collections::BTreeMap;
 
-const CALLBACK_RETURN: u64 = EXIT_SENTINEL - 16;
+pub(super) const CALLBACK_RETURN: u64 = EXIT_SENTINEL - 16;
 const MAX_DEPTH: usize = 8;
 const MAX_CHAIN: u8 = 64;
 const MAX_STEPS: u32 = 1_000_000;
@@ -24,6 +24,9 @@ struct Frame {
 pub(super) struct GuestCallbacks(BTreeMap<u64, Vec<Frame>>);
 
 impl GuestCallbacks {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     fn owns_scratch(&self, base: u64) -> bool {
         self.0
             .values()
