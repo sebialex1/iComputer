@@ -70,10 +70,18 @@ macro_rules! wlog {
 pub mod intent {
     use std::path::PathBuf;
 
+    #[allow(dead_code)]
     pub enum PickOutcome {
         Imported(PathBuf),
         Cancelled,
         Failed(String),
+        Folder {
+            imported: usize,
+            failed: usize,
+            label: String,
+            tree: String,
+            detail: String,
+        },
     }
 }
 
@@ -249,6 +257,7 @@ mod ui_tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum HostAction {
+        PickFolder,
         Launch(PathBuf),
         Import,
         Copy(usize),
@@ -309,6 +318,7 @@ mod ui_tests {
                 self.actions.push(match action {
                     Action::Launch(path) => HostAction::Launch(path),
                     Action::ImportIpa => HostAction::Import,
+                    Action::PickFolder => HostAction::PickFolder,
                     Action::CopyText(text) => HostAction::Copy(text.len()),
                     Action::ShareText(text) => HostAction::Share(text.len()),
                 });
@@ -371,12 +381,24 @@ mod ui_tests {
                         pressed: false,
                         modifiers: Default::default(),
                     }),
-                    touch::Effect::Cancel => events.push(Event::PointerGone),
-                    touch::Effect::Scroll { dy } => events.push(Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, dy),
+                    // Mirrors the Android host: the press is released rather
+                    // than dropped, so the pointer stays alive over the scroll
+                    // area, and big deltas are chunked to skip egui smoothing.
+                    touch::Effect::Cancel => events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
                         modifiers: Default::default(),
                     }),
+                    touch::Effect::Scroll { dy } => {
+                        for chunk in touch::chunks(dy) {
+                            events.push(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, chunk),
+                                modifiers: Default::default(),
+                            });
+                        }
+                    }
                 }
             }
             self.frame(events);
@@ -460,9 +482,9 @@ mod ui_tests {
 
         fn open_settings(&mut self) {
             // Library right-to-left header: 8 dp right inset + 44 dp target.
-            // Anchoring y to the visible Import control avoids guessing row y.
-            let import = self.visible("Import");
-            let gear = egui::pos2(self.screen.right() - 30.0, import.y);
+            // Anchoring y to the visible title avoids guessing the row height.
+            let title = self.visible("Library");
+            let gear = egui::pos2(self.screen.right() - 30.0, title.y);
             eprintln!(
                 "tap Settings gear at ({:.2}, {:.2}); old fixed gear=(362.00, 21.00)",
                 gear.x, gear.y
@@ -648,7 +670,8 @@ mod ui_tests {
         assert!(ui.has_text("Log"));
         assert!(ui.has_text(SEED_LOG.trim()) || ui.has_text("UI-TEST-SEED-MARKER"));
         ui.tap_text("Clear");
-        assert!(ui.has_text("Log cleared."));
+        // Clearing is silent on screen: the empty log is the confirmation.
+        assert!(!ui.has_text("Log cleared."));
         assert!(!ui.has_text("UI-TEST-SEED-MARKER"));
         assert_eq!(
             fs::read_to_string(fixture.paths.log_file()).unwrap(),

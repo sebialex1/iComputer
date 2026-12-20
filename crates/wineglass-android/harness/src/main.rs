@@ -83,10 +83,18 @@ pub mod intent {
     use std::path::PathBuf;
 
     #[allow(dead_code)]
+    #[allow(dead_code)]
     pub enum PickOutcome {
         Imported(PathBuf),
         Cancelled,
         Failed(String),
+        Folder {
+            imported: usize,
+            failed: usize,
+            label: String,
+            tree: String,
+            detail: String,
+        },
     }
 }
 
@@ -359,6 +367,7 @@ fn render_image(
             action_log.push(match action {
                 launcher_ui::Action::Launch(path) => format!("launch {}", path.display()),
                 launcher_ui::Action::ImportIpa => "import".into(),
+                launcher_ui::Action::PickFolder => "pick folder".into(),
                 launcher_ui::Action::CopyText(text) => format!("copy {} chars", text.len()),
                 launcher_ui::Action::ShareText(text) => format!("share {} chars", text.len()),
             });

@@ -94,3 +94,44 @@ Caveat for future debugging: debug-profile builds of this crate abort inside
 in `WaitableNativeActivityState::new`) before our code runs. That is a
 debug-assertion artifact, not a product bug. Device testing must use the release
 profile, which is what CI ships.
+
+## 2026-12-20 — library dedupe by bundle identifier
+
+Two copies of the same IPA (a leftover in the drop folder plus the installed
+copy, or two differently named downloads) produced identical tiles. The scan now
+keeps one entry per `CFBundleIdentifier`: the installed copy wins over the drop
+folder, then the newest file. Empty identifiers fall back to the file path so
+nothing is merged by accident. The collapsed count is logged, never announced in
+the UI.
+
+## 2026-12-20 — notice bar is for failures only
+
+The user reads the notice line as clutter when it reports routine outcomes
+("imported 1 app", "log cleared", "app removed"). Those now go to the log only.
+The bar still carries real problems: unreadable imports, settings that could not
+be saved, failed removes and scan warnings such as a missing icon.
+
+## 2026-12-20 — soft keyboard goes through a hidden Android EditText
+
+`android-activity` 0.5.2 only exposes soft input for `game_activity`, and a
+`NativeActivity` has no input connection, so the activity adds a 1x1 transparent
+`EditText` to the window when a guest view takes focus. Its `TextWatcher` sends
+the full field contents to `nativeKeyboardText`, the host forwards it to the
+guest worker as `Command::Text`, and the frameworks layer writes it into the
+focused `ViewState`. Keyboard visibility is driven by guest state
+(`wants_keyboard`), sampled once per frame, so show/hide only happens on the
+edge where focus changes.
+
+## 2026-12-20 — UITextField is a real view kind
+
+The frameworks layer had no text input at all: `UITextField` fell through to a
+plain `UIView`. It is now its own `ViewKind::TextField` that draws its text (or a
+dimmed placeholder) and understands `becomeFirstResponder`,
+`resignFirstResponder`, `isFirstResponder`, `setPlaceholder:`, `insertText:`,
+`deleteBackward` and `text`.
+
+## 2026-12-20 — INTERNET permission
+
+The manifest had no `android.permission.INTERNET`, so every guest connection
+failed on device while the same code works on desktop. The permission is now
+declared; the host network stack itself was already present and unchanged.

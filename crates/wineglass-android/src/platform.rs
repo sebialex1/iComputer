@@ -51,6 +51,9 @@ pub struct Host {
     guest: Option<GuestView>,
     dirty: bool,
     destroyed: bool,
+    /// Whether the system keyboard is currently up, so it is only asked for on
+    /// the edge where a guest view gains or loses focus.
+    keyboard_shown: bool,
 }
 
 struct GuestView {
@@ -69,6 +72,19 @@ pub fn run(app: AndroidApp) {
         AndroidApp::sdk_version(),
         data.paths.files.display()
     );
+    // Full screen before the first frame, so the surface is created at the
+    // final size instead of resizing once the bars disappear.
+    if let Err(error) = crate::display::enter_fullscreen(&app) {
+        wlog!(log, "fullscreen failed: {error}");
+    }
+    // The launcher is a portrait UI, so it asks for portrait explicitly instead
+    // of leaving the phone on whatever rotation the last guest requested.
+    if let Err(error) = crate::display::set_orientation(
+        &app,
+        crate::launcher_ui::library::LaunchOrientation::Portrait,
+    ) {
+        wlog!(log, "launcher orientation failed: {error}");
+    }
     let launcher = LauncherUi::new(data.clone());
     let mut host = Host {
         log,
@@ -81,6 +97,7 @@ pub fn run(app: AndroidApp) {
         guest: None,
         dirty: true,
         destroyed: false,
+        keyboard_shown: false,
         app,
     };
     host.pump();
@@ -155,6 +172,13 @@ impl Host {
                 if self.gpu.is_none() {
                     self.create_surface();
                 }
+                // A folder of IPAs the user picked is checked again on every
+                // return, so new files appear without re-picking anything.
+                if let Some(tree) = self.launcher.folder_to_check() {
+                    if let Err(error) = crate::intent::scan_folder(&self.app, &tree) {
+                        wlog!(self.log, "folder check could not start: {error}");
+                    }
+                }
                 self.dirty = true;
             }
             Lifecycle::Pause => wlog!(self.log, "activity paused"),
@@ -182,6 +206,9 @@ impl Host {
                     gpu.config.format
                 );
                 self.gpu = Some(gpu);
+                // A new renderer means the icon textures it had uploaded are
+                // gone, so let the launcher upload them again on the next frame.
+                self.launcher.forget_textures();
                 self.dirty = true;
             }
             Err(error) => wlog!(self.log, "vulkan surface failed: {error}"),
@@ -287,14 +314,34 @@ impl Host {
                     pressed: false,
                     modifiers: Default::default(),
                 }),
-                // Drops the press without a click, so the widget under the
-                // finger is not activated by the end of a scroll.
-                Effect::Cancel => self.pending.push(Event::PointerGone),
-                Effect::Scroll { dy } => self.pending.push(Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, dy),
+                // Releases the press without a click, so the widget under the
+                // finger is not activated by the end of a scroll. The pointer
+                // must stay alive: egui only routes wheel deltas to a scroll
+                // area while the pointer is inside it, and a `PointerGone` here
+                // would leave the whole drag scrolling nothing. egui refuses to
+                // count this as a click because the finger has already moved
+                // past its 6 point click distance.
+                Effect::Cancel => self.pending.push(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
                     modifiers: Default::default(),
                 }),
+                // egui smooths any single wheel delta of 8 points or more over
+                // several frames, and only repaints while its leftover is
+                // pending. On a phone that leftover piles up between touch
+                // events and lands in one jump, so the content appears to
+                // teleport. Small deltas skip the smoothing entirely and track
+                // the finger one to one.
+                Effect::Scroll { dy } => {
+                    for chunk in crate::touch::chunks(dy) {
+                        self.pending.push(Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, chunk),
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
             }
         }
         self.dirty = true;
@@ -372,6 +419,14 @@ impl Host {
                             .pick_finished(crate::intent::PickOutcome::Failed(error));
                     }
                 }
+                Action::PickFolder => {
+                    wlog!(self.log, "opening the system folder picker for IPA imports");
+                    if let Err(error) = crate::intent::pick_folder(&self.app) {
+                        wlog!(self.log, "folder import could not start: {error}");
+                        self.launcher
+                            .pick_finished(crate::intent::PickOutcome::Failed(error));
+                    }
+                }
                 Action::CopyText(text) => {
                     let bytes = text.len();
                     match crate::intent::copy_text(&self.app, &text) {
@@ -391,6 +446,25 @@ impl Host {
             }
         }
         if let Some(guest) = self.guest.as_mut() {
+            // A guest text field that took focus owns the keyboard: show it
+            // when focus arrives and take it away when the field lets go.
+            let wanted = guest.session.wants_keyboard();
+            if wanted != self.keyboard_shown {
+                match crate::intent::set_keyboard(&self.app, wanted) {
+                    Ok(()) => {
+                        self.keyboard_shown = wanted;
+                        wlog!(
+                            self.log,
+                            "keyboard: {} at the guest's request",
+                            if wanted { "shown" } else { "hidden" }
+                        );
+                    }
+                    Err(error) => wlog!(self.log, "keyboard: {error}"),
+                }
+            }
+            while let Some(text) = crate::intent::take_keyboard_text() {
+                guest.session.send_text(text);
+            }
             if let Some(exit) = guest.session.poll() {
                 let reason = match exit {
                     GuestExit::Closed => "guest closed".to_string(),
@@ -414,6 +488,7 @@ impl Host {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "app".into());
         wlog!(self.log, "launching {name} ({})", bundle.display());
+        let orientation = self.launcher.orientation_for(&bundle);
         let frames = FrameMailbox::default();
         match GuestSession::start(
             GuestStart {
@@ -430,6 +505,12 @@ impl Host {
                     shell.set_pointer(sink);
                 }
                 self.guest = Some(GuestView { shell, session });
+                // Only turn the phone once the guest is really starting, so a
+                // failed launch leaves the launcher the way the user held it.
+                match crate::display::set_orientation(&self.app, orientation) {
+                    Ok(()) => wlog!(self.log, "orientation requested: {orientation:?}"),
+                    Err(error) => wlog!(self.log, "orientation failed: {error}"),
+                }
                 self.dirty = true;
             }
             Err(error) => {
@@ -446,6 +527,19 @@ impl Host {
         if let Some(mut guest) = self.guest.take() {
             wlog!(self.log, "leaving guest ({why})");
             guest.session.shutdown();
+            if let Err(error) = crate::display::set_orientation(
+                &self.app,
+                crate::launcher_ui::library::LaunchOrientation::Portrait,
+            ) {
+                wlog!(self.log, "orientation reset failed: {error}");
+            }
+            // The guest owned the keyboard; the launcher does not want it.
+            if self.keyboard_shown {
+                if let Err(error) = crate::intent::set_keyboard(&self.app, false) {
+                    wlog!(self.log, "keyboard: {error}");
+                }
+                self.keyboard_shown = false;
+            }
         }
         self.launcher.reloaded();
         self.dirty = true;

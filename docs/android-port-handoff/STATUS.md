@@ -103,3 +103,32 @@ Where the previous state stopped: the arm64 release APK aborted at launch with
 Next step if resuming: nothing is known-broken at startup. Remaining gaps are
 listed in BLOCKERS.md — the largest is that no IPA has been imported on a phone,
 so guest-app rendering inside the APK is still unproven.
+
+## 2026-12-20 19:35 — folder import, duplicate collapse, keyboard plumbing
+
+State: working tree on `android-port` carries a large batch that is committed
+right after this entry: folder-name display and dedupe in the Settings Folders
+card, duplicate-install collapsing, the notice bar reduced to failures only, the
+`INTERNET` permission, and the new soft-keyboard path (frameworks text-field
+support, guest text command, Java input view, host keyboard sync).
+
+Verified on the S22 this session:
+
+- Picking a folder stores its name: the Folders row reads `Ipa` and the log
+  records `import: folder Ipa copied 0 app(s) ... no new .ipa files in that
+  folder`. The previous grey/blank screen after the picker is gone (font atlas is
+  re-uploaded by resetting the egui context on surface re-creation).
+- Resume auto-check works: dropping a second copy in the watched folder and
+  returning to the app copied it (`import: folder Ipa copied 1 app(s)`), and the
+  library rescan picked it up.
+- Duplicate imports collapsed: two differently named copies of the same IPA used
+  to render as two identical tiles; the scan now keeps one bundle per
+  `CFBundleIdentifier` and logs `library: 2 duplicate bundle(s) hidden`.
+
+Not verified on a device: the keyboard path. No imported app on the phone has
+shown a UIKit text field yet, so the new code is only compile-checked. See
+BLOCKERS.md.
+
+Next step if resuming: find or build a guest that focuses a text field, confirm
+the Android keyboard appears and that typed text reaches the field, then finish
+the handoff notes for it.

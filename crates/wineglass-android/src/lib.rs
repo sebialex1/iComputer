@@ -6,6 +6,7 @@
 
 mod appdata;
 mod audio;
+mod display;
 mod guest;
 mod intent;
 mod launcher_ui;

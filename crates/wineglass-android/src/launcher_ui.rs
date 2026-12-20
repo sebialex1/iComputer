@@ -37,13 +37,18 @@ use crate::wlog;
 #[path = "launcher/icons.rs"]
 mod icons;
 #[path = "launcher/library.rs"]
-mod library;
+pub(crate) mod library;
 #[path = "launcher/logview.rs"]
 mod logview;
 #[path = "launcher/prefs.rs"]
 mod prefs;
 #[path = "launcher/theme.rs"]
 mod theme;
+
+/// The question the Remove action asks before it deletes anything, shown in the
+/// sheet until the second tap.
+const REMOVE_CONFIRM: &str =
+    "Deleting the imported copy cannot be undone. Tap Remove again to confirm.";
 
 /// Build identity supplied by build.rs from the source revision.
 const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
@@ -61,6 +66,7 @@ const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
 pub enum Action {
     Launch(PathBuf),
     ImportIpa,
+    PickFolder,
     CopyText(String),
     ShareText(String),
 }
@@ -137,7 +143,7 @@ impl LauncherUi {
             apps: data.paths.apps.clone(),
             import: data.paths.import.clone(),
             data,
-            ctx: Context::default(),
+            ctx: Self::fresh_context(),
             prefs,
             settings_file,
             width: 360.0,
@@ -168,7 +174,17 @@ impl LauncherUi {
     ) -> (Context, FullOutput, Option<Action>) {
         let _ = size;
         let ctx = self.ctx.clone();
-        ctx.set_pixels_per_point(pixels_per_point);
+        // Prefer the ratio the viewport reports. Overriding it here fights
+        // egui's own zoom bookkeeping: the value only takes effect on the next
+        // frame, so a multi pass frame laid some passes out at a different
+        // scale, and a pass that saw no overflow reset every scroll offset.
+        let scaled_by_viewport = raw
+            .viewports
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|viewport| viewport.native_pixels_per_point.is_some());
+        if !scaled_by_viewport {
+            ctx.set_pixels_per_point(pixels_per_point);
+        }
         let key = (self.prefs.accent, self.prefs.opaque);
         if self.styled != Some(key) {
             ctx.set_style(style(&self.prefs));
@@ -182,6 +198,15 @@ impl LauncherUi {
         }
         let _ = pixels_per_point;
         let time = raw.time;
+        // Extra passes must see exactly the same viewport as the first one. A
+        // bare `RawInput` loses the viewport's native pixel ratio, which makes
+        // egui lay the next pass out at 1x; on a phone that pass sees a display
+        // several times taller than the content, so it clamps every scroll
+        // offset back to zero and the launcher cannot scroll at all.
+        let settled_input = RawInput {
+            events: Vec::new(),
+            ..raw.clone()
+        };
         let mut input = Some(raw);
         let mut output: Option<FullOutput> = None;
         // The host presents a frame only when something happened, so a tap
@@ -192,16 +217,8 @@ impl LauncherUi {
             let before = self.signature();
             let prefs_was = self.prefs.clone();
             let palette = theme::Palette::new(self.prefs.accent, self.prefs.opaque);
-            // egui rescales its input when the zoom factor changes on the first
-            // frame, which can rewrite both the screen size and the pixel ratio.
-            // Repeating the call per pass lets the second pass see the real
-            // geometry, so the first presented frame is already correct.
-            ctx.set_pixels_per_point(pixels_per_point);
-            ctx.begin_frame(input.take().unwrap_or_else(|| RawInput {
-                screen_rect,
-                time,
-                ..Default::default()
-            }));
+            ctx.begin_frame(input.take().unwrap_or_else(|| settled_input.clone()));
+
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
                 .show(&ctx, |ui| {
@@ -271,6 +288,38 @@ impl LauncherUi {
         }
     }
 
+    /// Drops cached icon textures after the renderer behind them is gone. The
+    /// host calls this when it recreates the Vulkan surface, otherwise the
+    /// library draws placeholder tiles until the process restarts.
+    pub fn forget_textures(&mut self) {
+        self.icons.clear();
+        // The font atlas is an egui texture too, and egui only sends a texture
+        // the first time it is created. A renderer that is built after the
+        // window comes back has no atlas, so egui_wgpu silently skips every
+        // mesh that uses it and the app shows nothing but the clear colour.
+        // A fresh context re-creates the atlas and uploads it again.
+        self.ctx = Self::fresh_context();
+        self.styled = None;
+    }
+
+    fn fresh_context() -> Context {
+        let ctx = Context::default();
+        // A finger drag over text was selecting it instead of scrolling the
+        // page, so nothing in the launcher opts into selection.
+        ctx.style_mut(|style| style.interaction.selectable_labels = false);
+        ctx
+    }
+
+    /// The orientation the bundle asked for, so the host can turn the phone the
+    /// way the app expects before the guest starts drawing.
+    pub fn orientation_for(&self, path: &Path) -> library::LaunchOrientation {
+        self.entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.info.orientation)
+            .unwrap_or_default()
+    }
+
     /// Surfaces a host-side failure (a launch that could not start, storage
     /// trouble) in the same notice bar the import flow uses, so the reason is
     /// visible in the app instead of only in the log.
@@ -278,6 +327,15 @@ impl LauncherUi {
         let message = message.into();
         wlog!(self.data.log, "notice: {message}");
         self.notice = Some(message);
+    }
+
+    /// The saved IPA folder to re-check, if the user picked one and left the
+    /// "check on resume" setting on.
+    pub fn folder_to_check(&self) -> Option<String> {
+        if !self.prefs.rescan_on_resume {
+            return None;
+        }
+        self.prefs.folder_tree.clone()
     }
 
     /// Called when the host returns from a guest so the library re-scans.
@@ -307,11 +365,10 @@ impl LauncherUi {
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "The app".into());
                 wlog!(self.data.log, "import: picker delivered {}", path.display());
-                // A scan that reported problems already put the first one in the
-                // notice bar, and that is more useful than a cheerful hello.
-                if self.rescan() {
-                    self.notice = Some(format!("{name} is in the library. Tap it to launch."));
-                }
+                // Only a scan that found a problem says anything; a successful
+                // import is visible as the new tile.
+                let _ = self.rescan();
+                let _ = name;
             }
             crate::intent::PickOutcome::Cancelled => {
                 wlog!(self.data.log, "import: picker cancelled");
@@ -320,6 +377,31 @@ impl LauncherUi {
             crate::intent::PickOutcome::Failed(error) => {
                 wlog!(self.data.log, "import: picker failed: {error}");
                 self.notice = Some(format!("Import failed: {error}"));
+            }
+            crate::intent::PickOutcome::Folder {
+                imported,
+                failed,
+                label,
+                tree,
+                detail,
+            } => {
+                wlog!(
+                    self.data.log,
+                    "import: folder {label} delivered {imported} app(s), {failed} skipped: {detail}"
+                );
+                // Remember the folder so Settings shows it and the next resume
+                // checks it again without anyone having to re-pick it.
+                self.prefs.folder_label = Some(label.clone());
+                self.prefs.folder_tree = Some(tree);
+                let clean = self.rescan();
+                // A good import is visible as the new tile, so it stays out of
+                // the notice bar; only files that could not be read are worth
+                // saying out loud.
+                if failed > 0 || !clean {
+                    self.notice = Some(format!(
+                        "{label}: {failed} file(s) could not be read — see the log."
+                    ));
+                }
             }
         }
     }
@@ -365,7 +447,7 @@ impl LauncherUi {
                     settings = true;
                 }
                 ui.add_space(8.0);
-                if theme::pill(ui, "Import", &p, true).clicked() {
+                if theme::icon_button(ui, theme::Glyph::Plus, &p, "Import an IPA").clicked() {
                     import = true;
                 }
             });
@@ -378,9 +460,14 @@ impl LauncherUi {
         let empty = groups.is_empty();
 
         ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .id_source("library-scroll")
             .auto_shrink([false, false])
-            .drag_to_scroll(true)
+            // Touch scrolling is done by the host's gesture arbitration, which
+            // ends the press as soon as the finger travels. Leaving egui's own
+            // drag scrolling on makes it read that aborted press as a fling and
+            // keep adding movement of its own after the finger is gone.
+            .drag_to_scroll(false)
             .show(ui, |ui| {
                 if empty {
                     self.empty_state(ui, &p);
@@ -506,13 +593,28 @@ impl LauncherUi {
         {
             self.pressed = Some((item.path.clone(), Instant::now()));
         }
+        // Holding a tile opens the app menu without waiting for the finger to
+        // lift, which is how a phone launcher is expected to behave.
+        let held_long = self
+            .pressed
+            .as_ref()
+            .filter(|(held, at)| held == &item.path && at.elapsed().as_millis() >= 450)
+            .is_some();
+        if held_long && response.is_pointer_button_down_on() {
+            self.pressed = None;
+            *info = Some(item.path.clone());
+        }
         if response.clicked() {
-            let held = self.pressed.take().filter(|(held, _)| held == &item.path);
-            let long = held.is_some_and(|(_, at)| at.elapsed().as_millis() >= 450);
-            if long {
-                *info = Some(item.path.clone());
-            } else {
-                *launch = Some(item.path.clone());
+            // A hold that already opened the sheet cleared `pressed`, so this
+            // click is either a tap or a hold that lifted before a frame ran.
+            if let Some((held, at)) = self.pressed.take() {
+                if held.as_path() == item.path.as_path() {
+                    if at.elapsed().as_millis() >= 450 {
+                        *info = Some(item.path.clone());
+                    } else {
+                        *launch = Some(item.path.clone());
+                    }
+                }
             }
         }
     }
@@ -535,49 +637,6 @@ impl LauncherUi {
         });
     }
 
-    fn import_drop(&mut self) {
-        match library::import_from_drop(&self.import, &self.apps) {
-            Ok(report) => {
-                for name in &report.copied {
-                    wlog!(self.data.log, "import: copied {name}");
-                }
-                for name in &report.skipped {
-                    wlog!(self.data.log, "import: {name} is already in the library");
-                }
-                for (name, error) in &report.failed {
-                    wlog!(self.data.log, "import: {name} failed: {error}");
-                }
-                self.notice = Some(if !report.copied.is_empty() {
-                    format!(
-                        "Imported {} app{}. Tap the icon to launch.",
-                        report.copied.len(),
-                        if report.copied.len() == 1 { "" } else { "s" }
-                    )
-                } else if !report.failed.is_empty() {
-                    "Import failed — see the log.".into()
-                } else if !report.skipped.is_empty() {
-                    "Already imported. Nothing to copy.".into()
-                } else {
-                    "No .ipa files in the import folder.".into()
-                });
-            }
-            Err(error) => {
-                wlog!(self.data.log, "import: {error:#}");
-                self.notice = Some("Could not read the import folder — see the log.".into());
-            }
-        }
-        self.rescan();
-    }
-
-    fn start(&mut self, path: &Path) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.prefs.mark_opened(path, now);
-        self.pending = Some(Action::Launch(path.to_path_buf()));
-    }
-
     // --------------------------------------------------------------- settings
 
     fn settings_page(&mut self, ui: &mut Ui, p: theme::Palette) {
@@ -587,18 +646,23 @@ impl LauncherUi {
         }
         self.notice_bar(ui, &p);
         let mut open_logs = false;
-        let mut import_drop = false;
+        let mut pick_folder = false;
         let mut restore = None;
 
         ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .id_source("settings-scroll")
             .auto_shrink([false, false])
-            .drag_to_scroll(true)
+            // Touch scrolling is done by the host's gesture arbitration, which
+            // ends the press as soon as the finger travels. Leaving egui's own
+            // drag scrolling on makes it read that aborted press as a fling and
+            // keep adding movement of its own after the finger is gone.
+            .drag_to_scroll(false)
             .show(ui, |ui| {
                 theme::section(ui, &p, "Appearance");
                 theme::card(ui, &p, |ui| {
                     let icon = format!("{} dp", self.prefs.icon_size);
-                    if theme::tap_row(ui, &p, true, "Icon size", Some(&icon)).clicked() {
+                    if theme::tap_row(ui, &p, true, "Icon size", Some(&icon), false).clicked() {
                         self.prefs.icon_size = match self.prefs.icon_size {
                             48 => 56,
                             56 => 64,
@@ -607,7 +671,7 @@ impl LauncherUi {
                         };
                     }
                     let columns = format!("{} columns", self.prefs.columns);
-                    if theme::tap_row(ui, &p, false, "Grid", Some(&columns)).clicked() {
+                    if theme::tap_row(ui, &p, false, "Grid", Some(&columns), false).clicked() {
                         self.prefs.columns = if self.prefs.columns >= 5 {
                             4
                         } else {
@@ -618,13 +682,21 @@ impl LauncherUi {
 
                 theme::section(ui, &p, "Folders");
                 theme::card(ui, &p, |ui| {
-                    theme::value_row(ui, &p, true, "Imported apps", "Apps");
-                    theme::value_row(ui, &p, false, "Drop folder", "Inbox");
-                    if theme::tap_row(ui, &p, false, "Import from drop folder", None).clicked() {
-                        import_drop = true;
+                    // One row: the folder of IPAs to watch. The value shows the
+                    // folder that is actually in use, so picking one visibly
+                    // changes something instead of leaving the button saying
+                    // the same thing forever.
+                    let value = self
+                        .prefs
+                        .folder_label
+                        .clone()
+                        .unwrap_or_else(|| "Choose…".into());
+                    if theme::tap_row(ui, &p, true, "IPA folder", Some(&value), false).clicked() {
+                        pick_folder = true;
                     }
                     let mut rescan = self.prefs.rescan_on_resume;
-                    if theme::toggle_row(ui, &p, false, "Rescan on resume", &mut rescan) {
+                    if theme::toggle_row(ui, &p, false, "Check for new IPAs on resume", &mut rescan)
+                    {
                         self.prefs.rescan_on_resume = rescan;
                     }
                 });
@@ -691,7 +763,7 @@ impl LauncherUi {
 
                 theme::section(ui, &p, "Logs");
                 theme::card(ui, &p, |ui| {
-                    if theme::tap_row(ui, &p, true, "Launcher log", None).clicked() {
+                    if theme::tap_row(ui, &p, true, "Launcher log", None, true).clicked() {
                         open_logs = true;
                     }
                 });
@@ -713,8 +785,10 @@ impl LauncherUi {
             self.prefs.restore(&path);
             wlog!(self.data.log, "restored hidden app {}", path.display());
         }
-        if import_drop {
-            self.import_drop();
+        if pick_folder {
+            wlog!(self.data.log, "import: opening the folder picker");
+            self.pending = Some(Action::PickFolder);
+            self.notice = None;
         }
         if open_logs {
             self.page = Page::Logs;
@@ -774,9 +848,14 @@ impl LauncherUi {
 
         let text = self.log_text.clone().unwrap_or_else(|| "Loading…".into());
         ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .id_source("log-scroll")
             .auto_shrink([false, false])
-            .drag_to_scroll(true)
+            // Touch scrolling is done by the host's gesture arbitration, which
+            // ends the press as soon as the finger travels. Leaving egui's own
+            // drag scrolling on makes it read that aborted press as a fling and
+            // keep adding movement of its own after the finger is gone.
+            .drag_to_scroll(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 egui::Frame::none()
@@ -798,7 +877,7 @@ impl LauncherUi {
                 text.chars().count()
             );
             self.pending = Some(Action::CopyText(text.clone()));
-            self.log_notice = Some("Copying the log to the clipboard.".into());
+            self.log_notice = None;
         }
         if share {
             wlog!(
@@ -807,7 +886,7 @@ impl LauncherUi {
                 text.chars().count()
             );
             self.pending = Some(Action::ShareText(text.clone()));
-            self.log_notice = Some("Opening the share sheet for the log.".into());
+            self.log_notice = None;
         }
         if refresh {
             self.load_log();
@@ -821,7 +900,7 @@ impl LauncherUi {
                 Ok(()) => {
                     wlog!(self.data.log, "log cleared from the in-app viewer");
                     self.load_log();
-                    self.log_notice = Some("Log cleared.".into());
+                    self.log_notice = None;
                 }
                 Err(error) => {
                     wlog!(self.data.log, "log clear: {error}");
@@ -847,6 +926,16 @@ impl LauncherUi {
 
     // ------------------------------------------------------------------ sheet
 
+    /// Starts a bundle and remembers that it was opened.
+    fn start(&mut self, path: &Path) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.prefs.mark_opened(path, now);
+        self.pending = Some(Action::Launch(path.to_path_buf()));
+    }
+
     fn app_sheet(&mut self, ctx: &Context, p: theme::Palette) {
         let Some(path) = self.detail.clone() else {
             return;
@@ -862,6 +951,8 @@ impl LauncherUi {
         let mut close = false;
         let mut open = false;
         let mut hide = false;
+        let mut remove = false;
+        let sheet_notice = self.sheet_notice.clone();
 
         egui::Area::new(egui::Id::new("app-sheet-scrim"))
             .order(Order::Foreground)
@@ -882,7 +973,8 @@ impl LauncherUi {
         // heights, so the details scroll gets exactly what is left. Deriving it
         // instead of picking a constant keeps the action row on screen when the
         // display is short.
-        let details_max = (max_height - 2.0 * theme::SIDE - 16.0 - theme::TAP).max(96.0);
+        let details_max =
+            (max_height - 2.0 * theme::SIDE - 16.0 - 2.0 * theme::TAP - 8.0 - 24.0).max(96.0);
         egui::Area::new(egui::Id::new("app-sheet"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
@@ -895,10 +987,17 @@ impl LauncherUi {
                     .show(ui, |ui| {
                         ui.set_width(content_width);
                         ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
                             .id_source("app-details")
                             .max_height(details_max)
                             .auto_shrink([false, true])
-                            .drag_to_scroll(true)
+                            // Touch scrolling is done by the host's gesture arbitration, which
+                            // ends the press as soon as the finger travels. Leaving egui's own
+                            // drag scrolling on makes it read that aborted press as a fling and
+                            // keep adding movement of its own after the finger is gone.
+                            .drag_to_scroll(false)
                             .show(ui, |ui| {
                                 ui.set_width(content_width);
                                 ui.horizontal(|ui| {
@@ -972,8 +1071,19 @@ impl LauncherUi {
                                 );
                             });
                         ui.add_space(16.0);
+                        if let Some(note) = &sheet_notice {
+                            ui.label(RichText::new(note).size(12.0).color(p.muted));
+                            ui.add_space(8.0);
+                        }
                         // Actions are outside the details scroll: they remain
                         // visible and reachable on any portrait display.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if theme::wide_button(ui, "Open", &p, true).clicked() {
+                                open = true;
+                            }
+                        });
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             let half = (content_width - 12.0) / 2.0;
@@ -981,8 +1091,8 @@ impl LauncherUi {
                                 vec2(half, theme::TAP),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    if theme::wide_button(ui, "Open", &p, true).clicked() {
-                                        open = true;
+                                    if theme::outlined_button(ui, "Hide app", &p).clicked() {
+                                        hide = true;
                                     }
                                 },
                             );
@@ -990,8 +1100,8 @@ impl LauncherUi {
                                 vec2(half, theme::TAP),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    if theme::outlined_button(ui, "Hide app", &p).clicked() {
-                                        hide = true;
+                                    if theme::outlined_button(ui, "Remove", &p).clicked() {
+                                        remove = true;
                                     }
                                 },
                             );
@@ -1002,6 +1112,44 @@ impl LauncherUi {
         if close {
             self.detail = None;
             self.sheet_notice = None;
+        }
+        if remove {
+            if self.sheet_notice.as_deref() == Some(REMOVE_CONFIRM) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        wlog!(
+                            self.data.log,
+                            "removed app {} ({})",
+                            info.name,
+                            path.display()
+                        );
+                        self.prefs.forget(&path);
+                        self.detail = None;
+                        self.sheet_notice = None;
+                        // The tile disappearing is the confirmation; nothing to
+                        // announce.
+                        let _ = self.rescan();
+                    }
+                    Err(error) => {
+                        wlog!(
+                            self.data.log,
+                            "remove failed for {} ({}): {error}",
+                            info.name,
+                            path.display()
+                        );
+                        let message = format!("Could not remove {}: {error}", info.name);
+                        self.sheet_notice = Some(message.clone());
+                        self.notice = Some(message);
+                    }
+                }
+            } else {
+                wlog!(
+                    self.data.log,
+                    "remove: waiting for confirmation on {}",
+                    info.name
+                );
+                self.sheet_notice = Some(REMOVE_CONFIRM.into());
+            }
         }
         if hide {
             self.prefs.hide(&path);

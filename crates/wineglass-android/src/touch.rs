@@ -37,6 +37,26 @@ pub enum Effect {
 /// Default slop before a press is reinterpreted as a scroll, in logical points.
 pub const SLOP: f32 = 8.0;
 
+/// The largest wheel delta egui will take without smoothing it over several
+/// frames. Anything at or above this is split so a drag tracks the finger
+/// immediately instead of jumping once the leftover is flushed.
+pub const SCROLL_CHUNK: f32 = 6.0;
+
+/// Splits a scroll distance into deltas egui applies in the frame they arrive.
+pub fn chunks(dy: f32) -> Vec<f32> {
+    let mut left = dy;
+    let mut out = Vec::new();
+    while left.abs() >= SCROLL_CHUNK {
+        let step = SCROLL_CHUNK * left.signum();
+        out.push(step);
+        left -= step;
+    }
+    if left != 0.0 {
+        out.push(left);
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct Gesture {
     start: (f32, f32),

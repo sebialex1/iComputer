@@ -139,3 +139,19 @@ package. Without any identity it says `unavailable`, not `not embedded`.
   next real gap, not a startup bug.
 - Dev caveat: debug-profile builds abort earlier, inside `android-activity`'s
   glue, on a `from_raw_parts` precondition check. Use release for device tests.
+
+## Soft keyboard is unverified on device
+
+The whole path compiles and is wired (guest focus -> `wants_keyboard` -> Java
+`showKeyboard` -> hidden `EditText` -> `nativeKeyboardText` -> `Command::Text` ->
+focused `ViewState`), but no installed app has focused a UIKit text field yet, so
+nothing has exercised the Android keyboard on hardware. The frameworks side also
+does not call a guest `UITextFieldDelegate`; text lands in the view state, which
+is what `.text` returns. Treat typing in a real app as untested until a guest that
+shows a text field is available.
+
+## Guest networking needs a device check
+
+`android.permission.INTERNET` was missing from the manifest and is now declared.
+Nothing has confirmed an actual guest connection succeeding on the phone; the log
+shows the same network stubs as desktop but no live request has been observed.

@@ -13,6 +13,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.sebialex1.wineglass">
 
+    <!-- Guest apps make their own outbound connections (HTTP and BSD sockets),
+         so the native side needs the network permission the desktop build gets
+         for free. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:label="Wineglass"
         android:hasCode="true"

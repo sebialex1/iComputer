@@ -52,6 +52,7 @@ pub enum ViewKind {
     StackView,
     Label,
     Button,
+    TextField,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,8 @@ pub struct ViewState {
     pub clips_to_bounds: bool,
     pub translates_autoresizing: bool,
     pub text: String,
+    pub placeholder: String,
+    pub focused: bool,
     pub image_name: Option<String>,
     pub font_size: f32,
     pub text_color: ColorRgba,
@@ -138,6 +141,8 @@ impl ViewState {
             clips_to_bounds: false,
             translates_autoresizing: true,
             text: String::new(),
+            placeholder: String::new(),
+            focused: false,
             image_name: None,
             font_size: 17.0,
             text_color: ColorRgba(1.0, 1.0, 1.0, 1.0),
@@ -298,6 +303,8 @@ pub struct FrameworkState {
     reachability: system_reachability::Reachability,
     touch: touch::TouchState,
     c_strings: c_strings::CStringPool,
+    /// The view that asked for the keyboard and receives typed text.
+    first_responder: Option<u64>,
 }
 
 impl FrameworkState {
@@ -385,6 +392,8 @@ impl FrameworkState {
             ViewKind::Label
         } else if self.objc.is_subclass_of(&cls, "UIButton") {
             ViewKind::Button
+        } else if self.objc.is_subclass_of(&cls, "UITextField") {
+            ViewKind::TextField
         } else if self.objc.is_subclass_of(&cls, "UIView") {
             ViewKind::View
         } else {
@@ -392,6 +401,35 @@ impl FrameworkState {
         };
         self.views.insert(id, ViewState::new(id, kind));
         self.views.get_mut(&id)
+    }
+
+    /// Whether a guest view is waiting for typed text, so the host shows the
+    /// on-screen keyboard.
+    pub fn wants_keyboard(&self) -> bool {
+        self.first_responder.is_some()
+    }
+
+    /// Replaces the text of the view that asked for the keyboard. The host hands
+    /// over the full string from the platform input method, so backspaces,
+    /// autocorrect and paste all land the same way plain typing does.
+    pub fn set_keyboard_text(&mut self, text: &str) -> bool {
+        let Some(id) = self.first_responder else {
+            return false;
+        };
+        let Some(view) = self.views.get_mut(&id) else {
+            return false;
+        };
+        view.text = text.to_string();
+        true
+    }
+
+    /// Drops the keyboard focus, e.g. when the host hides the keyboard.
+    pub fn clear_keyboard_focus(&mut self) {
+        if let Some(id) = self.first_responder.take() {
+            if let Some(view) = self.views.get_mut(&id) {
+                view.focused = false;
+            }
+        }
     }
 
     /// Compile the live UIKit view hierarchy into a retained `SceneNode` tree
@@ -637,6 +675,31 @@ impl FrameworkState {
                 color: v.text_color,
                 align: v.align,
             }),
+            // An editable field draws like a label: the text typed into it, or
+            // the placeholder dimmed while it is empty.
+            ViewKind::TextField => {
+                let empty = v.text.is_empty();
+                Some(SceneNode::Label {
+                    frame: v.frame,
+                    text: if empty {
+                        v.placeholder.clone()
+                    } else {
+                        v.text.clone()
+                    },
+                    font_size: if v.font_size > 0.0 { v.font_size } else { 17.0 },
+                    color: if empty {
+                        ColorRgba(
+                            v.text_color.0,
+                            v.text_color.1,
+                            v.text_color.2,
+                            v.text_color.3.min(0.45),
+                        )
+                    } else {
+                        v.text_color
+                    },
+                    align: v.align,
+                })
+            }
             ViewKind::Button => {
                 let action_id = format!("btn:0x{:x}", v.id);
                 if v.action_imp != 0 {
@@ -1940,6 +2003,56 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             }
                         }
                         StubOutcome::Return(0)
+                    }
+                    "becomeFirstResponder" => {
+                        if let Some(view) = g.ensure_view(receiver) {
+                            view.focused = true;
+                            g.first_responder = Some(receiver);
+                            StubOutcome::Return(1)
+                        } else {
+                            StubOutcome::Return(0)
+                        }
+                    }
+                    "resignFirstResponder" => {
+                        if let Some(view) = g.views.get_mut(&receiver) {
+                            view.focused = false;
+                        }
+                        if g.first_responder == Some(receiver) {
+                            g.first_responder = None;
+                        }
+                        StubOutcome::Return(1)
+                    }
+                    "isFirstResponder" => StubOutcome::Return(u64::from(
+                        g.views.get(&receiver).is_some_and(|v| v.focused),
+                    )),
+                    "setPlaceholder:" => {
+                        let text = g.resolve_string_arg(a.args[2], mem);
+                        if let Some(view) = g.ensure_view(receiver) {
+                            view.placeholder = text;
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "insertText:" => {
+                        let text = g.resolve_string_arg(a.args[2], mem);
+                        if let Some(view) = g.views.get_mut(&receiver) {
+                            view.text.push_str(&text);
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "deleteBackward" => {
+                        if let Some(view) = g.views.get_mut(&receiver) {
+                            view.text.pop();
+                        }
+                        StubOutcome::Return(0)
+                    }
+                    "text" => {
+                        let text = g
+                            .views
+                            .get(&receiver)
+                            .map(|v| v.text.clone())
+                            .unwrap_or_default();
+                        let id = g.ns_string(text);
+                        StubOutcome::Return(id)
                     }
                     "setText:" => {
                         let text = g.resolve_string_arg(a.args[2], mem);

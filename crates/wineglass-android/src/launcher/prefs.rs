@@ -29,6 +29,10 @@ pub(crate) struct Preferences {
     /// points and how many icons fit in a row.
     pub icon_size: u8,
     pub columns: u8,
+    /// The folder of IPAs the user picked, shown in Settings and checked again
+    /// whenever the app comes back so new files show up on their own.
+    pub folder_label: Option<String>,
+    pub folder_tree: Option<String>,
 }
 
 impl Default for Preferences {
@@ -41,6 +45,8 @@ impl Default for Preferences {
             rescan_on_resume: true,
             icon_size: 64,
             columns: 4,
+            folder_label: None,
+            folder_tree: None,
         }
     }
 }
@@ -99,6 +105,13 @@ impl Preferences {
 
     pub(crate) fn mark_opened(&mut self, path: &Path, when: u64) {
         self.last_opened.insert(path.to_path_buf(), when);
+    }
+
+    /// Drops every trace of a bundle that was deleted from the library, so a
+    /// re-import of the same path starts clean.
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.hidden.retain(|hidden| hidden != path);
+        self.last_opened.remove(path);
     }
 
     pub(crate) fn opened(&self, path: &Path) -> Option<u64> {

@@ -28,6 +28,17 @@ const ENTRY_LIMIT: usize = 50_000;
 /// the first frame.
 const SCAN_LIMIT: usize = 400;
 
+/// How the phone should be held while this app runs, taken from the bundle's
+/// supported interface orientations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LaunchOrientation {
+    /// No preference, or both orientations supported: let the sensor decide.
+    #[default]
+    Any,
+    Landscape,
+    Portrait,
+}
+
 #[derive(Debug)]
 pub(crate) struct AppInfo {
     pub name: String,
@@ -39,6 +50,7 @@ pub(crate) struct AppInfo {
     /// Why no icon could be read, when an icon entry existed but failed. This
     /// is how a damaged archive shows up: the metadata reads, the icon does not.
     pub icon_error: Option<String>,
+    pub orientation: LaunchOrientation,
 }
 
 #[derive(Debug)]
@@ -110,6 +122,31 @@ fn add_icon_names(dict: &plist::Dictionary, names: &mut Vec<String>) {
     }
 }
 
+/// The orientations a bundle declares. iPad-only keys are ignored because this
+/// build runs on phones, where the phone key is what iOS honours.
+fn launch_orientation(dict: &plist::Dictionary) -> LaunchOrientation {
+    let Some(items) = dict
+        .get("UISupportedInterfaceOrientations")
+        .and_then(Value::as_array)
+    else {
+        return LaunchOrientation::Any;
+    };
+    let mut landscape = false;
+    let mut portrait = false;
+    for item in items.iter().take(32).filter_map(Value::as_string) {
+        if item.contains("Landscape") {
+            landscape = true;
+        } else if item.contains("Portrait") {
+            portrait = true;
+        }
+    }
+    match (landscape, portrait) {
+        (true, false) => LaunchOrientation::Landscape,
+        (false, true) => LaunchOrientation::Portrait,
+        _ => LaunchOrientation::Any,
+    }
+}
+
 /// Reads the bundle metadata and the largest usable home-screen icon.
 pub(crate) fn read_ipa(path: &Path) -> Result<AppInfo> {
     let path = path.canonicalize()?;
@@ -150,6 +187,7 @@ pub(crate) fn read_ipa(path: &Path) -> Result<AppInfo> {
     let version = field(dict, "CFBundleShortVersionString")
         .or_else(|| field(dict, "CFBundleVersion"))
         .unwrap_or_default();
+    let orientation = launch_orientation(dict);
     let homes = icon_names(dict);
     let root = manifest.strip_suffix("Info.plist").unwrap();
     let mut candidates: Vec<_> = archive
@@ -203,6 +241,7 @@ pub(crate) fn read_ipa(path: &Path) -> Result<AppInfo> {
         modified,
         icon,
         icon_error,
+        orientation,
     })
 }
 
@@ -223,6 +262,21 @@ pub(crate) fn group_for(path: &Path, apps: &Path, import: &Path) -> String {
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Other".into())
     }
+}
+
+/// Which of two copies of the same app to show: the installed copy in the
+/// library beats a file still sitting in the drop folder, then the newer file.
+fn preferred_over(candidate: &Entry, current: &Entry) -> bool {
+    let candidate_library = candidate.group == "Imported";
+    let current_library = current.group == "Imported";
+    if candidate_library != current_library {
+        return candidate_library;
+    }
+    match (candidate.info.modified, current.info.modified) {
+        (Some(a), Some(b)) if a != b => return a > b,
+        _ => {}
+    }
+    candidate.path < current.path
 }
 
 /// Scans the imported library and the drop folder.
@@ -329,16 +383,55 @@ pub(crate) fn scan(
             },
         };
         if let Some(error) = &info.icon_error {
-            warnings.push(format!(
-                "{}: icon unreadable, the archive may be damaged ({error})",
-                canonical.file_name().unwrap_or_default().to_string_lossy()
-            ));
+            let name = canonical.file_name().unwrap_or_default().to_string_lossy();
+            if info.icon.is_none() {
+                // No icon at all is what the user sees, so it belongs in the
+                // notice bar as well as the log.
+                warnings.push(format!(
+                    "{name}: no icon could be read, the archive may be damaged ({error})"
+                ));
+            } else {
+                // A single unreadable icon entry is common in otherwise usable
+                // archives; log it without nagging on the launcher screen.
+                crate::wlog!(log, "icon: {name}: unusable icon entry ({error})");
+            }
         }
         entries.push(Entry {
             path: canonical,
             group,
             info,
         });
+    }
+
+    // The same app can be on the phone twice: a copy left in the drop folder
+    // next to the installed one, or two differently named downloads of the same
+    // IPA. Two identical tiles are confusing, so one bundle per identifier is
+    // kept: the installed copy wins, then the newest file.
+    let mut unique: Vec<Entry> = Vec::with_capacity(entries.len());
+    let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut collapsed = 0usize;
+    for entry in entries {
+        let key = if entry.info.id.is_empty() {
+            format!("path:{}", entry.path.display())
+        } else {
+            entry.info.id.clone()
+        };
+        match seen_ids.get(&key).copied() {
+            None => {
+                seen_ids.insert(key, unique.len());
+                unique.push(entry);
+            }
+            Some(index) => {
+                collapsed += 1;
+                if preferred_over(&entry, &unique[index]) {
+                    unique[index] = entry;
+                }
+            }
+        }
+    }
+    let mut entries = unique;
+    if collapsed > 0 {
+        crate::wlog!(log, "library: {collapsed} duplicate bundle(s) hidden");
     }
 
     entries.sort_by(|a, b| {

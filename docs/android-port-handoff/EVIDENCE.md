@@ -162,3 +162,25 @@ Interaction checks on the device, all with the app process staying alive:
 These are real device captures, not preview renders. They do not show a guest
 app running: no IPA has been imported on the phone yet, so in-APK guest
 rendering remains unproven (see BLOCKERS.md).
+
+## 2026-12-20 — folder import, dedupe, notices
+
+Device: SM-S901B (Galaxy S22), Android 16, Xclipse 920, serial R5CW10M42JP.
+
+- Settings after picking `/sdcard/Ipa`: row reads `IPA folder — Ipa`, toggle `Check
+  for new IPAs on resume` on, no drop-folder row. Screenshot kept in the session.
+- Log after the pick: `import: folder Ipa copied 0 app(s), 0 file(s) skipped: no
+  new .ipa files in that folder` then `library scanned: 2 bundle(s)`.
+- Log after dropping a second copy and returning: `import: folder Ipa copied 1
+  app(s), 0 file(s) skipped:` then `library scanned: 3 bundle(s) from 2 source
+  folder(s)`.
+- Log after the dedupe change, relaunch: `library: 2 duplicate bundle(s) hidden`
+  and `library scanned: 1 bundle(s) from 1 source folder(s)`; the Library screen
+  shows one Geometry tile.
+
+## 2026-12-20 — builds
+
+- `cargo ndk -t arm64-v8a -P 26 check --locked` (wineglass-android): clean.
+- `cargo ndk -t arm64-v8a -P 26 build --release --locked`: success.
+- `scripts/build-apk.sh`: `/tmp/apkrel/wineglass-android-arm64-debug.apk` (16M),
+  `adb install -r` succeeded, app launched on the S22.

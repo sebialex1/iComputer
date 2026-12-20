@@ -159,6 +159,13 @@ impl IconCache {
         self.textures.retain(|path, _| alive.contains(path));
     }
 
+    /// Forgets every uploaded icon. Needed when the renderer is rebuilt with a
+    /// new surface: the old handles point at textures the new renderer has
+    /// never seen, so tiles would draw blank until they are uploaded again.
+    pub(crate) fn clear(&mut self) {
+        self.textures.clear();
+    }
+
     /// Returns the cached texture, creating it on first use. Icons decoded from
     /// the bundle are uploaded once; later frames reuse the handle.
     pub(crate) fn texture(

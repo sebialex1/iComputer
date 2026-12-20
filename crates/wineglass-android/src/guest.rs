@@ -57,6 +57,9 @@ pub struct GuestSession {
     done: Arc<Mutex<Option<GuestExit>>>,
     pointer: Option<SurfacePointerSink>,
     log: Log,
+    /// Shared with the worker so the host can see when a view asks for the
+    /// keyboard without touching guest memory.
+    framework: Arc<Mutex<FrameworkState>>,
 }
 
 pub enum GuestExit {
@@ -66,6 +69,8 @@ pub enum GuestExit {
 
 enum Command {
     Touch(SurfacePointer),
+    /// The full text of the focused field, straight from the input method.
+    Text(String),
     Shutdown,
 }
 
@@ -335,6 +340,7 @@ impl GuestSession {
                 done,
                 pointer,
                 log,
+                framework: fw_state,
             },
             config,
         ))
@@ -342,6 +348,20 @@ impl GuestSession {
 
     pub fn pointer_sink(&self) -> Option<SurfacePointerSink> {
         self.pointer.clone()
+    }
+
+    /// Whether the guest is waiting for typed text, so the host should show the
+    /// on-screen keyboard.
+    pub fn wants_keyboard(&self) -> bool {
+        self.framework
+            .lock()
+            .map(|state| state.wants_keyboard())
+            .unwrap_or(false)
+    }
+
+    /// Hands text from the platform input method to the guest worker.
+    pub fn send_text(&self, text: String) {
+        let _ = self.commands.send(Command::Text(text));
     }
 
     /// Polls the worker. `Some` means the guest finished and the host should
@@ -458,7 +478,20 @@ fn run_live(
             Ok(Command::Touch(pointer)) => {
                 deliver_touch(log, fw, machine, pointer, epoch, display_time);
             }
+            Ok(Command::Text(text)) => deliver_text(log, fw, text),
         }
+    }
+}
+
+/// Applies text from the platform input method to whichever guest view asked
+/// for the keyboard. The guest sees the same view state it would after typing
+/// into a real field.
+fn deliver_text(log: &Log, fw: &Arc<Mutex<FrameworkState>>, text: String) {
+    let applied = fw.lock().unwrap().set_keyboard_text(&text);
+    if applied {
+        wlog!(log, "keyboard: {} character(s) applied to the focused field", text.chars().count());
+    } else {
+        wlog!(log, "keyboard: text arrived but no field has focus");
     }
 }
 

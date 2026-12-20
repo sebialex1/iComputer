@@ -22,6 +22,10 @@ pub(crate) const TAP: f32 = 44.0;
 /// Rounding for panels and sheets.
 pub(crate) const CARD: f32 = 12.0;
 
+/// Horizontal padding a card puts around its rows. Press highlights grow by
+/// this much so they cover the full card width the row actually occupies.
+pub(crate) const CARD_INSET: f32 = 16.0;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     pub base: Color32,
@@ -167,12 +171,19 @@ pub(crate) fn tap_row(
     first: bool,
     label: &str,
     value: Option<&str>,
+    chevron: bool,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
     divider(ui, p, rect.top(), first);
     if response.is_pointer_button_down_on() {
-        ui.painter()
-            .rect_filled(rect.shrink2(vec2(8.0, 4.0)), 12.0, p.glass_strong);
+        // The row sits inside the card's 16 point inner margin, so the press
+        // highlight is grown by exactly that much: the touch target is the
+        // whole card width, and the highlight has to look like it too.
+        let wash = Rect::from_min_max(
+            pos2(rect.left() - CARD_INSET, rect.top()),
+            pos2(rect.right() + CARD_INSET, rect.bottom()),
+        );
+        ui.painter().rect_filled(wash, 12.0, p.glass_strong);
     }
     ui.painter().text(
         pos2(rect.left(), rect.center().y),
@@ -181,14 +192,18 @@ pub(crate) fn tap_row(
         FontId::proportional(16.0),
         p.text,
     );
-    Glyph::Chevron.paint(
-        ui.painter(),
-        Rect::from_center_size(
-            pos2(rect.right() - 10.0, rect.center().y),
-            Vec2::splat(16.0),
-        ),
-        p.faint,
-    );
+    if chevron {
+        // Only rows that open another page get a chevron; a plain action reads
+        // as a button, not as navigation.
+        Glyph::Chevron.paint(
+            ui.painter(),
+            Rect::from_center_size(
+                pos2(rect.right() - 10.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            p.faint,
+        );
+    }
     if let Some(value) = value {
         let font = FontId::proportional(14.0);
         let room = rect.right() - rect.left() - 40.0;
@@ -328,7 +343,7 @@ pub(crate) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) 
         .fill(p.glass)
         .rounding(Rounding::same(CARD))
         .outer_margin(Margin::symmetric(SIDE, 0.0))
-        .inner_margin(Margin::symmetric(16.0, 0.0))
+        .inner_margin(Margin::symmetric(CARD_INSET, 0.0))
         .show(ui, add)
         .inner
 }
@@ -371,6 +386,7 @@ pub(crate) enum Glyph {
     Back,
     Close,
     Chevron,
+    Plus,
 }
 
 impl Glyph {
@@ -419,6 +435,10 @@ impl Glyph {
             Self::Close => {
                 line(&[[4.6, 4.6], [11.4, 11.4]]);
                 line(&[[4.6, 11.4], [11.4, 4.6]]);
+            }
+            Self::Plus => {
+                line(&[[8.0, 3.0], [8.0, 13.0]]);
+                line(&[[3.0, 8.0], [13.0, 8.0]]);
             }
             Self::Chevron => {
                 line(&[[6.4, 4.2], [10.2, 8.], [6.4, 11.8]]);

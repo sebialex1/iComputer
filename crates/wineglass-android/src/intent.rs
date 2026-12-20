@@ -37,6 +37,16 @@ pub enum PickOutcome {
     Cancelled,
     /// The picker or the copy failed with this reason.
     Failed(String),
+    /// A folder was chosen: every IPA in it was copied into the drop folder.
+    /// `label` is the folder's display name, `tree` the tree URI to keep
+    /// checking it, `detail` an explanation when something was skipped.
+    Folder {
+        imported: usize,
+        failed: usize,
+        label: String,
+        tree: String,
+        detail: String,
+    },
 }
 
 static PENDING_PICK: Mutex<Option<PickOutcome>> = Mutex::new(None);
@@ -88,6 +98,34 @@ pub fn pick_ipa(app: &AndroidApp) -> Result<(), String> {
     })
 }
 
+/// Opens the system folder picker and imports every IPA in the chosen folder.
+///
+/// The folder is read through the Storage Access Framework grant and each IPA
+/// is copied into the app's own drop folder, exactly like a single import, so
+/// nothing is left pointing at a provider that may revoke access later.
+pub fn pick_folder(app: &AndroidApp) -> Result<(), String> {
+    remember_log(app);
+    let import = Paths::resolve(app).import;
+    if let Err(error) = std::fs::create_dir_all(&import) {
+        return Err(format!(
+            "cannot create the import folder {}: {error}",
+            import.display()
+        ));
+    }
+    let directory = import.to_string_lossy().into_owned();
+    with_activity(app, "folder picker", |env, activity| {
+        let argument = env.new_string(directory.as_str())?;
+        let argument = JObject::from(argument);
+        env.call_method(
+            activity,
+            "startFolderPicker",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&argument)],
+        )?;
+        Ok(())
+    })
+}
+
 /// Copies the visible log to the clipboard.
 pub fn copy_text(app: &AndroidApp, text: &str) -> Result<(), String> {
     remember_log(app);
@@ -124,6 +162,38 @@ pub fn share_text(app: &AndroidApp, text: &str) -> Result<(), String> {
     })
 }
 
+// ---------------------------------------------------------------- keyboard
+
+/// Text typed on the platform keyboard, waiting for the guest worker to pick it
+/// up. Each entry is the full contents of the focused field, which is what the
+/// input method reports, so deleting and autocorrect need no special casing.
+static KEYBOARD_TEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Takes the newest typed text, if the keyboard sent any since the last frame.
+pub fn take_keyboard_text() -> Option<String> {
+    let mut queue = KEYBOARD_TEXT.lock().ok()?;
+    // Only the latest contents matter: an older snapshot would overwrite newer
+    // typing with stale text.
+    let latest = queue.pop();
+    queue.clear();
+    latest
+}
+
+/// Shows or hides the system keyboard. The Java side owns the input view, so a
+/// guest that focuses a text field ends up with the real Android keyboard.
+pub fn set_keyboard(app: &AndroidApp, show: bool) -> Result<(), String> {
+    remember_log(app);
+    with_activity(app, "keyboard", |env, activity| {
+        env.call_method(
+            activity,
+            if show { "showKeyboard" } else { "hideKeyboard" },
+            "()V",
+            &[],
+        )?;
+        Ok(())
+    })
+}
+
 // ------------------------------------------------------------- JNI glue
 
 fn remember_log(app: &AndroidApp) {
@@ -133,7 +203,7 @@ fn remember_log(app: &AndroidApp) {
 /// Runs `call` with a JNI environment attached to the current thread and the
 /// activity as the receiver. Any Java exception is described to logcat and
 /// turned into an error string.
-fn with_activity<F>(app: &AndroidApp, what: &str, call: F) -> Result<(), String>
+pub(crate) fn with_activity<F>(app: &AndroidApp, what: &str, call: F) -> Result<(), String>
 where
     F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<()>,
 {
@@ -214,6 +284,39 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
     }
 }
 
+/// Called by `WineglassActivity` with the full text of the input view whenever
+/// the platform keyboard changes it. The guest worker applies it to the focused
+/// field on its own thread.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardText(
+    mut env: JNIEnv,
+    _this: JObject,
+    text: JString,
+) {
+    let Ok(text) = java_string(&mut env, &text) else {
+        log_line("keyboard: typed text was unreadable");
+        return;
+    };
+    if let Ok(mut queue) = KEYBOARD_TEXT.lock() {
+        queue.push(text);
+    }
+}
+
+/// Called by `WineglassActivity` when the system keyboard could not be shown or
+/// hidden. It only needs to reach the log.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardError(
+    mut env: JNIEnv,
+    _this: JObject,
+    message: JString,
+) {
+    let detail = match java_string(&mut env, &message) {
+        Ok(detail) => detail,
+        Err(error) => format!("<unreadable message: {error}>"),
+    };
+    log_line(&format!("keyboard: {detail}"));
+}
+
 /// Called by `WineglassActivity` when the picker or the copy failed.
 #[no_mangle]
 pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativePickError(
@@ -227,6 +330,65 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
     };
     log_line(&format!("import: picker failed: {detail}"));
     publish(PickOutcome::Failed(detail));
+}
+
+/// Called by `WineglassActivity` when a chosen folder has been imported.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeFolderResult(
+    mut env: JNIEnv,
+    _this: JObject,
+    imported: jni::sys::jint,
+    failed: jni::sys::jint,
+    label: JString,
+    tree: JString,
+    detail: JString,
+) {
+    let label = match java_string(&mut env, &label) {
+        Ok(label) => label,
+        Err(error) => format!("<unreadable label: {error}>"),
+    };
+    let tree = match java_string(&mut env, &tree) {
+        Ok(tree) => tree,
+        Err(error) => format!("<unreadable tree: {error}>"),
+    };
+    let detail = match java_string(&mut env, &detail) {
+        Ok(detail) => detail,
+        Err(error) => format!("<unreadable detail: {error}>"),
+    };
+    log_line(&format!(
+        "import: folder {label} copied {imported} app(s), {failed} file(s) skipped: {detail}"
+    ));
+    publish(PickOutcome::Folder {
+        imported: imported.max(0) as usize,
+        failed: failed.max(0) as usize,
+        label,
+        tree,
+        detail,
+    });
+}
+
+/// Re-checks a folder the user picked earlier, importing anything new.
+pub fn scan_folder(app: &AndroidApp, tree: &str) -> Result<(), String> {
+    remember_log(app);
+    let import = Paths::resolve(app).import;
+    if let Err(error) = std::fs::create_dir_all(&import) {
+        return Err(format!(
+            "cannot create the import folder {}: {error}",
+            import.display()
+        ));
+    }
+    let directory = import.to_string_lossy().into_owned();
+    with_activity(app, "folder scan", |env, activity| {
+        let tree = env.new_string(tree)?;
+        let import_dir = env.new_string(directory.as_str())?;
+        env.call_method(
+            activity,
+            "scanFolder",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&tree), JValue::Object(&import_dir)],
+        )?;
+        Ok(())
+    })
 }
 
 /// Called by `WineglassActivity` after the share chooser was started.
