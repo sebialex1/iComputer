@@ -1,6 +1,7 @@
 //! arm64 libc++ alternate String layout. Bytes are not required to be UTF-8.
 mod nothrow;
 mod sort_i32;
+mod wide;
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -261,6 +262,79 @@ fn char_at(mem: &GuestMemory, object: u64, index: u64) -> Result<u64, &'static s
 }
 
 pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
+    // Narrow libc++ output streams. Store the buffer in the guest stringbuf's
+    // own basic_string so its destructor follows the normal allocator path.
+    reg.register(
+        "_ZNSt3__18ios_base4initEPv",
+        stub_handler(|a, mem, _| {
+            let ios = a.args[0];
+            let _ = mem.write_bytes(ios.wrapping_add(8), &[0; 136]);
+            let _ = mem.write_u32(ios.wrapping_add(8), 0x1002);
+            let _ = mem.write_u64(ios.wrapping_add(40), a.args[1]);
+            StubOutcome::Return(ios)
+        }),
+    );
+    for width in ["c", "w"] {
+        reg.register(
+            &format!("_ZNSt3__113basic_ostreamI{width}NS_11char_traitsI{width}EEE6sentryC1ERS3_"),
+            stub_handler(|a, mem, _| {
+                let stream = a.args[1];
+                if let Ok(table) = mem.read_u64(stream) {
+                    if let Ok(offset) = mem.read_u64(table.wrapping_sub(24)) {
+                        let ios = stream.wrapping_add(offset);
+                        let good = mem.read_u32(ios.wrapping_add(32)).ok() == Some(0);
+                        if mem.read_u32(ios.wrapping_add(144)).ok() == Some(u32::MAX) {
+                            let _ = mem.write_u32(ios.wrapping_add(144), 32);
+                        }
+                        let _ = mem.write_bytes(a.args[0], &[good as u8]);
+                    }
+                }
+                StubOutcome::Return(a.args[0])
+            }),
+        );
+    }
+    let storage = heap.clone();
+    reg.register(
+        "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl",
+        stub_handler(move |a, mem, _| {
+            let dest = a.args[0].wrapping_add(64);
+            let count = a.args[2];
+            if count <= 4 * 1024 * 1024 {
+                if let (Some(mut data), Ok(extra)) =
+                    (read(mem, dest), mem.read_bytes(a.args[1], count as usize))
+                {
+                    data.extend(extra);
+                    if assign(mem, &mut storage.lock().unwrap(), dest, &data).is_some() {
+                        return StubOutcome::Return(count);
+                    }
+                }
+            }
+            StubOutcome::Return(0)
+        }),
+    );
+    let storage = heap.clone();
+    reg.register(
+        "_ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv",
+        stub_handler(move |a, mem, _| {
+            let dst = a.all_regs[8];
+            if let Some(data) = read(mem, a.args[0].wrapping_add(64)) {
+                let _ = mem.write_bytes(dst, &[0; 24]);
+                let _ = assign(mem, &mut storage.lock().unwrap(), dst, &data);
+            }
+            StubOutcome::Return(dst)
+        }),
+    );
+    for sym in [
+        "_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE6sentryD1Ev",
+        "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev",
+        "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev",
+        "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev",
+        "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev",
+        "_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev",
+    ] {
+        reg.register(sym, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
+    }
+    wide::install(reg, &heap);
     nothrow::install(reg, &heap);
     sort_i32::install(reg);
 

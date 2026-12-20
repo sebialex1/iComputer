@@ -284,7 +284,9 @@ impl Context {
         let n = encoding.bytes();
         let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
         let align = if self.unpack == 0 { 4 } else { self.unpack };
-        let Some(rgba) = encoding.read(w, h, align, ptr, |addr, len| mem.read_bytes(addr, len).ok()) else {
+        let Some(rgba) =
+            encoding.read(w, h, align, ptr, |addr, len| mem.read_bytes(addr, len).ok())
+        else {
             self.fail(0x502);
             return None;
         };

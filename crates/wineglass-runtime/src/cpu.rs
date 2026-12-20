@@ -17,6 +17,7 @@ pub use tlv::{
     MachoTlvImage, MACHO_TLV_DESCRIPTOR_SIZE, MACHO_TLV_MAX_ALIGNMENT, MACHO_TLV_MAX_DESCRIPTORS,
     MACHO_TLV_MAX_TEMPLATE,
 };
+mod vector_arithmetic;
 mod vector_compare;
 mod vector_fp_convert;
 mod vector_fp_minmax;
@@ -1634,6 +1635,9 @@ impl Machine {
         if let Some(result) = self.vector_replicate(w) {
             return result;
         }
+        if self.cpu.extra_vector_op(w) {
+            return Ok(());
+        }
         if self.cpu.vector_permute(w).is_some()
             || self.cpu.vector_widen(w).is_some()
             || self.cpu.vector_pair_arith(w).is_some()
@@ -2726,6 +2730,21 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn vector_conversion_and_widening_have_correct_lanes() {
+        let mut m = machine_with_code(&[0x4ee1b820, 0xd65f03c0], 0x1000);
+        m.cpu.fp[1] = (-4.8_f64).to_bits();
+        m.cpu.fp_hi[1] = 3.9_f64.to_bits();
+        m.run(5).unwrap();
+        assert_eq!(m.cpu.fp[0] as i64, -4);
+        assert_eq!(m.cpu.fp_hi[0], 3);
+        let mut m = machine_with_code(&[0x2e61c000, 0xd65f03c0], 0x1000);
+        m.cpu.fp[0] = 0x0004000300020001;
+        m.cpu.fp[1] = 0x0002000200020002;
+        m.run(5).unwrap();
+        assert_eq!(m.cpu.get_q(0), 0x00000008000000060000000400000002);
+    }
 
     #[test]
     fn ccmn_sets_flags_for_register_and_immediate() {

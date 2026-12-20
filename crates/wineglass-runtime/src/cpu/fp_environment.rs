@@ -22,7 +22,7 @@ pub(super) struct FpEnvironment {
 }
 
 impl FpEnvironment {
-    fn round_to_integral(&mut self, bits: u64, double: bool, exact: bool) -> u64 {
+    pub(super) fn round_to_integral(&mut self, bits: u64, double: bool, exact: bool) -> u64 {
         let (sign, infinity, quiet, min_normal) = if double {
             (1 << 63, 0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
         } else {

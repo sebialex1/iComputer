@@ -93,11 +93,7 @@ fn fresh_upload_cpu_profile() {
         let start = Instant::now();
         let mut ctx = Context::default();
         assert_eq!(
-            ctx.upload(
-                [0xde1, 0, 0x1908, w, h, 0, 0x1908, 0x1401],
-                0x1000,
-                &mem
-            ),
+            ctx.upload([0xde1, 0, 0x1908, w, h, 0, 0x1908, 0x1401], 0x1000, &mem),
             Some([data.len() as u64; 2])
         );
         stage[2].push(start.elapsed().as_micros());
@@ -145,20 +141,12 @@ fn direct_uploads_expand_defined_channels_and_reject_bad_pairs_transactionally()
     }
     let old = ctx.texture(0).unwrap();
     assert!(ctx
-        .upload(
-            [0xde1, 0, 0x1908, 1, 1, 0, 0x1908, 0x8363],
-            0x1000,
-            &mem
-        )
+        .upload([0xde1, 0, 0x1908, 1, 1, 0, 0x1908, 0x8363], 0x1000, &mem)
         .is_none());
     assert_eq!(ctx.error, 0x502);
     assert!(Arc::ptr_eq(&old, &ctx.texture(0).unwrap()));
     assert!(ctx
-        .upload(
-            [0xde1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401],
-            0x1ffc,
-            &mem
-        )
+        .upload([0xde1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401], 0x1ffc, &mem)
         .is_none());
     assert!(Arc::ptr_eq(&old, &ctx.texture(0).unwrap()));
 }
