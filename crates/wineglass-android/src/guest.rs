@@ -36,6 +36,8 @@ use crate::wlog;
 
 /// Interactive startup budget, identical to the CLI's bundled `run` case.
 const MAX_INTERACTIVE_STARTUP_STEPS: u64 = 500_000_000;
+/// Entries shown in the ranked missing-API log summary.
+const MISSING_API_TOP_N: usize = 20;
 /// Budget for a bare Mach-O binary (no bundle), as in the CLI.
 const RAW_BINARY_STARTUP_STEPS: u64 = 10_000_000;
 /// The CLI samples a few display ticks before it takes the first scene.
@@ -190,6 +192,41 @@ impl GuestSession {
                 plan.missing_imports.iter().collect::<Vec<_>>()
             );
         }
+        // Universal auto-stub: every unresolved function import returns 0/nil/NO
+        // instead of aborting with UnknownImport; hits are deduped and ranked.
+        let missing_api = wineglass_objc::missing::SharedMissingApi::new();
+        for name in &plan.missing_imports {
+            // Data symbols (e.g. _OBJC_CLASS_$_X) are not callable functions.
+            if name.contains('$') || stubs.has_handler(name) {
+                continue;
+            }
+            let shared = missing_api.clone();
+            let log_first = log.clone();
+            stubs.register(
+                name,
+                wineglass_runtime::stub_handler(move |a, _mem, _out| {
+                    let first = shared.with(|l| {
+                        l.record(
+                            wineglass_objc::missing::MissingKind::Import,
+                            a.name,
+                            a.on_main_thread,
+                            None,
+                            a.call_site,
+                        )
+                    });
+                    if first {
+                        wlog!(
+                            log_first,
+                            "missing API auto-stubbed (returns 0): {} main={} site=0x{:x}",
+                            a.name,
+                            a.on_main_thread,
+                            a.call_site
+                        );
+                    }
+                    wineglass_runtime::stubs::StubOutcome::Return(wineglass_objc::missing::SAFE_DEFAULT)
+                }),
+            );
+        }
         let mut machine = wineglass_loader::load(&macho, &bytes, stubs)
             .map_err(|error| format!("mapping guest image failed: {error}"))?;
         for section in macho
@@ -221,6 +258,7 @@ impl GuestSession {
         );
         let outcome =
             wineglass_loader::initialize(&macho, &mut machine).and_then(|_| machine.run(remaining));
+        wlog!(log, "{}", missing_api.summary(MISSING_API_TOP_N));
         match &outcome {
             Ok(run) => wlog!(
                 log,

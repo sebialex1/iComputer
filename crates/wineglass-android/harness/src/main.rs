@@ -188,7 +188,7 @@ fn fixture_root() -> PathBuf {
     std::env::temp_dir().join("wineglass-launcher-preview")
 }
 
-const FIXTURES: [(&str, &str, &str, &str, ((u8, u8, u8), (u8, u8, u8))); 4] = [
+const FIXTURES: [(&str, &str, &str, &str, ((u8, u8, u8), (u8, u8, u8))); 9] = [
     (
         "Block Drop",
         "block-drop",
@@ -217,6 +217,11 @@ const FIXTURES: [(&str, &str, &str, &str, ((u8, u8, u8), (u8, u8, u8))); 4] = [
         "1.2",
         ((187, 87, 219), (48, 20, 61)),
     ),
+    ("Stack", "stack", "com.example.stack", "1.0", ((230, 80, 70), (70, 16, 20))),
+    ("Orbit", "orbit", "com.example.orbit", "1.1", ((70, 200, 220), (14, 52, 66))),
+    ("Chess", "chess", "com.example.chess", "4.0", ((190, 160, 110), (50, 38, 22))),
+    ("Pixel Farm", "pixel-farm", "com.example.farm", "2.3", ((140, 200, 70), (34, 56, 16))),
+    ("Tempo", "tempo", "com.example.tempo", "1.0", ((240, 120, 170), (72, 22, 44))),
 ];
 
 fn fixtures(root: &Path, count: usize) -> anyhow::Result<appdata::Paths> {
@@ -246,20 +251,14 @@ fn fixtures(root: &Path, count: usize) -> anyhow::Result<appdata::Paths> {
             }
         }
         _ => {
-            for (slot, real) in apps.iter().enumerate() {
-                plan.push((
-                    paths.apps.join(format!("app-{slot}.ipa")),
-                    FIXTURES[*real].0,
-                ));
-                plan.push((
-                    paths
-                        .apps
-                        .join("TestFlight Builds")
-                        .join(format!("build-{slot}.ipa")),
-                    FIXTURES[*real].0,
-                ));
+            for (i, fixture) in FIXTURES.iter().enumerate() {
+                let path = match i {
+                    0..=4 => paths.apps.join(format!("app-{i}.ipa")),
+                    5..=7 => paths.apps.join("TestFlight Builds").join(format!("build-{i}.ipa")),
+                    _ => paths.import.join("side load.ipa"),
+                };
+                plan.push((path, fixture.0));
             }
-            plan.push((paths.import.join("side load.ipa"), FIXTURES[0].0));
         }
     }
     for (destination, display) in plan {

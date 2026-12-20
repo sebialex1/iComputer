@@ -99,6 +99,14 @@ impl Gesture {
         self.scrolling = false;
     }
 
+    /// ACTION_CANCEL: drop the gesture; returns Cancel if a press is live and
+    /// the host has not already cancelled it by starting a scroll.
+    pub fn cancel(&mut self) -> Option<Effect> {
+        let live = self.pressed && !self.scrolling;
+        self.reset();
+        live.then_some(Effect::Cancel)
+    }
+
     pub fn feed(&mut self, sample: Sample) -> [Option<Effect>; 3] {
         let mut out = [None, None, None];
         let mut push = |effect: Effect| {
@@ -150,6 +158,197 @@ impl Gesture {
             }
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface pixels -> guest points
+// ---------------------------------------------------------------------------
+
+/// Clockwise rotation, in degrees, at which the guest image is drawn on the
+/// surface (0 = upright in the surface's own coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotation {
+    R0,
+    R90,
+    R180,
+    R270,
+}
+
+/// Window insets in surface pixels (display cutout / system bars).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// Maps Android surface pixels to guest UIKit points (top-left origin).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchMapper {
+    /// Content rectangle on the surface in pixels: x, y, width, height.
+    content: (f32, f32, f32, f32),
+    /// Guest size in points in the guest's own (unrotated) orientation.
+    guest: (f32, f32),
+    rotation: Rotation,
+}
+
+impl TouchMapper {
+    /// Fixed scale (`display_profile` pixels per point). The guest is centred
+    /// in the area left after `insets`; bars around it are letterbox.
+    pub fn with_scale(
+        surface: (f32, f32),
+        insets: Insets,
+        guest: (f32, f32),
+        scale: f32,
+        rotation: Rotation,
+    ) -> Option<Self> {
+        if !(scale.is_finite() && scale > 0.0 && guest.0 > 0.0 && guest.1 > 0.0) {
+            return None;
+        }
+        let (gw, gh) = match rotation {
+            Rotation::R0 | Rotation::R180 => guest,
+            Rotation::R90 | Rotation::R270 => (guest.1, guest.0),
+        };
+        let (cw, ch) = (gw * scale, gh * scale);
+        let ax = insets.left;
+        let ay = insets.top;
+        let aw = surface.0 - insets.left - insets.right;
+        let ah = surface.1 - insets.top - insets.bottom;
+        if !(aw > 0.0 && ah > 0.0) {
+            return None;
+        }
+        Some(Self {
+            content: (ax + (aw - cw) / 2.0, ay + (ah - ch) / 2.0, cw, ch),
+            guest,
+            rotation,
+        })
+    }
+
+    /// Largest uniform scale that fits the (rotated) guest in the safe area.
+    pub fn fit(
+        surface: (f32, f32),
+        insets: Insets,
+        guest: (f32, f32),
+        rotation: Rotation,
+    ) -> Option<Self> {
+        let (gw, gh) = match rotation {
+            Rotation::R0 | Rotation::R180 => guest,
+            Rotation::R90 | Rotation::R270 => (guest.1, guest.0),
+        };
+        if !(gw > 0.0 && gh > 0.0) {
+            return None;
+        }
+        let aw = surface.0 - insets.left - insets.right;
+        let ah = surface.1 - insets.top - insets.bottom;
+        Self::with_scale(surface, insets, guest, (aw / gw).min(ah / gh), rotation)
+    }
+
+    /// Guest point for a surface pixel, or None on a letterbox bar / cutout.
+    pub fn map(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if !(px.is_finite() && py.is_finite()) {
+            return None;
+        }
+        let (cx, cy, cw, ch) = self.content;
+        let (u, v) = ((px - cx) / cw, (py - cy) / ch);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return None;
+        }
+        let (nx, ny) = match self.rotation {
+            Rotation::R0 => (u, v),
+            Rotation::R90 => (v, 1.0 - u),
+            Rotation::R180 => (1.0 - u, 1.0 - v),
+            Rotation::R270 => (1.0 - v, u),
+        };
+        Some((nx * self.guest.0, ny * self.guest.1))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-touch reduction to the single guest pointer
+// ---------------------------------------------------------------------------
+
+/// MotionEvent actions, already split by the JNI layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Down,
+    PointerDown,
+    Move,
+    PointerUp,
+    Up,
+    Cancel,
+}
+
+/// One pointer in a MotionEvent, in surface pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pointer {
+    pub id: i32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Guest-facing single-pointer event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GuestEvent {
+    Began(f32, f32),
+    Moved(f32, f32),
+    Ended(f32, f32),
+    Cancelled,
+}
+
+/// Follows the first finger down until it lifts; other fingers are ignored,
+/// and a second finger never becomes primary mid-gesture.
+#[derive(Debug, Default)]
+pub struct PointerTracker {
+    primary: Option<i32>,
+}
+
+impl PointerTracker {
+    pub fn primary(&self) -> Option<i32> {
+        self.primary
+    }
+
+    /// `pointers` is every pointer in the event; `acting` is the id of the
+    /// pointer that changed for Down/PointerDown/PointerUp (ignored otherwise).
+    pub fn feed(
+        &mut self,
+        action: Action,
+        acting: i32,
+        pointers: &[Pointer],
+        map: &TouchMapper,
+    ) -> Option<GuestEvent> {
+        let find = |id: i32| pointers.iter().find(|p| p.id == id).copied();
+        match action {
+            Action::Cancel => self.primary.take().map(|_| GuestEvent::Cancelled),
+            Action::Down | Action::PointerDown => {
+                if self.primary.is_some() {
+                    return None;
+                }
+                let p = find(acting)?;
+                let (x, y) = map.map(p.x, p.y)?;
+                self.primary = Some(p.id);
+                Some(GuestEvent::Began(x, y))
+            }
+            Action::Move => {
+                let p = find(self.primary?)?;
+                // Dragged onto a letterbox bar: keep the last position.
+                let (x, y) = map.map(p.x, p.y)?;
+                Some(GuestEvent::Moved(x, y))
+            }
+            Action::PointerUp | Action::Up => {
+                if self.primary != Some(acting) {
+                    return None;
+                }
+                self.primary = None;
+                // Lift position may be outside the content; clamp into it.
+                let p = find(acting)?;
+                let (cx, cy, cw, ch) = map.content;
+                let e = 1e-3;
+                let q = map.map(p.x.clamp(cx, cx + cw - e), p.y.clamp(cy, cy + ch - e))?;
+                Some(GuestEvent::Ended(q.0, q.1))
+            }
+        }
     }
 }
 
@@ -238,5 +437,132 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    fn portrait() -> TouchMapper {
+        // 1080x2340 surface, 100px top cutout, 390x844 guest at 2.5 px/pt.
+        TouchMapper::with_scale(
+            (1080.0, 2340.0),
+            Insets {
+                top: 100.0,
+                ..Default::default()
+            },
+            (390.0, 844.0),
+            2.5,
+            Rotation::R0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn portrait_cutout_offset_and_scale() {
+        let m = portrait();
+        // content 975x2110 centred in 1080x2240 area: x0=52.5, y0=100+65=165
+        assert_eq!(m.map(52.5, 165.0), Some((0.0, 0.0)));
+        let p = m.map(52.5 + 250.0, 165.0 + 500.0).unwrap();
+        assert!(
+            (p.0 - 100.0).abs() < 1e-3 && (p.1 - 200.0).abs() < 1e-3,
+            "{p:?}"
+        );
+        assert_eq!(m.map(10.0, 1000.0), None); // pillar bar
+        assert_eq!(m.map(500.0, 120.0), None); // cutout / letterbox
+    }
+
+    #[test]
+    fn landscape_rotations_exact() {
+        let insets = Insets::default();
+        // 2000x1000 surface, guest 400x800 pt rotated: content 800x400 pt-ish, fit scale 1.25
+        let m90 =
+            TouchMapper::fit((2000.0, 1000.0), insets, (400.0, 800.0), Rotation::R90).unwrap();
+        // fit scale = min(2000/800, 1000/400)=2.5 -> content 2000x1000 at origin
+        // surface bottom-left is guest bottom-right for a clockwise quarter turn
+        let bl = m90.map(0.0, 999.99).unwrap();
+        assert_eq!((bl.0.round(), bl.1.round()), (400.0, 800.0));
+        assert_eq!(m90.map(1000.0, 500.0), Some((200.0, 400.0)));
+        // surface top-left maps to guest bottom-left corner for R90
+        let tl = m90.map(0.0, 0.0).unwrap();
+        assert_eq!((tl.0, tl.1), (0.0, 800.0 - 0.0));
+        let m270 =
+            TouchMapper::fit((2000.0, 1000.0), insets, (400.0, 800.0), Rotation::R270).unwrap();
+        assert_eq!(m270.map(0.0, 0.0), Some((400.0, 0.0)));
+        let m180 =
+            TouchMapper::fit((1000.0, 2000.0), insets, (400.0, 800.0), Rotation::R180).unwrap();
+        assert_eq!(m180.map(250.0, 500.0), Some((300.0, 600.0)));
+    }
+
+    #[test]
+    fn multitouch_primary_only_and_cancel() {
+        let m = portrait();
+        let mut t = PointerTracker::default();
+        let a = Pointer {
+            id: 7,
+            x: 52.5,
+            y: 165.0,
+        };
+        let b = Pointer {
+            id: 9,
+            x: 302.5,
+            y: 665.0,
+        };
+        assert_eq!(
+            t.feed(Action::Down, 7, &[a], &m),
+            Some(GuestEvent::Began(0.0, 0.0))
+        );
+        assert_eq!(t.feed(Action::PointerDown, 9, &[a, b], &m), None);
+        assert_eq!(
+            t.feed(Action::Move, 0, &[a, b], &m),
+            Some(GuestEvent::Moved(0.0, 0.0))
+        );
+        // secondary lifting does not end the gesture
+        assert_eq!(t.feed(Action::PointerUp, 9, &[a, b], &m), None);
+        assert_eq!(t.primary(), Some(7));
+        // primary lifts while another is down: end, no promotion
+        assert_eq!(
+            t.feed(Action::PointerUp, 7, &[a, b], &m),
+            Some(GuestEvent::Ended(0.0, 0.0))
+        );
+        assert_eq!(t.feed(Action::Move, 0, &[b], &m), None);
+        // cancel
+        t.feed(Action::Down, 9, &[b], &m);
+        assert_eq!(
+            t.feed(Action::Cancel, 0, &[b], &m),
+            Some(GuestEvent::Cancelled)
+        );
+        assert_eq!(t.feed(Action::Cancel, 0, &[b], &m), None);
+        assert_eq!(t.feed(Action::Up, 9, &[b], &m), None);
+    }
+
+    #[test]
+    fn up_in_letterbox_is_clamped_not_dropped() {
+        let m = portrait();
+        let mut t = PointerTracker::default();
+        let a = Pointer {
+            id: 1,
+            x: 302.5,
+            y: 665.0,
+        };
+        t.feed(Action::Down, 1, &[a], &m);
+        let off = Pointer {
+            id: 1,
+            x: 5.0,
+            y: 665.0,
+        };
+        assert_eq!(t.feed(Action::Move, 0, &[off], &m), None);
+        match t.feed(Action::Up, 1, &[off], &m) {
+            Some(GuestEvent::Ended(x, y)) => assert!(x.abs() < 0.01 && (y - 200.0).abs() < 0.01),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn gesture_cancel_only_when_press_live() {
+        let mut g = Gesture::default();
+        g.feed(Sample::Down(1.0, 1.0));
+        assert_eq!(g.cancel(), Some(Effect::Cancel));
+        assert_eq!(g.cancel(), None);
+        g.feed(Sample::Down(1.0, 1.0));
+        g.feed(Sample::Move(1.0, 40.0));
+        assert_eq!(g.cancel(), None);
+        assert!(!g.active());
     }
 }

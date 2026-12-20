@@ -7,6 +7,8 @@
 mod appdata;
 mod audio;
 mod display;
+#[allow(dead_code)]
+mod gestures;
 mod guest;
 mod intent;
 mod launcher_ui;

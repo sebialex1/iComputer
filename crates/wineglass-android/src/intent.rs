@@ -351,6 +351,94 @@ pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nati
     KEYBOARD_DISMISSED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Keys the text-diff channel cannot express: Return and Backspace on an empty
+/// field change nothing in the field text, so they arrive as separate events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardKey {
+    Return,
+    Backspace,
+    /// Any other hardware key, as the Android `KeyEvent` key code.
+    Other(i32),
+}
+
+static KEYBOARD_KEYS: Mutex<Vec<KeyboardKey>> = Mutex::new(Vec::new());
+
+/// Takes Return/Backspace/hardware keys since the last frame, oldest first.
+pub fn take_keyboard_keys() -> Vec<KeyboardKey> {
+    match KEYBOARD_KEYS.lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn push_key(key: KeyboardKey) {
+    if let Ok(mut queue) = KEYBOARD_KEYS.lock() {
+        // Bounded: a stuck key repeat must not grow memory while the guest is busy.
+        if queue.len() < 256 {
+            queue.push(key);
+        }
+    }
+}
+
+/// Android `KeyEvent` codes for the keys with dedicated variants.
+pub fn key_from_android(key_code: i32) -> KeyboardKey {
+    match key_code {
+        66 | 160 => KeyboardKey::Return, // KEYCODE_ENTER, KEYCODE_NUMPAD_ENTER
+        67 => KeyboardKey::Backspace,    // KEYCODE_DEL
+        other => KeyboardKey::Other(other),
+    }
+}
+
+/// Called by `WineglassActivity` for a key the text field did not consume
+/// (hardware keyboard, Return action, Backspace on an empty field).
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardKey(
+    _env: JNIEnv,
+    _this: JObject,
+    key_code: jni::sys::jint,
+) {
+    push_key(key_from_android(key_code));
+}
+
+/// Keyboard kind the guest asked for, as the `InputKeyboardHints` constants.
+/// 0 = default text. Read by Java through `nativeKeyboardHint` when it shows the field.
+static KEYBOARD_HINT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Records the guest's keyboard type (UIKeyboardType raw value) for the next show.
+pub fn set_keyboard_hint(ui_keyboard_type: i32, secure: bool) {
+    let hint = if secure { 100 } else { ui_keyboard_type.clamp(0, 12) };
+    KEYBOARD_HINT.store(hint, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Called by Java just before it shows the keyboard.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sebialex1_wineglass_WineglassActivity_nativeKeyboardHint(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jni::sys::jint {
+    KEYBOARD_HINT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn key_codes_map() {
+        assert_eq!(key_from_android(66), KeyboardKey::Return);
+        assert_eq!(key_from_android(67), KeyboardKey::Backspace);
+        assert_eq!(key_from_android(29), KeyboardKey::Other(29));
+    }
+
+    #[test]
+    fn hint_secure_wins_and_clamps() {
+        set_keyboard_hint(7, true);
+        assert_eq!(KEYBOARD_HINT.load(std::sync::atomic::Ordering::SeqCst), 100);
+        set_keyboard_hint(99, false);
+        assert_eq!(KEYBOARD_HINT.load(std::sync::atomic::Ordering::SeqCst), 12);
+    }
+}
+
 /// Called by `WineglassActivity` when the system keyboard could not be shown or
 /// hidden. It only needs to reach the log.
 #[no_mangle]

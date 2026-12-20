@@ -34,7 +34,35 @@ pub fn clear_color() -> Color {
     CLEAR
 }
 
+/// What to do about a failed swapchain acquire. Kept separate from wgpu types'
+/// side effects so the policy can be unit tested on the desktop.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcquireAction {
+    /// Swapchain is stale (rotation, window replaced): reconfigure, retry next frame.
+    Reconfigure,
+    /// Transient; skip this frame.
+    Skip,
+    /// Device cannot continue; the host must rebuild the GPU.
+    Rebuild,
+}
+
+pub fn classify_acquire_error(error: &SurfaceError) -> AcquireAction {
+    match error {
+        SurfaceError::Lost | SurfaceError::Outdated => AcquireAction::Reconfigure,
+        SurfaceError::Timeout => AcquireAction::Skip,
+        SurfaceError::OutOfMemory => AcquireAction::Rebuild,
+    }
+}
+
+/// Clamps a window size to what the device can allocate; never zero.
+pub fn clamp_extent(width: u32, height: u32, max: u32) -> (u32, u32) {
+    (width.clamp(1, max.max(1)), height.clamp(1, max.max(1)))
+}
+
 pub struct Gpu {
+    /// Set by the driver callback when the device is lost; every texture on it
+    /// is gone, so the host must build a new `Gpu`.
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Kept so a new window can get a surface without a new device: a surface
     /// can only be created from the instance that made it, and its swapchain
     /// only configured with the adapter it was matched against.
@@ -92,6 +120,17 @@ impl Gpu {
             None,
         ))
         .map_err(|e| format!("Vulkan device unavailable: {e}"))?;
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let lost = lost.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                eprintln!("wgpu device lost ({reason:?}): {message}");
+                lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        // The default handler panics, which aborts the whole app on one bad
+        // validation error. Log it instead.
+        device.on_uncaptured_error(Box::new(|error| eprintln!("wgpu error: {error}")));
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -102,8 +141,7 @@ impl Gpu {
             .ok_or("surface reported no texture formats")?;
         // Configure never panics on a surface larger than the device allows.
         let max = device.limits().max_texture_dimension_2d;
-        let width = width.clamp(1, max);
-        let height = height.clamp(1, max);
+        let (width, height) = clamp_extent(width, height, max);
         let present_mode = if caps.present_modes.contains(&PresentMode::Mailbox) {
             PresentMode::Mailbox
         } else {
@@ -123,6 +161,7 @@ impl Gpu {
         let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
         let device = std::sync::Arc::new(device);
         Ok(Self {
+            lost,
             instance,
             adapter,
             surface: Some(surface),
@@ -131,6 +170,17 @@ impl Gpu {
             config,
             renderer,
         })
+    }
+
+    /// Whether the driver reported the device lost (or it ran out of memory).
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets the driver release resources that finished work no longer needs.
+    /// Called on pause and low-memory signals.
+    pub fn trim(&self) {
+        self.device.poll(wgpu::Maintain::Poll);
     }
 
     /// Whether a window surface is currently attached.
@@ -182,8 +232,7 @@ impl Gpu {
             self.config.alpha_mode = first;
         }
         let max = self.device.limits().max_texture_dimension_2d;
-        self.config.width = width.clamp(1, max);
-        self.config.height = height.clamp(1, max);
+        (self.config.width, self.config.height) = clamp_extent(width, height, max);
         surface.configure(&self.device, &self.config);
         // Assigning drops the old surface, and with it the swapchain for the
         // window Android already destroyed.
@@ -215,8 +264,7 @@ impl Gpu {
     /// supports so a rotation cannot configure an impossible surface.
     pub fn resize(&mut self, width: u32, height: u32) {
         let max = self.device.limits().max_texture_dimension_2d;
-        let width = width.clamp(1, max);
-        let height = height.clamp(1, max);
+        let (width, height) = clamp_extent(width, height, max);
         if width == self.config.width && height == self.config.height {
             return;
         }
@@ -228,25 +276,40 @@ impl Gpu {
     }
 
     pub fn paint(&mut self, ctx: &egui::Context, output: egui::FullOutput) -> Result<(), String> {
-        let Some(surface) = self.surface.as_ref() else {
-            // No window to present to; the guest keeps running and the next
-            // window presents whatever frame is current by then.
-            return Ok(());
-        };
-        let frame = match surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(SurfaceError::Lost | SurfaceError::Outdated) => {
-                surface.configure(&self.device, &self.config);
-                return Err("surface reconfigured".into());
-            }
-            Err(SurfaceError::Timeout) => return Err("surface timeout".into()),
-            Err(e) => return Err(format!("surface error: {e}")),
-        };
-        let view = frame.texture.create_view(&TextureViewDescriptor::default());
+        // egui sends each texture (font atlas, icons) exactly once, so the
+        // upload must happen even when this frame cannot be presented;
+        // otherwise a lost swapchain or a missing window drops the atlas for
+        // good and every later frame is blank.
         for (id, delta) in &output.textures_delta.set {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
         }
+        let Some(surface) = self.surface.as_ref() else {
+            for id in output.textures_delta.free {
+                self.renderer.free_texture(&id);
+            }
+            return Ok(());
+        };
+        let frame = match surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(error) => {
+                for id in &output.textures_delta.free {
+                    self.renderer.free_texture(id);
+                }
+                return match classify_acquire_error(&error) {
+                    AcquireAction::Reconfigure => {
+                        surface.configure(&self.device, &self.config);
+                        Err("surface reconfigured".into())
+                    }
+                    AcquireAction::Skip => Err("surface timeout".into()),
+                    AcquireAction::Rebuild => {
+                        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Err(format!("surface error: {error}"))
+                    }
+                };
+            }
+        };
+        let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let pixels_per_point = output.pixels_per_point;
         let shapes = ctx.tessellate(output.shapes, pixels_per_point);
         let descriptor = ScreenDescriptor {
@@ -289,5 +352,29 @@ impl Gpu {
             self.renderer.free_texture(&id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_swapchain_reconfigures() {
+        assert_eq!(classify_acquire_error(&SurfaceError::Lost), AcquireAction::Reconfigure);
+        assert_eq!(classify_acquire_error(&SurfaceError::Outdated), AcquireAction::Reconfigure);
+    }
+
+    #[test]
+    fn timeout_skips_and_oom_rebuilds() {
+        assert_eq!(classify_acquire_error(&SurfaceError::Timeout), AcquireAction::Skip);
+        assert_eq!(classify_acquire_error(&SurfaceError::OutOfMemory), AcquireAction::Rebuild);
+    }
+
+    #[test]
+    fn extent_is_never_zero_or_over_limit() {
+        assert_eq!(clamp_extent(0, 0, 4096), (1, 1));
+        assert_eq!(clamp_extent(1080, 2340, 2048), (1080, 2048));
+        assert_eq!(clamp_extent(5000, 10, 0), (1, 1));
     }
 }

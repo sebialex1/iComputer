@@ -447,7 +447,7 @@ impl LauncherUi {
                     settings = true;
                 }
                 ui.add_space(8.0);
-                if theme::icon_button(ui, theme::Glyph::Plus, &p, "Import an IPA").clicked() {
+                if theme::pill(ui, "Import", &p, true).clicked() {
                     import = true;
                 }
             });
@@ -575,8 +575,8 @@ impl LauncherUi {
         theme::app_icon(ui, icon_rect, texture.as_ref(), &item.name, p);
         // Measured against the cell, so a long name is shortened with an
         // ellipsis instead of being clipped by the screen edge.
-        let font = FontId::proportional(12.5);
-        let label = theme::elide_to(ui, &item.name, font.clone(), cell_width - 7.0);
+        let font = FontId::proportional(12.0);
+        let label = theme::elide_to(ui, &item.name, font.clone(), cell_width - 2.0);
         ui.painter().text(
             pos2(rect.center().x, rect.bottom() - 11.0),
             Align2::CENTER_CENTER,
@@ -863,7 +863,7 @@ impl LauncherUi {
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&text).monospace().size(11.0).color(p.muted),
+                                RichText::new(&text).monospace().size(11.0).color(p.text),
                             )
                             .wrap(),
                         );

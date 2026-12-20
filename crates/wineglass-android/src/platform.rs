@@ -33,6 +33,7 @@ enum Lifecycle {
     Redraw,
     Resume,
     Pause,
+    LowMemory,
     Destroy,
     Input,
 }
@@ -61,6 +62,12 @@ pub struct Host {
 struct GuestView {
     shell: EmbeddedShell,
     session: GuestSession,
+}
+
+/// How long the event loop sleeps: a frame while a window exists, a slow tick
+/// while backgrounded so the thread is not woken for nothing.
+pub(crate) fn idle_timeout(has_surface: bool) -> Duration {
+    Duration::from_millis(if has_surface { 16 } else { 250 })
 }
 
 pub fn run(app: AndroidApp) {
@@ -110,9 +117,12 @@ impl Host {
     fn pump(&mut self) {
         while !self.destroyed {
             let mut work = Vec::new();
+            // Nothing can be presented without a window, so stop waking 60
+            // times a second while the app is in the background.
+            let poll_timeout = idle_timeout(self.gpu.as_ref().is_some_and(|g| g.has_surface()));
             {
                 let app = &self.app;
-                app.poll_events(Some(Duration::from_millis(16)), |event| {
+                app.poll_events(Some(poll_timeout), |event| {
                     if let PollEvent::Main(event) = event {
                         match event {
                             MainEvent::InitWindow { .. } => work.push(Lifecycle::WindowCreated),
@@ -129,6 +139,7 @@ impl Host {
                             MainEvent::RedrawNeeded { .. } => work.push(Lifecycle::Redraw),
                             MainEvent::Resume { .. } => work.push(Lifecycle::Resume),
                             MainEvent::Pause => work.push(Lifecycle::Pause),
+                            MainEvent::LowMemory => work.push(Lifecycle::LowMemory),
                             MainEvent::Destroy => work.push(Lifecycle::Destroy),
                             MainEvent::InputAvailable => work.push(Lifecycle::Input),
                             _ => {}
@@ -185,7 +196,18 @@ impl Host {
                 }
                 self.dirty = true;
             }
-            Lifecycle::Pause => wlog!(self.log, "activity paused"),
+            Lifecycle::Pause => {
+                wlog!(self.log, "activity paused");
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.trim();
+                }
+            }
+            Lifecycle::LowMemory => {
+                wlog!(self.log, "low memory signal, trimming gpu resources");
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.trim();
+                }
+            }
             Lifecycle::Destroy => {
                 self.shutdown();
                 self.destroyed = true;
@@ -224,6 +246,10 @@ impl Host {
                     gpu.config.format
                 );
                 self.gpu = Some(gpu);
+                if self.guest.is_some() {
+                    // The guest shell's textures were on the old renderer.
+                    self.leave_guest("renderer rebuilt");
+                }
                 // A new renderer means the icon textures it had uploaded are
                 // gone, so let the launcher upload them again on the next frame.
                 self.launcher.forget_textures();
@@ -385,6 +411,16 @@ impl Host {
                 wlog!(self.log, "surface size {:?} -> {live:?}", gpu.size());
                 gpu.resize(live[0], live[1]);
             }
+        }
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            wlog!(self.log, "gpu device lost, rebuilding");
+            self.gpu = None;
+            // The guest's textures lived on the lost device and its shell
+            // cannot re-upload them, so end the session cleanly.
+            if self.guest.is_some() {
+                self.leave_guest("gpu device lost");
+            }
+            self.create_surface();
         }
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -638,4 +674,14 @@ fn launch_failure_reason(error: &str) -> String {
     }
     // Keep the last clause of chained context: it names the actual failure.
     error.rsplit(": ").next().unwrap_or(error).to_string()
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn backgrounded_loop_sleeps_longer() {
+        assert!(idle_timeout(false) > idle_timeout(true) * 4);
+    }
 }

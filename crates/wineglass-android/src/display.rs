@@ -111,3 +111,113 @@ pub fn set_orientation(app: &AndroidApp, orientation: LaunchOrientation) -> Resu
         Ok(())
     })
 }
+
+/// Integer pixel rectangle inside a surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FitRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Aspect-fits a `content` sized picture into a `surface`, centred, with the
+/// remaining space left as bars. `inset` is the (left, top, right, bottom)
+/// unsafe margin in surface pixels (for example a display cutout the window
+/// was not allowed to extend into); the picture is fitted into the area
+/// inside it. Degenerate sizes give an empty rectangle instead of dividing by
+/// zero.
+pub fn fit_viewport(surface: (u32, u32), content: (u32, u32), inset: (u32, u32, u32, u32)) -> FitRect {
+    let (sw, sh) = surface;
+    let (l, t, r, b) = inset;
+    let aw = sw.saturating_sub(l.saturating_add(r));
+    let ah = sh.saturating_sub(t.saturating_add(b));
+    let (cw, ch) = content;
+    if aw == 0 || ah == 0 || cw == 0 || ch == 0 {
+        return FitRect { x: l.min(sw), y: t.min(sh), width: 0, height: 0 };
+    }
+    // Compare cw/ch against aw/ah in integers: wider content is width-bound.
+    let (w, h) = if (cw as u64) * (ah as u64) >= (ch as u64) * (aw as u64) {
+        let h = ((aw as u64) * (ch as u64) / (cw as u64)) as u32;
+        (aw, h.max(1))
+    } else {
+        let w = ((ah as u64) * (cw as u64) / (ch as u64)) as u32;
+        (w.max(1), ah)
+    };
+    FitRect { x: l + (aw - w) / 2, y: t + (ah - h) / 2, width: w, height: h }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: (u32, u32, u32, u32) = (0, 0, 0, 0);
+
+    #[test]
+    fn same_aspect_fills_surface() {
+        let r = fit_viewport((2340, 1080), (2340, 1080), NONE);
+        assert_eq!(r, FitRect { x: 0, y: 0, width: 2340, height: 1080 });
+    }
+
+    #[test]
+    fn landscape_4_3_in_wide_screen_is_pillarboxed_and_centred() {
+        let r = fit_viewport((2340, 1080), (1024, 768), NONE);
+        assert_eq!((r.width, r.height, r.y), (1440, 1080, 0));
+        assert_eq!(r.x, (2340 - 1440) / 2);
+    }
+
+    #[test]
+    fn portrait_content_in_landscape_surface() {
+        let r = fit_viewport((2340, 1080), (750, 1334), NONE);
+        assert_eq!(r.height, 1080);
+        assert_eq!(r.width, 607);
+        assert_eq!(r.x, (2340 - 607) / 2);
+    }
+
+    #[test]
+    fn portrait_surface_letterboxes_landscape_content() {
+        let r = fit_viewport((1080, 2340), (1334, 750), NONE);
+        assert_eq!(r.width, 1080);
+        assert_eq!(r.height, 607);
+        assert_eq!(r.y, (2340 - 607) / 2);
+        assert_eq!(r.x, 0);
+    }
+
+    #[test]
+    fn cutout_inset_shifts_and_shrinks_area() {
+        // Window not extended through an 81px cutout on the left (2259 wide
+        // area inside a 2340 surface): content must stay inside the inset.
+        let r = fit_viewport((2340, 1080), (2340, 1080), (81, 0, 0, 0));
+        assert!(r.x >= 81 && r.x + r.width <= 2340);
+        assert_eq!((r.x, r.width, r.height, r.y), (81, 2259, 1042, 19));
+        // Full-bleed (SHORT_EDGES) means no inset and exact fill.
+        assert_eq!(fit_viewport((2340, 1080), (2340, 1080), NONE).x, 0);
+    }
+
+    #[test]
+    fn symmetric_bars_never_differ_by_more_than_one_pixel() {
+        for (sw, sh, cw, ch) in [(2340, 1080, 4, 3), (2259, 1080, 16, 9), (1081, 2340, 3, 2)] {
+            let r = fit_viewport((sw, sh), (cw, ch), NONE);
+            let left = r.x as i64;
+            let right = (sw - r.x - r.width) as i64;
+            let top = r.y as i64;
+            let bottom = (sh - r.y - r.height) as i64;
+            assert!((left - right).abs() <= 1 && (top - bottom).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn rotation_swaps_axes_consistently() {
+        let a = fit_viewport((2340, 1080), (1024, 768), NONE);
+        let b = fit_viewport((1080, 2340), (768, 1024), NONE);
+        assert_eq!((a.width, a.height), (1440, 1080));
+        assert_eq!((b.width, b.height), (1080, 1440));
+    }
+
+    #[test]
+    fn degenerate_sizes_are_empty_not_panics() {
+        assert_eq!(fit_viewport((0, 0), (10, 10), NONE).width, 0);
+        assert_eq!(fit_viewport((100, 100), (0, 10), NONE).height, 0);
+        assert_eq!(fit_viewport((100, 100), (10, 10), (60, 0, 60, 0)).width, 0);
+    }
+}
