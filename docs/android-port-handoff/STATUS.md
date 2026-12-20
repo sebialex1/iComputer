@@ -347,9 +347,10 @@ only, so on-device verification of the portrait-launch demo bug (T499/T500) is
 still pending an install path. Incoming agent modules await registration in the
 shared lib.rs hubs.## 2026-12-21 wiring pass complete (local, unpushed)
 
-- This pass wired 33 modules into reachable call paths and rejected or blocked
-  the remainder with written reasons; `docs/android-port-handoff/WIRED_LEDGER.md`
-  has one row per decision.
+- This campaign recorded 26 modules WIRED into reachable call paths, 43 PARTIAL
+  (declared and compiled, call site not switched), 36 REJECTED and 4 BLOCKED,
+  each with a written reason; `docs/android-port-handoff/WIRED_LEDGER.md` has one
+  row per decision.
 - Local commits on top of `6c1d71b`: `c718e51`, `bf5a958`, `e145f46`, `9ee6de7`,
   `300a6c2`, `92a5382`, `d78b112`, `337b660`, `ccbf1ec`, `b4894c8`, `6c393dc`,
   `d6e703e` plus this docs commit. Pushed HEAD is still `281745f`.
