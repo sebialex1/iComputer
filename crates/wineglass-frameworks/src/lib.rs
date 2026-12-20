@@ -31,6 +31,7 @@ mod foundation_format;
 mod foundation_http;
 mod foundation_nslock;
 mod foundation_nsrecursivelock;
+mod foundation_nsuserdefaults;
 mod gles;
 mod nsdata_storage;
 mod objc_property;
@@ -317,6 +318,7 @@ pub struct FrameworkState {
     pub guest_classes: HashMap<String, u64>,
     display_links: HashMap<u64, display_link::Link>,
     locks: foundation_nslock::Locks,
+    user_defaults: foundation_nsuserdefaults::UserDefaultsStore,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -352,6 +354,7 @@ impl FrameworkState {
                 );
                 audio_session::register_class(&mut objc);
                 foundation_nslock::register_class(&mut objc);
+                foundation_nsuserdefaults::register_class(&mut objc);
                 objc
             },
             ..Default::default()
@@ -1661,6 +1664,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(result) = foundation_http::class_message(&mut g, &cls_name, &sel_name, a) {
                         return result;
                     }
+                    if let Some(result) = foundation_nsuserdefaults::class_message(
+                        &mut g, &cls_name, &sel_name, a, mem,
+                    ) {
+                        return result;
+                    }
                     match sel_name.as_str() {
                         "alloc" | "new" => {
                             let Some(obj) = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name) else {
@@ -1910,6 +1918,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
 
                 if let Some(result) = foundation_http::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) = foundation_nsuserdefaults::instance_message(
+                    &mut g, receiver, &sel_name, a, mem,
+                ) {
                     return result;
                 }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
