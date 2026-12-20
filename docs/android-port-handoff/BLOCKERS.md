@@ -116,3 +116,26 @@ build environment, using an explicit `WINEGLASS_COMMIT` override when provided.
 The desktop-only preview harness must supply `WINEGLASS_COMMIT=preview` because
 it intentionally compiles the UI module outside the Android crate's Cargo
 package. Without any identity it says `unavailable`, not `not embedded`.
+
+## Resolved 2026-12-20: app closed immediately at launch on a real phone
+
+- Symptom reported by the user: the APK "doesn't even open" on a Galaxy S22
+  running Android 16.
+- Exact error, from logcat on that device: `RustPanic: Error in
+  Surface::configure: Validation Error ... Requested was (1080, 2259), maximum
+  extent for either dimension is 2048.` The process died in the foreground
+  immediately after.
+- Cause: the Android renderer requested `wgpu::Limits::downlevel_defaults()`,
+  capping texture size at 2048, then configured the full-screen surface. wgpu
+  panics on that validation failure and the panic aborts the process.
+- Fix: `crates/wineglass-android/src/renderer.rs` now takes resolution limits
+  from the adapter, clamps the configured size to the device maximum, and
+  returns an error instead of indexing an empty format list.
+- Verified on the same S22: app launches, launcher paints, Import opens the
+  system picker, Settings and the in-app Log screen work, rotation survives.
+  Evidence and screenshots in EVIDENCE.md.
+- Still open from this area: no IPA has been imported on the device, so guest
+  app rendering inside the APK has not been observed on hardware. That is the
+  next real gap, not a startup bug.
+- Dev caveat: debug-profile builds abort earlier, inside `android-activity`'s
+  glue, on a `from_raw_parts` precondition check. Use release for device tests.

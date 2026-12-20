@@ -68,7 +68,13 @@ impl Gpu {
             &DeviceDescriptor {
                 label: Some("wineglass-android"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                // downlevel_defaults caps max_texture_dimension_2d at 2048, which
+                // is smaller than a phone screen in portrait (1080x2259 on an
+                // S22). Configuring the surface then fails validation and wgpu
+                // panics, which aborts the process before anything is drawn.
+                // Take the resolution-dependent limits from the adapter instead.
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             },
             None,
         ))
@@ -79,7 +85,12 @@ impl Gpu {
             .iter()
             .copied()
             .find(TextureFormat::is_srgb)
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("surface reported no texture formats")?;
+        // Configure never panics on a surface larger than the device allows.
+        let max = device.limits().max_texture_dimension_2d;
+        let width = width.clamp(1, max);
+        let height = height.clamp(1, max);
         let present_mode = if caps.present_modes.contains(&PresentMode::Mailbox) {
             PresentMode::Mailbox
         } else {

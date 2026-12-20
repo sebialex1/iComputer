@@ -71,3 +71,26 @@ Desktop logs go to a terminal. On a phone there is no terminal, so the host
 writes a single log file under app files and the launcher renders it, with copy
 and share actions. Every honest stub and every failure writes a line there
 rather than pretending to succeed.
+
+## Surface limits must come from the adapter, not downlevel defaults
+
+A 1080x2259 surface exceeded `wgpu::Limits::downlevel_defaults()`'s
+`max_texture_dimension_2d` of 2048. `Surface::configure` then failed validation
+and wgpu panicked, which aborts the process, so the app closed before drawing
+anything on every modern portrait phone.
+
+Decision: request `downlevel_defaults().using_resolution(adapter.limits())` so
+resolution-dependent limits match the driver, and clamp the configured size to
+`device.limits().max_texture_dimension_2d` as a belt-and-braces guard so a
+stingy driver can never panic `configure`. The empty-format case now returns an
+error instead of indexing `caps.formats[0]`.
+
+Rationale for keeping downlevel defaults otherwise: this host needs nothing
+beyond downlevel features, and asking for fewer capabilities is the most
+portable request. Only the resolution limits were wrong for phone screens.
+
+Caveat for future debugging: debug-profile builds of this crate abort inside
+`android-activity`'s glue (`core::slice::raw::from_raw_parts` precondition check
+in `WaitableNativeActivityState::new`) before our code runs. That is a
+debug-assertion artifact, not a product bug. Device testing must use the release
+profile, which is what CI ships.

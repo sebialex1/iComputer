@@ -109,3 +109,56 @@ a launchable `WineglassActivity`. The APK contained
 
 This proves the older packaging pipeline only. It is not device verification or
 proof of the current UI commit.
+
+## Device evidence: S22 launch fix (2026-12-20)
+
+Device: SM-S901B (Galaxy S22), Android 16, build `BP2A.250605.031.A3`,
+GPU Samsung Xclipse 920, connected over adb, serial `R5CW10M42JP`.
+
+Crash reproduced from the CI-signed arm64 release APK (the build the user
+installed at 17:46):
+
+```
+E RustPanic: Error in Surface::configure: Validation Error
+E RustPanic: Caused by:
+E RustPanic:     `Surface` width and height must be within the maximum supported
+               texture size. Requested was (1080, 2259), maximum extent for
+               either dimension is 2048.
+I ActivityManager: Process io.github.sebialex1.wineglass (pid 12760) has died: fg TOP
+```
+
+Cause: `crates/wineglass-android/src/renderer.rs` requested
+`wgpu::Limits::downlevel_defaults()`, whose `max_texture_dimension_2d` is 2048,
+then configured a 1080x2259 surface. Fix is described in DECISIONS.md.
+
+After the fix, same device, release profile, local APK built from the fixed
+source (`WINEGLASS_ANDROID_SO` packaging path, `scripts/build-apk.sh`):
+
+```
+$ adb install -r wineglass-android-arm64-debug.apk   -> Success
+$ adb shell am start -W -n io.github.sebialex1.wineglass/.WineglassActivity
+Status: ok   TotalTime: 208
+$ adb shell pidof io.github.sebialex1.wineglass      -> 16845  (alive after 8s)
+$ adb logcat -d | grep -i "RustPanic|signal 6|has died"  -> no wineglass match
+```
+
+Interaction checks on the device, all with the app process staying alive:
+
+- Launcher paints: title `Library`, `Import`, settings gear, empty-state text.
+  Screenshot: `agents/device_s22_launcher.png` (1080x2340 device capture).
+- Tapping `Import` opens `com.android.documentsui/...PickActivity` — the SAF
+  picker really starts, confirmed via `dumpsys window mCurrentFocus`, and the app
+  log records `opening the system document picker for an IPA` then
+  `import: file picker cancelled` when dismissed.
+- Settings screen opens from the gear. Screenshot:
+  `agents/device_s22_settings.png`.
+- In-app Log screen renders live log content, with Copy / Share / Refresh /
+  Clear, no terminal involved. Screenshot: `agents/device_s22_log.png`. Lines
+  include `vulkan surface ready 1080x2259 Rgba8UnormSrgb` and the import flow
+  above.
+- Rotation: `user_rotation 1` then back to `0`; pid unchanged (16845) and no
+  panic in logcat.
+
+These are real device captures, not preview renders. They do not show a guest
+app running: no IPA has been imported on the phone yet, so in-APK guest
+rendering remains unproven (see BLOCKERS.md).

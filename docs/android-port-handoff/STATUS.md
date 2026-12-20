@@ -85,3 +85,21 @@ screenshots; do not merge preview images with device claims.
 - The desktop launcher in `crates/wineglass-launcher/src/` was adapted rather
   than modified. The exact UI port boundary and the desktop-only incompatibilities
   are recorded in `agents/launcher_ui.md`.
+
+## 2026-12-20 17:56 — device crash fixed (app opens on S22)
+
+State: `android-port` head is `c7f48e7` plus a working-tree fix in
+`crates/wineglass-android/src/renderer.rs` (uncommitted at time of writing;
+committed immediately after this entry). Verified on a real phone over adb
+(SM-S901B, Android 16, Xclipse 920): the app launches, the launcher paints, the
+Import button opens the system document picker, Settings opens, and the in-app
+Log screen lists real runtime lines including `vulkan surface ready 1080x2259`.
+Rotation to landscape and back keeps the same pid alive.
+
+Where the previous state stopped: the arm64 release APK aborted at launch with
+`Surface::configure` validation error because the device requested limits capped
+`max_texture_dimension_2d` at 2048. See BLOCKERS.md and DECISIONS.md.
+
+Next step if resuming: nothing is known-broken at startup. Remaining gaps are
+listed in BLOCKERS.md — the largest is that no IPA has been imported on a phone,
+so guest-app rendering inside the APK is still unproven.
