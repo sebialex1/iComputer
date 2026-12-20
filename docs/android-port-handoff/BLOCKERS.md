@@ -37,6 +37,29 @@ Exact errors, what was tried, what remains. No vague "stuck" claims.
   render of the same UI code, and state plainly in the final report which claims
   are unverified. Never claim a device test that did not happen.
 
+### Install and runtime behaviour on a real phone are unverified
+
+- No ARM64 device is attached and this x86_64 host cannot load an arm64 library,
+  so nothing after "the APK is correctly built and signed" has been observed:
+  activity start, Vulkan surface creation, launcher rendering on a phone, IPA
+  import through the picker, guest rendering, touch into a guest, and AAudio.
+- The final report must say this plainly. The APK and artifact are proven; the
+  runtime is not.
+
+### Honest stubs and omissions in the launcher
+
+- Per-app "Clear data" only logs and shows a notice; deleting guest data needs a
+  host API that does not exist yet.
+- The About screen cannot show a commit SHA: the crate has no `build.rs` and no
+  compile-time SHA plumbing. It uses `option_env!("WINEGLASS_COMMIT")`, so CI or
+  a build script can supply one later without hardcoding a stale hash.
+- The runtime settings panel (display scale/fit/rotation, audio, input,
+  performance, compatibility, storage) is not shipped, because no launcher-scoped
+  control can reach the renderer or guest without new host actions. Listed with a
+  plan per control in the launcher stream's report rather than faked.
+- "Add folder" and "Remove folder" are not shipped: `intent.rs` exposes only a
+  file picker, and the pair was dropped rather than shipping half of it.
+
 ### Device test is unverified for the Java SAF path
 
 - The Java compiles against `android-34/android.jar`, the JNI symbols are in the

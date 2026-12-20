@@ -3,7 +3,7 @@
 One section per work stream. File ownership is exclusive: no two streams edit the
 same files. The orchestrator integrates and runs final verification.
 
-## launcher_ui — running
+## launcher_ui — reported
 
 Owns: `crates/wineglass-android/src/launcher_ui.rs`,
 `crates/wineglass-android/src/launcher/**`.
@@ -15,9 +15,17 @@ counts, no duplicated buttons, folders grouped by source, settings gear always
 reachable, import action obvious. All actions must work or be honestly stubbed
 with a log line.
 
-Result: pending.
+Result: reported. Ported the desktop launcher's library, icon (including Apple
+CgBI PNG decode), log tail and preference logic rather than reinventing it;
+rewrote the UI for touch with the desktop blockers cited per line (no keyboard
+TextEdit, no hover menus, no native file dialogs). Verified: crate compiles and
+links for arm64, 8 logic tests pass in a desktop harness, and the UI renders
+offscreen from the real code with real IPA bundles (previews in `agents/`).
+Reported honestly as not done: device behaviour of clipboard/share, per-app
+"clear data" (logs and shows a notice, no host API yet), commit SHA in About
+(no build script), and a runtime settings panel it declined to fake.
 
-## guest_runtime — running
+## guest_runtime — reported
 
 Owns: `crates/wineglass-android/src/guest.rs`,
 `crates/wineglass-android/src/audio.rs`,
@@ -29,8 +37,14 @@ frames through `FrameMailbox` into `EmbeddedShell`, route the surface pointer
 sink to guest touch input, and provide an AAudio sink without changing Windows
 behaviour.
 
-Result: pending. This stream introduced the `-laaudio` link requirement, which
-is why every build must pass `-P 26`.
+Result: reported. Ported the CLI's full guest sequence (bundle validation,
+Mach-O parse, stub installation, classlist indexing, initialisation, run, then a
+worker producing frames and consuming touch), added the AAudio sink and wired
+the audio bridge's Android arm. Verified: debug build links, `libaaudio.so`
+appears as a needed library, AAudio entry points resolve at link time, and the
+audio module type-checks under `--release`. Not verified: AAudio has never been
+executed — no device — and is gated off by default. This stream is why every
+build must pass `-P 26`.
 
 ## android_build — running
 
@@ -42,7 +56,10 @@ Task: build the APK without Gradle (aapt2, zipalign, apksigner), package
 Actions workflow that uploads the APK as artifact `Wineglass-Android-arm64` on
 push to `android-port` and on `workflow_dispatch`.
 
-Result: pending. Outstanding requirement given to this stream: the manifest must
+Result: reported. Built the APK without Gradle (cross-compile, javac+d8,
+aapt2, zipalign, apksigner, then self-verification of signature and badging),
+plus the CI workflow and docs. Verified locally end to end and in CI. Delivered
+the manifest requirement exactly:
 move to `android:hasCode="true"` with activity
 `io.github.sebialex1.wineglass.WineglassActivity` and compile
 `packaging/java/**` into `classes.dex`, because the SAF Java shim needs it.
