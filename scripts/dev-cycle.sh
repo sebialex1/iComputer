@@ -10,18 +10,28 @@
 #          already trusts, so `adb install -r` keeps the app's data: imported
 #          IPAs, containers and saves survive.
 #
+#   hot    Build only the engine library, push it to the app's external files
+#          directory, and restart the activity. The stable shell verifies the
+#          payload's SHA-256 sidecar, loads it from a memfd, and falls back to
+#          the bundled engine on any mismatch. No APK reinstall, no uninstall,
+#          app data preserved. Requires a shell APK (post-split) installed.
+#   hot-rollback
+#          Restore the previous hot payload (if any) and restart.
+#
 #   local  Build the library on this machine and repack the installed APK around
 #          it. Much faster, but it needs the APK's signing key to be this
 #          machine's debug key. When the installed app was signed elsewhere the
 #          script stops and says so instead of silently asking for an uninstall,
 #          because an uninstall deletes every imported IPA and container.
 #
-# Why there is no true hot swap: the manifest names libwineglass_android.so as
-# the NativeActivity library, so the platform loads it from the APK's lib
-# directory at activity start. That directory is not writable by the app, and
-# Android 10 and later refuse to dlopen a library from the app's data directory
-# for modern target SDKs. Replacing native code therefore means replacing the
-# APK, and replacing the APK means installing it.
+# Hot swap architecture: the APK's libwineglass_android.so is a tiny stable
+# shell (packaging/shell.cpp). It verifies a payload in the app-specific
+# external files dir (ENABLE_HOT marker + SHA-256 sidecar), loads it from a
+# sealed memfd via android_dlopen_ext, checks its ABI version, registers the
+# activity natives, and forwards ANativeActivity_onCreate to the engine
+# (libwineglass_engine.so). Any failure falls back to the bundled engine in
+# the APK. The shell must still be installed once (via ci mode, preserving
+# data and signer); after that, `hot` iterates without touching the APK.
 #
 # Usage:
 #   scripts/dev-cycle.sh ci            push, build, download, install, launch
@@ -232,6 +242,70 @@ EOF
     launch
 }
 
+mode_hot() {
+    local serial
+    serial=$(device)
+    local started=$SECONDS
+    local abi_dir=debug
+    [ "$PROFILE" = release ] && abi_dir=release
+    local marker="hot-$(date +%s)"
+    log "building engine payload (WINEGLASS_COMMIT=$marker, profile=$PROFILE)"
+    (
+        cd crates/wineglass-android &&
+            WINEGLASS_COMMIT="$marker" ANDROID_NDK_HOME="$NDK" cargo ndk -t arm64-v8a -P 26 build \
+                $( [ "$PROFILE" = release ] || printf -- '--profile %s' "$PROFILE" ) --locked
+    )
+    local so=crates/wineglass-android/target/aarch64-linux-android/$abi_dir/libwineglass_android.so
+    [ -f "$so" ] || die "no engine library at $so"
+    local sha
+    sha=$(sha256sum "$so" | cut -d' ' -f1)
+    log "payload sha256=$sha ($(stat -c %s "$so") bytes)"
+    local ext="/sdcard/Android/data/$PACKAGE/files/payload"
+    adb -s "$serial" shell mkdir -p "$ext"
+    # Keep the previous payload for one-command rollback.
+    adb -s "$serial" shell "cp $ext/libwineglass_engine.so $ext/libwineglass_engine.prev.so 2>/dev/null; cp $ext/libwineglass_engine.so.sha256 $ext/libwineglass_engine.prev.so.sha256 2>/dev/null; true"
+    local stage
+    stage=$(mktemp -d)
+    cp "$so" "$stage/libwineglass_engine.so"
+    printf '%s\n' "$sha" >"$stage/libwineglass_engine.so.sha256"
+    : >"$stage/ENABLE_HOT"
+    adb -s "$serial" push "$stage/libwineglass_engine.so" "$ext/libwineglass_engine.so" >/dev/null
+    adb -s "$serial" push "$stage/libwineglass_engine.so.sha256" "$ext/libwineglass_engine.so.sha256" >/dev/null
+    adb -s "$serial" push "$stage/ENABLE_HOT" "$ext/ENABLE_HOT" >/dev/null
+    rm -rf "$stage"
+    log "restarting $PACKAGE"
+    adb -s "$serial" shell am force-stop "$PACKAGE"
+    launch
+    local tries=0 ok=0
+    while [ "$tries" -lt 15 ]; do
+        if adb -s "$serial" logcat -d -s WineglassShell:* 2>/dev/null | grep -qF "sha256=$sha"; then
+            ok=1
+            break
+        fi
+        sleep 2
+        tries=$((tries + 1))
+    done
+    if [ "$ok" != 1 ]; then
+        log "hot payload did not come up; rolling back"
+        adb -s "$serial" shell "cp $ext/libwineglass_engine.prev.so $ext/libwineglass_engine.so 2>/dev/null; cp $ext/libwineglass_engine.prev.so.sha256 $ext/libwineglass_engine.so.sha256 2>/dev/null; true"
+        adb -s "$serial" shell am force-stop "$PACKAGE"
+        launch
+        die "hot swap failed verification (previous payload restored if present); see: adb logcat -d -s WineglassShell:*"
+    fi
+    log "hot engine live: sha256=$sha build=$marker in $((SECONDS - started))s (no APK reinstall, data preserved)"
+}
+
+mode_hot_rollback() {
+    local serial
+    serial=$(device)
+    local ext="/sdcard/Android/data/$PACKAGE/files/payload"
+    adb -s "$serial" shell "cp $ext/libwineglass_engine.prev.so $ext/libwineglass_engine.so && cp $ext/libwineglass_engine.prev.so.sha256 $ext/libwineglass_engine.so.sha256" \
+        || die "no previous hot payload to roll back to"
+    adb -s "$serial" shell am force-stop "$PACKAGE"
+    launch
+    log "rolled back to previous hot payload; see: adb logcat -d -s WineglassShell:*"
+}
+
 mode_status() {
     local path tmp
     path=$(adb -s "$(device)" shell pm path "$PACKAGE" | sed 's/package://' | tr -d '\r' | head -1)
@@ -246,6 +320,8 @@ mode_status() {
 
 case "${1:-ci}" in
     ci) mode_ci "${2:-}" ;;
+    hot) mode_hot ;;
+    hot-rollback) mode_hot_rollback ;;
     local) mode_local ;;
     install) install "$2"; launch ;;
     status) mode_status ;;

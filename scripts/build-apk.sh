@@ -38,6 +38,7 @@ JAVA_DIR="$PACKAGING_DIR/java"
 APP_PACKAGE="io.github.sebialex1.wineglass"
 APP_ACTIVITY="$APP_PACKAGE.WineglassActivity"
 LIB_NAME="libwineglass_android.so"
+ENGINE_NAME="libwineglass_engine.so"
 ABI="arm64-v8a"
 MIN_SDK=26
 TARGET_SDK=34
@@ -154,7 +155,7 @@ fi
 # unstripped library is kept as $BUILD_DIR/$LIB_NAME.unstripped for
 # symbolizing tombstones. WINEGLASS_NO_STRIP=1 packages the library as built.
 mkdir -p "$BUILD_DIR"
-UNSTRIPPED="$BUILD_DIR/$LIB_NAME.unstripped"
+UNSTRIPPED="$BUILD_DIR/$ENGINE_NAME.unstripped"
 cp "$SO" "$UNSTRIPPED"
 if [ "${WINEGLASS_NO_STRIP:-0}" != "1" ]; then
     STRIP_TOOL=""
@@ -163,7 +164,7 @@ if [ "${WINEGLASS_NO_STRIP:-0}" != "1" ]; then
     fi
     [ -n "$STRIP_TOOL" ] || STRIP_TOOL=$(command -v llvm-strip || true)
     if [ -n "$STRIP_TOOL" ]; then
-        STRIPPED="$BUILD_DIR/$LIB_NAME"
+        STRIPPED="$BUILD_DIR/$ENGINE_NAME"
         "$STRIP_TOOL" --strip-unneeded "$SO" -o "$STRIPPED"
         log "Stripped $LIB_NAME: $(stat -c %s "$SO") -> $(stat -c %s "$STRIPPED") bytes"
         SO="$STRIPPED"
@@ -171,6 +172,19 @@ if [ "${WINEGLASS_NO_STRIP:-0}" != "1" ]; then
         log "llvm-strip not found; packaging the unstripped library"
     fi
 fi
+
+# --- 1b. Build the stable shell library -------------------------------------
+# The shell (packaging/shell.cpp) is the only native code loaded from the APK
+# lib directory by name. It verifies and loads the engine payload (hot) or the
+# bundled engine below, registers the activity natives, and forwards
+# ANativeActivity_onCreate. Shell changes are rare; engine changes hot-swap.
+
+SHELL_CXX=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android"${MIN_SDK}"-clang++ 2>/dev/null | head -n1 || true)
+[ -n "$SHELL_CXX" ] && [ -x "$SHELL_CXX" ] || die "aarch64 clang++ for API $MIN_SDK not found under $NDK"
+SHELL_SO="$BUILD_DIR/$LIB_NAME"
+log "Building shell $LIB_NAME from packaging/shell.cpp"
+"$SHELL_CXX" -shared -fPIC -O2 -o "$SHELL_SO" "$PACKAGING_DIR/shell.cpp" -llog -ldl
+[ -f "$SHELL_SO" ] || die "shell build did not produce $SHELL_SO"
 
 # --- 2. Compile the Java activity into classes.dex -------------------------
 
@@ -222,15 +236,16 @@ log "Linking the APK (minSdk $MIN_SDK, targetSdk $TARGET_SDK)"
 
 # --- 4. Add the native library and the dex ---------------------------------
 
-log "Packaging $LIB_NAME and classes.dex"
-cp "$SO" "$STAGE_DIR/lib/$ABI/$LIB_NAME"
-# The library is stored uncompressed so zipalign can page-align it for direct
-# mmap; the dex is deflated, which is all the platform needs.
-python3 - "$UNSIGNED_APK" "$STAGE_DIR/lib/$ABI/$LIB_NAME" "$CLASSES_DEX" "lib/$ABI/$LIB_NAME" <<'PY'
+log "Packaging shell $LIB_NAME, engine $ENGINE_NAME and classes.dex"
+cp "$SO" "$STAGE_DIR/lib/$ABI/$ENGINE_NAME"
+cp "$SHELL_SO" "$STAGE_DIR/lib/$ABI/$LIB_NAME"
+# The libraries are stored uncompressed so zipalign can page-align them for
+# direct mmap; the dex is deflated, which is all the platform needs.
+python3 - "$UNSIGNED_APK" "$STAGE_DIR/lib/$ABI/$LIB_NAME" "$STAGE_DIR/lib/$ABI/$ENGINE_NAME" "$CLASSES_DEX" "lib/$ABI/$LIB_NAME" "lib/$ABI/$ENGINE_NAME" <<'PY'
 import sys
 import zipfile
 
-apk_path, library_path, dex_path, library_name = sys.argv[1:5]
+apk_path, shell_path, engine_path, dex_path, shell_name, engine_name = sys.argv[1:7]
 
 
 def add(apk, archive_name, path, compression):
@@ -242,7 +257,8 @@ def add(apk, archive_name, path, compression):
 
 
 with zipfile.ZipFile(apk_path, "a") as apk:
-    add(apk, library_name, library_path, zipfile.ZIP_STORED)
+    add(apk, shell_name, shell_path, zipfile.ZIP_STORED)
+    add(apk, engine_name, engine_path, zipfile.ZIP_STORED)
     add(apk, "classes.dex", dex_path, zipfile.ZIP_DEFLATED)
 PY
 
