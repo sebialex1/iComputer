@@ -8,10 +8,12 @@ use std::process::Command;
 /// a `-dirty` suffix when the revision comes from git.
 ///
 /// Also emits `WINEGLASS_BUILD_ID`: the build's date and time as
-/// `YY-MMDD-HHMM` (10 digits, e.g. `26-1221-1348` for 21 Dec 2026, 13:48),
+/// `YY-MMDD-HHMM` (10 digits, e.g. `26-1221-1348` for 21 Dec 2026, 13:48 UTC),
 /// shown in Settings > About and logged by the shell at startup, so the user
-/// can tell at a glance which build is running on the phone. Resolution is
-/// one minute: builds made within the same minute share an ID.
+/// can tell at a glance which build is running on the phone. The timezone is
+/// locked to UTC on every machine (local, hot and CI builds alike), ignoring
+/// the host `TZ`, so the same build moment always reads the same everywhere.
+/// Resolution is one minute: builds made within the same minute share an ID.
 fn main() {
     println!("cargo:rerun-if-env-changed=WINEGLASS_COMMIT");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
@@ -37,23 +39,13 @@ fn main() {
     );
 }
 
-/// Build date/time as `YY-MMDD-HHMM` (e.g. `26-1221-1348`).
+/// Build date/time as `YY-MMDD-HHMM` (e.g. `26-1221-1348`), always in UTC.
 ///
-/// Prefers the host `date` command so local builds use the machine's local
-/// timezone (CI runners report UTC). Falls back to computing UTC from the
-/// unix time when `date` is missing or its output is not the expected shape.
+/// Deliberately computed here from the unix time instead of shelling out to
+/// `date`: the host timezone (and the `TZ` environment variable) must not
+/// influence the ID, so local, hot and CI builds all use the one locked
+/// timezone regardless of where they are built.
 fn build_timestamp_id() -> String {
-    if let Ok(output) = Command::new("date").arg("+%y-%m%d-%H%M").output() {
-        if output.status.success() {
-            if let Ok(text) = String::from_utf8(output.stdout) {
-                let candidate = text.trim();
-                if is_timestamp_id(candidate) {
-                    return candidate.to_owned();
-                }
-            }
-        }
-    }
-
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|during| during.as_secs() as i64)
@@ -79,17 +71,6 @@ fn build_timestamp_id() -> String {
         tod / 3_600,
         (tod % 3_600) / 60
     )
-}
-
-fn is_timestamp_id(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    bytes.len() == 12
-        && bytes[2] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| index == 2 || index == 7 || byte.is_ascii_digit())
 }
 
 fn git(args: &[&str]) -> Option<String> {

@@ -106,8 +106,9 @@ MB over adb, restart+verify is a few seconds.
 - Engine build-id is the build date/time from `build.rs`
   (`WINEGLASS_BUILD_ID`, `YY-MMDD-HHMM` e.g. `26-1221-1348`), shown in
   Settings > About and logged by the shell at startup, so each build reads
-  differently (one-minute resolution; CI runners report UTC). The shell also
-  logs the full payload SHA-256.
+  differently (one-minute resolution). The timezone is locked to UTC on
+  every machine, ignoring the host `TZ`. The shell also logs the full
+  payload SHA-256.
 - Shell changes (rare) still require a full APK reinstall via `ci`.
 
 ## Exact stop point
