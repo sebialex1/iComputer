@@ -128,7 +128,7 @@ jobs:
             {
               echo "Commit: \`${GITHUB_SHA::12}\`"
               echo
-              ./scripts/apk-size-report.sh "$apk" crates/wineglass-android/target/apk/libwineglass_android.so.unstripped
+              ./scripts/apk-size-report.sh "$apk" crates/wineglass-android/target/apk/libwineglass_engine.so.unstripped
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -145,6 +145,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Wineglass-Android-arm64-symbols
-          path: crates/wineglass-android/target/apk/libwineglass_android.so.unstripped
+          path: crates/wineglass-android/target/apk/libwineglass_engine.so.unstripped
           if-no-files-found: error
           retention-days: 14

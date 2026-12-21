@@ -183,7 +183,12 @@ SHELL_CXX=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android"${MIN
 [ -n "$SHELL_CXX" ] && [ -x "$SHELL_CXX" ] || die "aarch64 clang++ for API $MIN_SDK not found under $NDK"
 SHELL_SO="$BUILD_DIR/$LIB_NAME"
 log "Building shell $LIB_NAME from packaging/shell.cpp"
-"$SHELL_CXX" -shared -fPIC -O2 -o "$SHELL_SO" "$PACKAGING_DIR/shell.cpp" -llog -ldl
+# -static-libstdc++ is load-bearing: the APK does not package libc++_shared.so,
+# and the shell is dlopened by the classloader before anything else can provide
+# it. Without this the activity dies in System.loadLibrary with
+# UnsatisfiedLinkError: library "libc++_shared.so" not found. (The Rust engine
+# needs no such flag; it links no libc++_shared.)
+"$SHELL_CXX" -shared -fPIC -O2 -o "$SHELL_SO" "$PACKAGING_DIR/shell.cpp" -llog -ldl -static-libstdc++
 [ -f "$SHELL_SO" ] || die "shell build did not produce $SHELL_SO"
 
 # --- 2. Compile the Java activity into classes.dex -------------------------
