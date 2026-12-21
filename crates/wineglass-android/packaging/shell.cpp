@@ -73,8 +73,6 @@ struct Sha256 {
                    (uint32_t(m[i * 4 + 2]) << 8) | uint32_t(m[i * 4 + 3]);
         }
         for (int i = 16; i < 64; ++i) {
-            uint32_t s0 = __builtin_bswap32(w[i - 15]);
-            (void)s0;
             uint32_t x = w[i - 15];
             uint32_t s1 = ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3);
             x = w[i - 2];
@@ -96,12 +94,16 @@ struct Sha256 {
         state[4] += e; state[5] += f; state[6] += g; state[7] += h;
     }
 
-    void update(const uint8_t* data, size_t len) {
+    // The input parameter must not be named `data`: it shadows the 64-byte
+    // block buffer, and transform(data) would then hash the caller's buffer
+    // instead of the block. That bug made every multi-block input (i.e. any
+    // real payload) hash wrong while small inputs still passed.
+    void update(const uint8_t* input, size_t len) {
         for (size_t i = 0; i < len; ++i) {
-            this->data[datalen] = data[i];
+            this->data[datalen] = input[i];
             datalen++;
             if (datalen == 64) {
-                transform(data);
+                transform(this->data);
                 bitlen += 512;
                 datalen = 0;
             }
@@ -116,7 +118,7 @@ struct Sha256 {
         } else {
             data[i++] = 0x80;
             while (i < 64) data[i++] = 0x00;
-            transform(data);
+            transform(this->data);
             memset(data, 0, 56);
         }
         bitlen += datalen * 8;
@@ -128,7 +130,7 @@ struct Sha256 {
         data[58] = uint8_t(bitlen >> 40);
         data[57] = uint8_t(bitlen >> 48);
         data[56] = uint8_t(bitlen >> 56);
-        transform(data);
+        transform(this->data);
         for (i = 0; i < 4; ++i) {
             for (uint32_t j = 0; j < 8; ++j) {
                 hash[i + (j * 4)] = uint8_t((state[j] >> (24 - i * 8)) & 0x000000ff);
