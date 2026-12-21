@@ -553,8 +553,6 @@ fn try_full_blit(
         || sampler.chromatic != [0.; 2]
         || sampler.invert_color != [0.; 3]
         || sampler.wrap != [0x812f; 2]
-        || a.filter != 0x2601
-        || b.filter != 0x2601
         || !matches!(blend, None | Some((1, 0) | (1, 0x303) | (0x302, 0x303)))
     {
         return false;
@@ -608,6 +606,25 @@ fn try_full_blit(
         .chain(&b.verts)
         .all(|v| v.uv == std::array::from_fn(|i| if flip[i] { 1. - v.pos[i] } else { v.pos[i] }))
     {
+        return false;
+    }
+    // A one-to-one blit samples texel centers. Row copies preserve bytes
+    // and avoid four bilinear reads and conversions per destination pixel.
+    if [w, h] == [sw, sh] && !flip[0] && matches!(blend, None | Some((1, 0))) {
+        for y in lo[1]..hi[1] {
+            let from = if flip[1] { h - 1 - y } else { y };
+            let row = |y: usize| 4 * (y * w + lo[0])..4 * (y * w + hi[0]);
+            let out = &mut target.rgba[row(h - 1 - y)];
+            out.copy_from_slice(&sampler.texture.rgba[row(from)]);
+            if opaque {
+                for byte in out.iter_mut().skip(3).step_by(4) {
+                    *byte = 255;
+                }
+            }
+        }
+        return true;
+    }
+    if a.filter != 0x2601 || b.filter != 0x2601 {
         return false;
     }
     let axis = |index: usize, n: usize, size: usize, flip: bool| {
@@ -703,6 +720,59 @@ mod tests {
             assert!((a - b).abs() < 1e-6, "{a} != {b}");
         }
         assert_eq!(apply_invert_color(color, [0.; 3]), color);
+    }
+
+    #[test]
+    fn nearest_identity_blit_preserves_scissor_and_row_order() {
+        let source = Texture {
+            size: [3, 2],
+            rgba: (0..24).collect(),
+        };
+        let sampler = Sampler {
+            texture: &source,
+            wrap: [0x812f; 2],
+            min: 0x2600,
+            mag: 0x2600,
+            shock_line: None,
+            chromatic: [0.; 2],
+            invert_color: [0.; 3],
+        };
+        for flip in [false, true] {
+            let quad =
+                [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]].map(|pos| Vertex {
+                    pos,
+                    uv: [pos[0], if flip { 1. - pos[1] } else { pos[1] }],
+                    color: [255; 4],
+                });
+            let mut reference = Texture {
+                size: [3, 2],
+                rgba: vec![0; 24],
+            };
+            let mut fast = reference.clone();
+            for tri in quad.chunks_exact(3) {
+                render(
+                    &mut reference,
+                    false,
+                    tri,
+                    Some(sampler),
+                    None,
+                    Some([1, 0, 2, 2]),
+                    false,
+                )
+                .unwrap();
+            }
+            render(
+                &mut fast,
+                false,
+                &quad,
+                Some(sampler),
+                None,
+                Some([1, 0, 2, 2]),
+                false,
+            )
+            .unwrap();
+            assert_eq!(fast.rgba, reference.rgba);
+        }
     }
 
     #[test]

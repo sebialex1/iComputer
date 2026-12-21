@@ -60,7 +60,7 @@ pub struct Context {
     color_mask: Option<[bool; 4]>,
     cull_face: u32,
     stencil_func: [u32; 3],
-    stencil_op: [u32; 3],
+    stencil_op: Option<[u32; 3]>,
     polygon_offset: [f32; 2],
     depth_clear: Option<f32>,
     stencil_clear: u32,
@@ -182,10 +182,16 @@ impl Context {
         if mask & !0x4500 != 0 {
             return Err(0x500);
         }
+        if self.bound_framebuffer() == 0 && mask & 0x400 != 0 {
+            self.depth.clear_stencil(self.stencil_clear as u8);
+        }
         if self.bound_framebuffer() == 0 && mask & 0x4100 != 0 {
             self.depth.reset();
         }
         if let Some(target) = self.offscreen_target()? {
+            if mask & 0x400 != 0 {
+                target.clear_stencil(self.stencil_clear as u8);
+            }
             if mask & 0x100 != 0 {
                 target.clear_depth();
             }
@@ -550,7 +556,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     "glColorMask" => ctx.color_mask = Some(std::array::from_fn(|i| arg[i] != 0)),
                     "glCullFace" => ctx.cull_face = arg[0],
                     "glStencilFunc" => ctx.stencil_func = [arg[0], arg[1], arg[2]],
-                    "glStencilOp" => ctx.stencil_op = [arg[0], arg[1], arg[2]],
+                    "glStencilOp" => ctx.stencil_op = Some([arg[0], arg[1], arg[2]]),
                     "glPolygonOffset" => {
                         ctx.polygon_offset = std::array::from_fn(|i| f32::from_bits(a.fp[i] as u32))
                     }

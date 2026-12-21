@@ -301,7 +301,11 @@ enum InstructionObservation {
 
 pub type NativeCall = Box<dyn FnMut(u64, &mut CpuState, &mut GuestMemory) -> bool + Send>;
 
+/// Side-effect-free memory reads only. A successful translation reports the
+/// exact number of guest instructions executed. None leaves the CPU untouched.
+pub type NativeBlock = fn(&mut CpuState, &GuestMemory) -> Option<u32>;
 pub struct Machine {
+    pub native_block: Option<(u64, u32, NativeBlock)>,
     /// Optional fast path for verified BL call sites. False executes the guest routine.
     pub native_calls: Option<(Vec<u64>, NativeCall)>,
     pub cpu: CpuState,
@@ -362,6 +366,7 @@ impl Machine {
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             native_calls: None,
+            native_block: None,
             auto_stub: false,
             auto_stub_calls: BTreeMap::new(),
         }
@@ -702,6 +707,16 @@ impl Machine {
             {
                 break;
             }
+            if let Some((entry, bound, run)) = self.native_block {
+                if pc == entry && max_count - done >= bound {
+                    if let Some(n) = run(&mut self.cpu, &self.memory) {
+                        assert!(n > 0 && n <= bound);
+                        self.steps += u64::from(n);
+                        done += n;
+                        continue;
+                    }
+                }
+            }
             let lr = self.cpu.x[30];
             let word = self
                 .memory
@@ -776,11 +791,11 @@ impl Machine {
                 let watchdog_room = if watchdog.is_some() {
                     1024 - (iterations.wrapping_sub(1) & 1023)
                 } else {
-                    64
+                    256
                 };
                 let until = self.next_thread_slice.min(step_limit.unwrap_or(u64::MAX));
                 let count =
-                    u64::from(watchdog_room.min(64)).min(until.saturating_sub(self.steps)) as u32;
+                    u64::from(watchdog_room.min(256)).min(until.saturating_sub(self.steps)) as u32;
                 let done = self.try_unobserved_slice(count)?;
                 if done != 0 {
                     if watchdog.is_some() {
@@ -3528,6 +3543,21 @@ mod tests {
         assert_eq!(fast.cpu.pc, 0x1014);
         assert!(fast.cpu.z);
         assert_eq!(fast.memory.read_bytes(0x2600, 2048).unwrap(), vec![0; 2048]);
+    }
+
+    #[test]
+    fn native_block_respects_slice_budget() {
+        let mut m = machine_with_code(&[0xd503201f, 0xd503201f, 0xd65f03c0], 0x1000);
+        m.native_block = Some((0x1000, 2, |cpu, _| {
+            cpu.x[5] += 1;
+            cpu.pc += 8;
+            Some(2)
+        }));
+        assert_eq!(m.try_unobserved_slice(1).unwrap(), 1);
+        assert_eq!((m.cpu.x[5], m.cpu.pc, m.steps), (0, 0x1004, 1));
+        m.cpu.pc = 0x1000;
+        assert_eq!(m.try_unobserved_slice(2).unwrap(), 2);
+        assert_eq!((m.cpu.x[5], m.cpu.pc, m.steps), (1, 0x1008, 3));
     }
 
     #[test]

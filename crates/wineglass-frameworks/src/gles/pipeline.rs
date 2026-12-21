@@ -294,7 +294,9 @@ impl Pipeline {
             use super::depth::Pass;
             // Keep opacity separate from baked light and per-vertex shadow strength.
             let src = &program.source;
-            material = if src.contains("p.y = min(0.0, -p.y)") {
+            material = if src.contains("vBlur = nearBlur") && src.contains("1.0, vBlur)") {
+                Some(Pass::BlurMask)
+            } else if src.contains("p.y = min(0.0, -p.y)") {
                 Some(if src.contains("vCol.a = 0.2") {
                     Pass::Reflection
                 } else {

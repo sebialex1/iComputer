@@ -432,14 +432,19 @@ fn draw(
         DrawFailure::new(OP, reason)
     })?;
     let supports_depth = target.as_ref().is_none_or(|t| t.has_depth());
+    if mesh.material == Some(Pass::BlurMask)
+        && (target.is_none() || ctx.color_mask != Some([false, false, false, true]))
+    {
+        mesh.material = None;
+    }
     let depth_only = mesh.depth_pass || ctx.color_mask == Some([false; 4]);
     if depth_only
         && (!mesh.projected
             || !supports_depth
             || line
             || ctx.scissor_rect().is_some()
-            || !ctx.caps.contains(&0x0b71)
-            || ctx.depth_mask == Some(false))
+            || ((!ctx.caps.contains(&0x0b71) || ctx.depth_mask == Some(false))
+                && !ctx.caps.contains(&0x0b90)))
     {
         return Ok(());
     }
@@ -620,6 +625,29 @@ fn draw(
         None
     };
     let fetch_endpoint = |index: u64| -> Result<super::lines::Endpoint, DrawFailure> {
+        if mesh.material == Some(Pass::BlurMask) {
+            let position = mesh.layout.expand(
+                attr(mesh.position, index)
+                    .map_err(|code| DrawFailure::new(code, "could not read depth position"))?,
+            );
+            let xyzw = mesh.matrix.as_ref().map_or(position, |m| {
+                std::array::from_fn(|r| {
+                    m[r] * position[0]
+                        + m[4 + r] * position[1]
+                        + m[8 + r] * position[2]
+                        + m[12 + r] * position[3]
+                })
+            });
+            if !xyzw.into_iter().all(f32::is_finite) {
+                return Err(DrawFailure::new(OP, "invalid depth position"));
+            }
+            let near = 1. - ((xyzw[2] - 1.) / 3.).clamp(0., 1.);
+            return Ok(super::lines::Endpoint {
+                xyzw,
+                uv: [0.; 2],
+                color: [255, 255, 255, (near * near * 255.).round() as u8],
+            });
+        }
         if let Some(values) = inputs {
             let (pos, uv, col) = values[index as usize].unwrap();
             let position = mesh.layout.expand(pos);
@@ -759,11 +787,14 @@ fn draw(
                     let diffuse = 0.28 + 0.44 * light;
                     let env = 0.56 + 0.44 * reflected[k] as f32 / 255.;
                     (base * diffuse * env + spec * 115.) as u8
+                } else if environment.is_some() && !ctx.caps.contains(&0xbe2) {
+                    // High quality glass samples the scene directly with GL_BLEND off.
+                    (base * (0.8 + 0.2 * light) * reflected[k] as f32 / 255. + spec * 180.) as u8
                 } else {
                     (base * (0.8 + 0.2 * light) + reflected[k] as f32 * 0.12 + spec * 180.) as u8
                 };
             }
-            color[3] = if metal {
+            color[3] = if metal || (environment.is_some() && !ctx.caps.contains(&0xbe2)) {
                 255
             } else {
                 (127.5 + 127.5 * spec) as u8
@@ -851,6 +882,15 @@ fn draw(
             };
             if mesh.projected {
                 let tri = [fetch(index[0])?, fetch(index[1])?, fetch(index[2])?];
+                if !ctx.caps.contains(&0xb90)
+                    && matches!(
+                        mesh.material,
+                        Some(Pass::Reflection | Pass::SpriteReflection)
+                    )
+                    && tri.iter().all(|v| v.color[3] == 0)
+                {
+                    continue;
+                }
                 // Avoid allocations on the common fully visible and fully
                 // rejected paths. Only triangles crossing a plane need clipping.
                 if tri.iter().all(|v| {

@@ -6,6 +6,8 @@ use wineglass_graphics::scene::Vertex;
 #[derive(Debug, Default, Clone)]
 pub(super) struct Depth {
     pixels: Vec<f32>,
+    stencil: Vec<u8>,
+    stencil_clear: u8,
     size: [usize; 2],
     draw: Option<usize>,
     work: usize,
@@ -38,6 +40,10 @@ impl Depth {
         let y = (uv[1].clamp(0., 1.) * (h - 1) as f32) as usize;
         std::array::from_fn(|k| tex.rgba[4 * (y * w + x) + k])
     }
+    pub(super) fn clear_stencil(&mut self, value: u8) {
+        self.stencil.clear();
+        self.stencil_clear = value;
+    }
     pub(super) fn reset(&mut self) {
         self.draw = None;
         self.work = 0;
@@ -61,6 +67,7 @@ pub(super) enum Pass {
     Basic,
     ShadowedRoom,
     Depth,
+    BlurMask,
 }
 
 // Match the clear gradient and solid surfaces in the SDR target. Preserve
@@ -144,6 +151,50 @@ fn mip_chain(tex: &Texture) -> Vec<Texture> {
     levels
 }
 
+#[derive(Clone, Copy)]
+struct Stencil {
+    func: [u32; 3],
+    ops: [u32; 3],
+}
+
+impl Stencil {
+    #[inline]
+    fn test(self, cell: &mut u8, depth_pass: bool) -> bool {
+        let [func, reference, mask] = self.func;
+        let reference = (reference as i32).clamp(0, 255) as u8;
+        let a = reference & mask as u8;
+        let b = *cell & mask as u8;
+        let pass = match func {
+            0x200 => false,
+            0x201 => a < b,
+            0x202 => a == b,
+            0x203 => a <= b,
+            0x204 => a > b,
+            0x205 => a != b,
+            0x206 => a >= b,
+            _ => true,
+        };
+        let op = self.ops[if !pass {
+            0
+        } else if !depth_pass {
+            1
+        } else {
+            2
+        }];
+        *cell = match op {
+            0 => 0,
+            0x1e01 => reference,
+            0x1e02 => cell.saturating_add(1),
+            0x1e03 => cell.saturating_sub(1),
+            0x150a => !*cell,
+            0x8507 => cell.wrapping_add(1),
+            0x8508 => cell.wrapping_sub(1),
+            _ => *cell,
+        };
+        pass
+    }
+}
+
 pub(super) fn render(
     ctx: &mut Context,
     vertices: &[Vertex],
@@ -159,7 +210,12 @@ pub(super) fn render(
         return false;
     }
     let fog = fog.map(display_fog);
-    let compare = if matches!(pass, Pass::Reflection | Pass::SpriteReflection)
+    let stencil = ctx.caps.contains(&0xb90).then_some(Stencil {
+        func: ctx.stencil_func,
+        ops: ctx.stencil_op.unwrap_or([0x1e00; 3]),
+    });
+    let compare = if (stencil.is_some()
+        || matches!(pass, Pass::Reflection | Pass::SpriteReflection))
         && !ctx.caps.contains(&0xb71)
     {
         0x207
@@ -168,6 +224,7 @@ pub(super) fn render(
     };
     let cull = ctx.caps.contains(&0x0b44).then_some(ctx.cull_face);
     let write = ctx.depth_mask.unwrap_or(true)
+        && (stencil.is_none() || ctx.caps.contains(&0xb71))
         && !matches!(
             pass,
             Pass::Shadow
@@ -184,7 +241,7 @@ pub(super) fn render(
     let raster = |state: &mut Depth, rgba: &mut [u8]| {
         rasterize(
             state, rgba, size, vertices, depths, tex, pass, fog, range, compare, cull, write,
-            bottom_up,
+            bottom_up, stencil,
         )
     };
     if let Some(target) = target {
@@ -231,6 +288,38 @@ pub(super) fn render(
     raster(state, rgba)
 }
 
+// Tighten long triangle rows before the fragment loop. Retain the original
+// edge tests and a conservative margin for subpixel and floating point error.
+#[inline]
+fn span(xs: std::ops::Range<usize>, y: f32, points: [[f32; 2]; 3]) -> std::ops::Range<usize> {
+    if xs.len() < 48 {
+        return xs;
+    }
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for i in 0..3 {
+        let a = points[i];
+        let b = points[(i + 1) % 3];
+        let dy = b[1] - a[1];
+        if dy.abs() < 0.01 {
+            if (a[1] - y).abs() < 0.02 {
+                return xs;
+            }
+            continue;
+        }
+        let t = (y - a[1]) / dy;
+        if (-0.0001..=1.0001).contains(&t) {
+            let x = a[0] + t * (b[0] - a[0]);
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+    }
+    if lo > hi {
+        return xs;
+    }
+    xs.start.max((lo - 1.) as usize)..xs.end.min((hi + 2.) as usize)
+}
+
 fn rasterize(
     state: &mut Depth,
     rgba: &mut [u8],
@@ -245,6 +334,7 @@ fn rasterize(
     cull: Option<u32>,
     write: bool,
     bottom_up: bool,
+    stencil: Option<Stencil>,
 ) -> bool {
     let [w, h] = size;
     let translucent = matches!(
@@ -298,6 +388,21 @@ fn rasterize(
     let mut bins: [Vec<_>; 16] = Default::default();
     let mut work = 0;
     for (tri, d) in vertices.chunks_exact(3).zip(depths.chunks_exact(3)) {
+        if !write
+            && stencil.is_none()
+            && matches!(
+                pass,
+                Pass::Reflection
+                    | Pass::SpriteReflection
+                    | Pass::Sprite
+                    | Pass::Ball
+                    | Pass::Shadow
+                    | Pass::Highlight
+            )
+            && tri.iter().all(|v| v.color[3] == 0)
+        {
+            continue;
+        }
         let [a, b, c] = [pos(&tri[0]), pos(&tri[1]), pos(&tri[2])];
         let bounds = |i: usize, n: usize| {
             (a[i].min(b[i]).min(c[i]).floor() as usize).min(n)
@@ -343,7 +448,7 @@ fn rasterize(
             bin.push((tri, d, a, b, c, xs.clone(), ys.clone(), inv, image));
         }
     }
-    let draw = |(band, (pixels, rgba)): (usize, (&mut [f32], &mut [u8]))| {
+    let draw = |(band, ((pixels, rgba), mask)): (usize, ((&mut [f32], &mut [u8]), &mut [u8]))| {
         let y0 = band * rows;
         for &(tri, d, a, b, c, ref xs, ref ys, inv, tex) in &bins[band] {
             for y in ys.start.max(y0)..ys.end.min(y0 + rows) {
@@ -353,7 +458,7 @@ fn rasterize(
                     fog.map_or(0., |[lo, hi]| lo[k] * vertical + hi[k] * (1. - vertical))
                 });
                 let dy = y as f32 + 0.5 - c[1];
-                for x in xs.clone() {
+                for x in span(xs.clone(), y as f32 + 0.5, [a, b, c]) {
                     let dx = x as f32 + 0.5 - c[0];
                     let u = ((b[1] - c[1]) * dx + (c[0] - b[0]) * dy) * inv;
                     let v = ((c[1] - a[1]) * dx + (a[0] - c[0]) * dy) * inv;
@@ -380,18 +485,29 @@ fn rasterize(
                         0x207 => true,
                         _ => z < old,
                     };
+                    if let Some(stencil) = stencil {
+                        if !stencil.test(&mut mask[i], passes) {
+                            continue;
+                        }
+                    }
                     if !passes {
                         continue;
                     }
                     if write {
                         pixels[i] = z;
                     }
+                    if pass == Pass::BlurMask
+                        && tri[0].color[3] | tri[1].color[3] | tri[2].color[3] == 0
+                    {
+                        rgba[4 * i + 3] = 0;
+                        continue;
+                    }
                     if pass == Pass::Depth {
                         continue;
                     }
                     let inv_w = u * d[0][1] + v * d[1][1] + t * d[2][1];
                     let distance = 1. / inv_w.max(1e-6);
-                    if pass == Pass::Opaque
+                    if matches!(pass, Pass::Opaque | Pass::ShadowedRoom | Pass::Basic)
                         && fog.is_some()
                         && (distance - 0.4 - range[0]) * range[1] >= 1.
                     {
@@ -405,6 +521,13 @@ fn rasterize(
                     let u = u * d[0][1] * distance;
                     let v = v * d[1][1] * distance;
                     let t = 1. - u - v;
+                    if pass == Pass::BlurMask {
+                        rgba[4 * i + 3] = (u * tri[0].color[3] as f32
+                            + v * tri[1].color[3] as f32
+                            + t * tri[2].color[3] as f32
+                            + 0.5) as u8;
+                        continue;
+                    }
                     let pixel = tex.map(|image| {
                         let xy = |k: usize| {
                             let s = u * tri[0].uv[k] + v * tri[1].uv[k] + t * tri[2].uv[k];
@@ -420,14 +543,20 @@ fn rasterize(
                     };
                     // The common room shader writes all four channels. Avoid
                     // evaluating decal coverage and blending for opaque pixels.
-                    if pass == Pass::Opaque {
+                    if matches!(pass, Pass::Opaque | Pass::ShadowedRoom | Pass::Basic) {
                         if let Some(p) = pixel {
                             let haze = if fog.is_some() {
                                 ((distance - 0.4 - range[0]) * range[1]).clamp(0., 1.)
                             } else {
                                 0.
                             };
-                            let gain = 2. * (lane(3) / 255. + 0.3).min(1.) * (1. - haze) / 255.;
+                            let a = lane(3) / 255.;
+                            let light = match pass {
+                                Pass::ShadowedRoom => 1. - (1. - a) * (1. - a),
+                                Pass::Basic => a,
+                                _ => (a + 0.3).min(1.),
+                            };
+                            let gain = 2. * light * (1. - haze) / 255.;
                             let dst = &mut rgba[4 * i..4 * i + 4];
                             for k in 0..3 {
                                 dst[k] = (lane(k) * gain * p[k] as f32 + 255. * sky[k] * haze + 0.5)
@@ -505,17 +634,24 @@ fn rasterize(
             }
         }
     };
+    if stencil.is_some() {
+        state.stencil.resize(w * h, state.stencil_clear);
+    }
+    let mut chunks = state.stencil.chunks_mut(w * rows);
+    let masks: [&mut [u8]; 16] = std::array::from_fn(|_| chunks.next().unwrap_or_default());
     let pixels = &mut state.pixels;
-    if work > 64_000 {
+    if work > 24_000 {
         pixels
             .par_chunks_mut(w * rows)
             .zip(rgba.par_chunks_mut(4 * w * rows))
+            .zip(masks.into_par_iter())
             .enumerate()
             .for_each(draw);
     } else {
         pixels
             .chunks_mut(w * rows)
             .zip(rgba.chunks_mut(4 * w * rows))
+            .zip(masks)
             .enumerate()
             .for_each(draw);
     }
@@ -599,6 +735,47 @@ fn distant_tiles_average_texels_and_fog_clips_after_interpolation() {
     assert!(sky
         .iter()
         .any(|v| v.pos[1] == 0.5 && v.color == [0, 0, 0, 255]));
+}
+
+#[test]
+fn reflections_consume_only_visible_floor_stencil() {
+    let mut ctx = Context::default();
+    let draw = |ctx: &mut Context, scale, color, pass, z| {
+        let tri = [[0., 0.], [scale, 0.], [0., scale]].map(|pos| Vertex {
+            pos,
+            uv: [0.; 2],
+            color,
+        });
+        assert!(render(
+            ctx,
+            &tri,
+            [8, 8],
+            &[[z, 1.]; 3],
+            None,
+            pass,
+            None,
+            [0.; 2]
+        ));
+    };
+    ctx.caps.insert(0xb71);
+    draw(&mut ctx, 0.5, [255, 0, 0, 255], Pass::Opaque, 0.25);
+    ctx.caps.insert(0xb90);
+    ctx.depth_mask = Some(false);
+    ctx.stencil_func = [0x207, 1, 1];
+    ctx.stencil_op = Some([0x1e00, 0x1e00, 0x1e01]);
+    draw(&mut ctx, 1., [0; 4], Pass::Depth, 0.5);
+    assert_eq!(&ctx.depth.stencil[..8], &[0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(ctx.depth.pixels[5], 1.);
+    ctx.caps.remove(&0xb71);
+    ctx.stencil_func = [0x202, 1, 1];
+    ctx.stencil_op = Some([0x1e00, 0x1e00, 0]);
+    draw(&mut ctx, 2., [0, 255, 0, 255], Pass::Reflection, 0.75);
+    draw(&mut ctx, 2., [0, 0, 255, 255], Pass::Reflection, 0.75);
+    let rgba = &ctx.back[0].texture.as_ref().unwrap().rgba;
+    assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+    assert_eq!(&rgba[20..24], &[0, 255, 0, 255]);
+    assert_eq!(&rgba[252..], &[0; 4]);
+    assert!(ctx.depth.stencil.iter().all(|&x| x == 0));
 }
 
 #[test]

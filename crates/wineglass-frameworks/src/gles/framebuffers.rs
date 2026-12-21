@@ -145,7 +145,11 @@ impl Renderbuffer {
             return Err(VALUE);
         }
         // Reserve the actual f32 depth storage in the renderbuffer budget.
-        let stride = if bits[4] != 0 { 4 } else { stride };
+        let stride = if bits[4] != 0 {
+            4 + usize::from(bits[5] != 0)
+        } else {
+            stride
+        };
         let count = w as usize * h as usize * stride;
         let mut budget = self.budget.lock().unwrap();
         let used = *budget - self.storage + count;
@@ -302,6 +306,12 @@ impl ColorTarget {
 
     pub(super) fn has_depth(&self) -> bool {
         self.1.is_some()
+    }
+
+    pub(super) fn clear_stencil(&self, value: u8) {
+        if let Some(depth) = &self.1 {
+            depth.lock().unwrap().depth.clear_stencil(value);
+        }
     }
 
     pub(super) fn clear_depth(&self) {
