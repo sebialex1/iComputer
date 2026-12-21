@@ -1006,6 +1006,13 @@ fn draw(
             mesh.fog_range,
         )
     {
+        if matches!(
+            mesh.material,
+            Some(Pass::ShadowedRoom | Pass::Opaque | Pass::Basic)
+        ) && !depth_only
+        {
+            ctx.projected_room = true;
+        }
         if target.is_none() {
             ctx.back_vertices += output.len();
         }

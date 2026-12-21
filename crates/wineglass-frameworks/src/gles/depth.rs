@@ -35,10 +35,18 @@ impl Depth {
             };
             tex.as_ref()
         };
-        let [w, h] = tex.size;
-        let x = (uv[0].clamp(0., 1.) * (w - 1) as f32) as usize;
-        let y = (uv[1].clamp(0., 1.) * (h - 1) as f32) as usize;
-        std::array::from_fn(|k| tex.rgba[4 * (y * w + x) + k])
+        if tex.size.contains(&0) {
+            return [0; 3];
+        }
+        // A projected reflection can move by fractions of a texel. Clamp
+        // to the outer centers so it never samples across the opposite edge.
+        let uv = std::array::from_fn(|k| {
+            let margin = 0.5 / tex.size[k] as f32;
+            uv[k].clamp(margin, 1. - margin)
+        });
+        let p = bilinear(tex, uv);
+        let [r, g, b, _] = unpack(p);
+        [r, g, b]
     }
     pub(super) fn clear_stencil(&mut self, value: u8) {
         self.stencil.clear();
@@ -117,6 +125,73 @@ pub(super) fn background(colors: [[f32; 4]; 2]) -> Vec<Vertex> {
         .collect()
 }
 
+// Subpixel coverage estimate for staircase corners. A straight edge has
+// contrast along only one axis, so avoid blurring continuous straight lines.
+pub(super) fn resolve_edges(draw: &mut Draw) {
+    use wineglass_graphics::scene::TextureSampler;
+    let Some(src) = draw.texture.as_ref() else {
+        return;
+    };
+    let [w, h] = src.size;
+    if draw.resident.is_some()
+        || draw.additive
+        || draw.vertices.len() != 6
+        || ![[0., 0.], [1., 0.], [0., 1.], [1., 1.]]
+            .iter()
+            .all(|p| draw.vertices.iter().any(|v| v.pos == *p))
+        || w < 3
+        || h < 3
+        || w.saturating_mul(h) > 2_000_000
+        || src.rgba.len() != 4 * w * h
+    {
+        return;
+    }
+    let mut out = src.as_ref().clone();
+    let stride = 4 * w;
+    let bytes = &src.rgba;
+    out.rgba
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, row)| {
+            if y == 0 || y + 1 == h {
+                return;
+            }
+            let luma = |i: usize| bytes[i] as i32 + 2 * bytes[i + 1] as i32 + bytes[i + 2] as i32;
+            for x in 1..w - 1 {
+                let i = y * stride + 4 * x;
+                let c = luma(i);
+                let strongest = |a: usize, b: usize| {
+                    let da = luma(a) - c;
+                    let db = luma(b) - c;
+                    if da.abs() > db.abs() {
+                        (a, da)
+                    } else {
+                        (b, db)
+                    }
+                };
+                let (a, dx) = strongest(i - 4, i + 4);
+                if dx.abs() < 40 {
+                    continue;
+                }
+                let (b, dy) = strongest(i - stride, i + stride);
+                if dy.abs() < 40
+                    || dx.signum() != dy.signum()
+                    || bytes[i + 3] != bytes[a + 3]
+                    || bytes[i + 3] != bytes[b + 3]
+                {
+                    continue;
+                }
+                for k in 0..3 {
+                    row[4 * x + k] =
+                        ((6 * bytes[i + k] as u16 + bytes[a + k] as u16 + bytes[b + k] as u16 + 4)
+                            / 8) as u8;
+                }
+            }
+        });
+    draw.texture = Some(Arc::new(out));
+    draw.sampler = Some(TextureSampler::LEGACY);
+}
+
 // Weak identity prevents stale levels when a texture name is reused or updated.
 fn mip_chain(tex: &Texture) -> Vec<Texture> {
     let mut levels = Vec::new();
@@ -149,6 +224,117 @@ fn mip_chain(tex: &Texture) -> Vec<Texture> {
         });
     }
     levels
+}
+
+// Keep each byte in a separate 16-bit lane. An 8-bit fractional
+// weight leaves room for 255 * 256 plus the rounding constant.
+#[inline]
+fn mix_rgba(a: u64, b: u64, weight: u64) -> u64 {
+    ((a * (256 - weight) + b * weight + 0x0080_0080_0080_0080) >> 8) & 0x00ff_00ff_00ff_00ff
+}
+
+#[inline]
+fn bilinear(image: &Texture, uv: [f32; 2]) -> u64 {
+    let [w, h] = image.size;
+    let axis = |coord: f32, size: usize| {
+        // Quantize once at 1/256 texel precision. Both neighbors can
+        // straddle the repeat seam, including on non-power-of-two atlases.
+        let fixed = (coord * (size * 256) as f32) as u32 + 128;
+        let hi = (fixed >> 8) as usize;
+        let lo = if hi == 0 { size - 1 } else { hi - 1 };
+        (lo, if hi >= size { 0 } else { hi }, (fixed & 255) as u64)
+    };
+    let (x0, x1, tx) = axis(uv[0], w);
+    let (y0, y1, ty) = axis(uv[1], h);
+    interpolate(image, (x0, x1, tx), (y0, y1, ty))
+}
+
+// For power-of-two textures use signed fixed point coordinates. Masking
+// wraps negative UVs as well, and the same coordinates serve both levels.
+#[inline]
+fn repeat_fixed(image: &Texture, xy: [i32; 2]) -> u64 {
+    let axis = |v: i32, n: usize| {
+        let p = v.wrapping_sub(128) as u32;
+        let lo = (p >> 8) as usize;
+        (lo & (n - 1), (lo + 1) & (n - 1), (p & 255) as u64)
+    };
+    interpolate(
+        image,
+        axis(xy[0], image.size[0]),
+        axis(xy[1], image.size[1]),
+    )
+}
+
+#[inline]
+fn interpolate(
+    image: &Texture,
+    (x0, x1, tx): (usize, usize, u64),
+    (y0, y1, ty): (usize, usize, u64),
+) -> u64 {
+    let w = image.size[0];
+    let tap = |x: usize, y: usize| {
+        let i = 4 * (y * w + x);
+        let p = u32::from_le_bytes(image.rgba[i..i + 4].try_into().unwrap()) as u64;
+        (p | (p << 24)) & 0x00ff_00ff_00ff_00ff
+    };
+    let row = |y| mix_rgba(tap(x0, y), tap(x1, y), tx);
+    mix_rgba(row(y0), row(y1), ty)
+}
+
+#[inline]
+fn unpack(p: u64) -> [u8; 4] {
+    ((p | (p >> 24)) as u32).to_le_bytes()
+}
+
+#[derive(Clone, Copy)]
+struct MipSample<'a> {
+    base: &'a Texture,
+    next: Option<&'a Texture>,
+    weight: u64,
+    fixed: bool,
+}
+
+impl<'a> MipSample<'a> {
+    fn new(base: &'a Texture, levels: &'a [Texture], footprint: f32) -> Self {
+        let level = if footprint > 1. && !levels.is_empty() {
+            (0.5 * footprint.log2()).min(levels.len() as f32)
+        } else {
+            0.
+        };
+        let i = level as usize;
+        // Transition around the nearest-level boundary. Outside that band
+        // a single bilinear sample suffices, without discontinuous LOD jumps.
+        let blend = ((level - i as f32 - 0.25) * 2.).clamp(0., 1.);
+        let weight = (blend * 256.).round() as u64;
+        let i = if weight == 256 { i + 1 } else { i };
+        let weight = weight % 256;
+        let base = if i == 0 { base } else { &levels[i - 1] };
+        Self {
+            base,
+            fixed: base.size.iter().all(|n| n.is_power_of_two()),
+            next: if weight > 0 { levels.get(i) } else { None },
+            weight,
+        }
+    }
+
+    #[inline]
+    fn sample(self, uv: [f32; 2]) -> [u8; 4] {
+        if self.fixed {
+            let xy =
+                std::array::from_fn(|k| (uv[k] * (self.base.size[k] * 256) as f32).floor() as i32);
+            let mut p = repeat_fixed(self.base, xy);
+            if let Some(next) = self.next {
+                p = mix_rgba(p, repeat_fixed(next, xy.map(|v| v >> 1)), self.weight);
+            }
+            return unpack(p);
+        }
+        let uv = uv.map(|x| x - x.floor());
+        let mut p = bilinear(self.base, uv);
+        if let Some(next) = self.next {
+            p = mix_rgba(p, bilinear(next, uv), self.weight);
+        }
+        unpack(p)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -437,12 +623,7 @@ fn rasterize(
             let area =
                 (du * (tri[2].uv[1] - tri[0].uv[1]) - dv * (tri[2].uv[0] - tri[0].uv[0])).abs();
             let footprint = area * (tex.size[0] * tex.size[1]) as f32 * inv.abs();
-            let lod = (footprint.max(1.).to_bits() >> 23).saturating_sub(127) as usize / 2;
-            if lod == 0 || levels.is_empty() {
-                tex.as_ref()
-            } else {
-                &levels[lod.min(levels.len()) - 1]
-            }
+            MipSample::new(tex, levels, footprint)
         });
         for bin in &mut bins[ys.start / rows..=(ys.end - 1) / rows] {
             bin.push((tri, d, a, b, c, xs.clone(), ys.clone(), inv, image));
@@ -529,12 +710,9 @@ fn rasterize(
                         continue;
                     }
                     let pixel = tex.map(|image| {
-                        let xy = |k: usize| {
-                            let s = u * tri[0].uv[k] + v * tri[1].uv[k] + t * tri[2].uv[k];
-                            (((s - s.floor()) * image.size[k] as f32) as usize)
-                                .min(image.size[k] - 1)
-                        };
-                        &image.rgba[4 * (xy(1) * image.size[0] + xy(0))..]
+                        image.sample(std::array::from_fn(|k| {
+                            u * tri[0].uv[k] + v * tri[1].uv[k] + t * tri[2].uv[k]
+                        }))
                     });
                     let lane = |k: usize| {
                         u * tri[0].color[k] as f32
@@ -735,6 +913,94 @@ fn distant_tiles_average_texels_and_fog_clips_after_interpolation() {
     assert!(sky
         .iter()
         .any(|v| v.pos[1] == 0.5 && v.color == [0, 0, 0, 255]));
+}
+
+#[test]
+fn subpixel_motion_filters_reflections_without_bleeding_across_the_screen() {
+    let source = Texture {
+        size: [2, 1],
+        rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+    };
+    let ctx = Context::default();
+    let sample = |u| ctx.depth.sample(&ctx, Some(&source), [u, 0.5])[0];
+    assert_eq!(sample(-1.), 0);
+    assert_eq!(sample(2.), 255);
+    let sweep: Vec<_> = (0..=16).map(|i| sample(0.25 + i as f32 / 32.)).collect();
+    assert!(sweep
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1] && pair[1] - pair[0] <= 16));
+}
+
+#[test]
+fn fixed_repeat_matches_wrapped_filter_across_multiple_mips() {
+    let source = Texture {
+        size: [8, 4],
+        rgba: (0..128).map(|i| (i * 173) as u8).collect(),
+    };
+    let levels = mip_chain(&source);
+    for area in [1., 1.5, 2., 3., 4., 8., 12., 16., 32.] {
+        let fast = MipSample::new(&source, &levels, area);
+        let reference = MipSample {
+            fixed: false,
+            ..fast
+        };
+        for i in -100..=100 {
+            let uv = [i as f32 / 32., (i * 53) as f32 / 128.];
+            assert_eq!(fast.sample(uv), reference.sample(uv));
+        }
+    }
+}
+
+#[test]
+fn trilinear_preserves_centers_wraps_seams_and_blends_mips() {
+    let source = Texture {
+        size: [2, 2],
+        rgba: vec![
+            0, 20, 40, 60, 200, 100, 80, 40, 0, 20, 40, 60, 200, 100, 80, 40,
+        ],
+    };
+    let levels = mip_chain(&source);
+    let sample = |area, uv| MipSample::new(&source, &levels, area).sample(uv);
+    assert_eq!(sample(1., [0.25, 0.25]), [0, 20, 40, 60]);
+    assert_eq!(sample(1., [-0.25, 0.25]), [200, 100, 80, 40]);
+    assert_eq!(sample(1., [1., 0.25]), [100, 60, 60, 50]);
+    assert_eq!(sample(2., [0.25, 0.25]), [50, 40, 50, 55]);
+    assert_eq!(sample(4., [0.25, 0.25]), [100, 60, 60, 50]);
+    assert_eq!(sample(3.999, [0.25, 0.25]), sample(4.001, [0.25, 0.25]));
+}
+
+#[test]
+fn resolve_smooths_corners_without_changing_straight_edges_or_guest_memory() {
+    let vertices = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
+        .map(|pos| Vertex {
+            pos,
+            uv: pos,
+            color: [255; 4],
+        })
+        .to_vec();
+    let mut image = Texture {
+        size: [6, 6],
+        rgba: [0, 0, 0, 255].repeat(36),
+    };
+    for y in 2..6 {
+        for x in 2..6 {
+            let i = 4 * (y * 6 + x);
+            image.rgba[i..i + 3].fill(200);
+        }
+    }
+    let source = Arc::new(image);
+    let mut draw = Draw {
+        vertices,
+        texture: Some(source.clone()),
+        sampler: None,
+        resident: None,
+        additive: false,
+    };
+    resolve_edges(&mut draw);
+    let out = &draw.texture.as_ref().unwrap().rgba;
+    assert_eq!(&out[56..60], &[150, 150, 150, 255]);
+    assert_eq!(&out[64..68], &[200, 200, 200, 255]);
+    assert_eq!(&source.rgba[56..60], &[200, 200, 200, 255]);
 }
 
 #[test]

@@ -215,7 +215,12 @@ pub(crate) fn run_window(
             }
         }
         Event::WindowEvent { event, window_id } if window_id == window.id() => {
-            if egui.on_window_event(&window, &event).repaint {
+            // egui-winit also flags RedrawRequested for repaint. This event
+            // already paints below; requesting it again keeps the GPU busy
+            // even when the launcher is idle behind the game.
+            if egui.on_window_event(&window, &event).repaint
+                && !matches!(event, WindowEvent::RedrawRequested)
+            {
                 window.request_redraw();
             }
             match event {

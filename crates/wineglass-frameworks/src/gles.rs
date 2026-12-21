@@ -38,6 +38,7 @@ pub struct Context {
     unpack: u32,
     parameters: HashMap<(u32, u32), u32>,
     depth: depth::Depth,
+    projected_room: bool,
     room_inputs: Vec<draw::RoomInput>,
     back: Vec<Draw>,
     back_vertices: usize,
@@ -260,7 +261,14 @@ impl Context {
             .active_window_drawable()
             .map_or(screen, |extent| (extent.logical[0], extent.logical[1]));
         self.depth.reset();
-        let draws = std::mem::take(&mut self.back);
+        let mut draws = std::mem::take(&mut self.back);
+        if std::mem::take(&mut self.projected_room) {
+            // Resolve the 3D layer only. Overlays and the guest's framebuffer
+            // remain untouched, including any subsequent framebuffer reads.
+            if let Some(draw) = draws.first_mut() {
+                depth::resolve_edges(draw);
+            }
+        }
         if draw_coverage_trace::enabled() {
             self.coverage_trace
                 .get_or_insert_with(Default::default)
