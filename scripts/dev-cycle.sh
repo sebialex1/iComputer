@@ -249,5 +249,6 @@ case "${1:-ci}" in
     local) mode_local ;;
     install) install "$2"; launch ;;
     status) mode_status ;;
-    *) die "unknown mode ${1}; see the header for usage" ;;
+    -h|--help|help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown mode ${1}; run with --help for usage" ;;
 esac
