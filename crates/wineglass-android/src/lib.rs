@@ -32,15 +32,19 @@ pub extern "C" fn wineglass_engine_abi_version() -> u32 {
     1
 }
 
-/// Build identifier baked in at compile time (see build.rs: WINEGLASS_COMMIT /
-/// GITHUB_SHA / git). The shell logs it at startup so a hot-swap run can prove
-/// which payload is executing.
+/// Short build ID (`XXXX-XXXX`, e.g. `D231-76HV`) baked in at compile time by
+/// build.rs (WINEGLASS_BUILD_ID; see build.rs for how it is derived). The
+/// shell logs it at startup so a hot-swap run can prove which payload is
+/// executing, and Settings > About shows the same value.
 #[no_mangle]
 pub extern "C" fn wineglass_engine_build_id() -> *const std::ffi::c_char {
     static BUILD_ID: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
     BUILD_ID
         .get_or_init(|| {
-            std::ffi::CString::new(option_env!("WINEGLASS_COMMIT").unwrap_or("unknown"))
+            let id = option_env!("WINEGLASS_BUILD_ID")
+                .or_else(|| option_env!("WINEGLASS_COMMIT"))
+                .unwrap_or("unknown");
+            std::ffi::CString::new(id)
                 .unwrap_or_else(|_| std::ffi::CString::new("unknown").unwrap())
         })
         .as_ptr()

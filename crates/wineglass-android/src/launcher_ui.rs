@@ -53,10 +53,15 @@ mod import_failures;
 #[path = "launcher/localisation_scaffolding_for_launcher_strings.rs"]
 mod strings;
 
-/// Build identity supplied by build.rs from the source revision.
-const COMMIT: &str = match option_env!("WINEGLASS_COMMIT") {
-    Some(commit) => commit,
-    None => "unavailable",
+/// Short build ID (`XXXX-XXXX`, e.g. `D231-76HV`) supplied by build.rs;
+/// different on every build so the user can tell which engine is loaded.
+/// Falls back to the raw revision when built without build.rs env.
+const BUILD_ID: &str = match option_env!("WINEGLASS_BUILD_ID") {
+    Some(id) => id,
+    None => match option_env!("WINEGLASS_COMMIT") {
+        Some(commit) => commit,
+        None => "unavailable",
+    },
 };
 
 /// Something only the host can do, returned from [`LauncherUi::frame`].
@@ -888,7 +893,7 @@ impl LauncherUi {
                 theme::section(ui, &p, "About");
                 theme::card(ui, &p, |ui| {
                     theme::value_row(ui, &p, true, "Wineglass Android", env!("CARGO_PKG_VERSION"));
-                    theme::value_row(ui, &p, false, "Commit", COMMIT);
+                    theme::value_row(ui, &p, false, "Build ID", BUILD_ID);
                 });
                 ui.add_space(28.0);
             });

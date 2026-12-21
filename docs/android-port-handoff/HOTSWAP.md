@@ -103,9 +103,11 @@ MB over adb, restart+verify is a few seconds.
 - `local` mode in dev-cycle.sh still repacks the engine as
   `libwineglass_android.so` (pre-split layout). It remains valid for
   pre-split installs; prefer `hot` for shell installs.
-- Engine build-id is `WINEGLASS_COMMIT` truncated to 12 chars by the existing
-  `build.rs`; `hot` uses `hot-<epoch>` so each run logs a distinct id, and
-  the shell logs the full payload SHA-256 as primary proof.
+- Engine build-id is the short `XXXX-XXXX` code from `build.rs`
+  (`WINEGLASS_BUILD_ID`, e.g. `D231-76HV`), shown in Settings > About and
+  logged by the shell at startup. It hashes the full revision plus the CI
+  run identity (or the `hot-<epoch>` marker, or a local timestamp salt), so
+  every build differs; the shell also logs the full payload SHA-256.
 - Shell changes (rare) still require a full APK reinstall via `ci`.
 
 ## Exact stop point
