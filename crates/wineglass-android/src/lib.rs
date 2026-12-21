@@ -32,7 +32,7 @@ pub extern "C" fn wineglass_engine_abi_version() -> u32 {
     1
 }
 
-/// Short build ID (`XXXX-XXXX`, e.g. `D231-76HV`) baked in at compile time by
+/// Build ID (`YY-MMDD-HHMM`, e.g. `26-1221-1348`) baked in at compile time by
 /// build.rs (WINEGLASS_BUILD_ID; see build.rs for how it is derived). The
 /// shell logs it at startup so a hot-swap run can prove which payload is
 /// executing, and Settings > About shows the same value.

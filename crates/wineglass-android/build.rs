@@ -7,20 +7,14 @@ use std::process::Command;
 /// The value is shortened to 12 characters. A checkout with local changes gets
 /// a `-dirty` suffix when the revision comes from git.
 ///
-/// Also emits `WINEGLASS_BUILD_ID`: a short `XXXX-XXXX` code (8 uppercase
-/// base36 characters, e.g. `D231-76HV`) shown in Settings > About and logged
-/// by the shell at startup, so the user can tell at a glance which build is
-/// running on the phone. It is derived from the full (untruncated) revision
-/// plus the CI run number/id when present, so every CI build differs even on
-/// the same commit; local builds without either get a timestamp salt, and
-/// hot builds already pass a unique `hot-<epoch>` marker as
-/// `WINEGLASS_COMMIT`.
+/// Also emits `WINEGLASS_BUILD_ID`: the build's date and time as
+/// `YY-MMDD-HHMM` (10 digits, e.g. `26-1221-1348` for 21 Dec 2026, 13:48),
+/// shown in Settings > About and logged by the shell at startup, so the user
+/// can tell at a glance which build is running on the phone. Resolution is
+/// one minute: builds made within the same minute share an ID.
 fn main() {
     println!("cargo:rerun-if-env-changed=WINEGLASS_COMMIT");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
-    println!("cargo:rerun-if-env-changed=GITHUB_RUN_ATTEMPT");
-    println!("cargo:rerun-if-env-changed=GITHUB_RUN_ID");
     track_git_head();
 
     let env = |name: &str| {
@@ -29,73 +23,73 @@ fn main() {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let explicit = env("WINEGLASS_COMMIT");
-    let github_sha = env("GITHUB_SHA");
-    let run_number = env("GITHUB_RUN_NUMBER");
-    let run_attempt = env("GITHUB_RUN_ATTEMPT");
-    let run_id = env("GITHUB_RUN_ID");
-
-    let commit = explicit
-        .clone()
-        .or_else(|| github_sha.clone())
+    let commit = env("WINEGLASS_COMMIT")
+        .or_else(|| env("GITHUB_SHA"))
         .map(|value| value.chars().take(12).collect::<String>())
         .or_else(git_revision);
     if let Some(commit) = &commit {
         println!("cargo:rustc-env=WINEGLASS_COMMIT={commit}");
     }
 
-    // Seed from the full values (not the 12-char truncation, which would eat
-    // the uniqueness of hot-<epoch> markers and full SHAs).
-    let mut seed = String::new();
-    for part in [&explicit, &github_sha, &run_number, &run_attempt, &run_id] {
-        if let Some(value) = part {
-            seed.push_str(value);
-            seed.push('\0');
-        }
-    }
-    if let Some(commit) = &commit {
-        seed.push_str(commit);
-        seed.push('\0');
-    }
-    // No CI run identity and no explicit marker: salt with the build time so
-    // successive local builds still get different IDs.
-    let has_unique_source = explicit.is_some() || run_id.is_some() || run_number.is_some();
-    if !has_unique_source {
-        if let Ok(during) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            seed.push_str(&during.as_millis().to_string());
-        }
-    }
     println!(
         "cargo:rustc-env=WINEGLASS_BUILD_ID={}",
-        short_build_id(&seed)
+        build_timestamp_id()
     );
 }
 
-/// FNV-1a 64-bit over `seed`, splitmix64-finalised, encoded as 8 uppercase
-/// base36 characters split `XXXX-XXXX` (e.g. `D231-76HV`).
-fn short_build_id(seed: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in seed.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Build date/time as `YY-MMDD-HHMM` (e.g. `26-1221-1348`).
+///
+/// Prefers the host `date` command so local builds use the machine's local
+/// timezone (CI runners report UTC). Falls back to computing UTC from the
+/// unix time when `date` is missing or its output is not the expected shape.
+fn build_timestamp_id() -> String {
+    if let Ok(output) = Command::new("date").arg("+%y-%m%d-%H%M").output() {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                let candidate = text.trim();
+                if is_timestamp_id(candidate) {
+                    return candidate.to_owned();
+                }
+            }
+        }
     }
-    let mut z = hash ^ 0x9e37_79b9_7f4a_7c15;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
 
-    const ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut chars = [b'0'; 8];
-    let mut n = z;
-    for slot in chars.iter_mut().rev() {
-        *slot = ALPHABET[(n % 36) as usize];
-        n /= 36;
-    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|during| during.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm) for the UTC date.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
     format!(
-        "{}-{}",
-        std::str::from_utf8(&chars[..4]).unwrap_or("0000"),
-        std::str::from_utf8(&chars[4..]).unwrap_or("0000")
+        "{:02}-{:02}{:02}-{:02}{:02}",
+        year.rem_euclid(100),
+        month,
+        day,
+        tod / 3_600,
+        (tod % 3_600) / 60
     )
+}
+
+fn is_timestamp_id(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    bytes.len() == 12
+        && bytes[2] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 2 || index == 7 || byte.is_ascii_digit())
 }
 
 fn git(args: &[&str]) -> Option<String> {

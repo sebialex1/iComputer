@@ -53,7 +53,7 @@ mod import_failures;
 #[path = "launcher/localisation_scaffolding_for_launcher_strings.rs"]
 mod strings;
 
-/// Short build ID (`XXXX-XXXX`, e.g. `D231-76HV`) supplied by build.rs;
+/// Build ID (`YY-MMDD-HHMM`, e.g. `26-1221-1348`) supplied by build.rs;
 /// different on every build so the user can tell which engine is loaded.
 /// Falls back to the raw revision when built without build.rs env.
 const BUILD_ID: &str = match option_env!("WINEGLASS_BUILD_ID") {
